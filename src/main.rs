@@ -3,6 +3,7 @@
 //! 사용법:
 //!   export TOSS_CLIENT_ID=...
 //!   export TOSS_CLIENT_SECRET=...
+//!   (또는 ~/.config/toss/credentials 파일에 같은 KEY=VALUE 형식으로 저장)
 //!   cargo run --release -- 005930 000660 AAPL TSLA NVDA   (국내+해외 혼합 가능)
 //!
 //! 종목코드를 생략하면 삼성전자(005930)만 구독합니다.
@@ -13,85 +14,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
+use toss_ticker::{declaration, is_kr, load_credentials, TokenCache, MAX_SUBS_PER_CONN, WS_URL};
 use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 use tokio::time::{interval, sleep};
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{client::IntoClientRequest, http::HeaderValue, Error as WsError, Message},
 };
 
-const TOKEN_URL: &str = "https://openapi.tossinvest.com/oauth2/token";
-const WS_URL: &str = "wss://openapi-ws.tossinvest.com/ws/v1";
 const PING_SECS: u64 = 60; // 서버는 클라이언트로부터 180초간 수신이 없으면 끊음 (권장 60초)
-const MAX_SUBS_PER_CONN: usize = 100; // 연결당 구독 100건 (trade + orderbook = 종목당 2건)
-
-// ───────────────────────── 인증 ─────────────────────────
-
-#[derive(Deserialize)]
-struct TokenResp {
-    access_token: String,
-    #[serde(default)]
-    expires_in: Option<u64>,
-}
-
-struct TokenCache {
-    http: reqwest::Client,
-    client_id: String,
-    client_secret: String,
-    token: Option<(String, Instant)>,
-}
-
-impl TokenCache {
-    fn new(client_id: String, client_secret: String) -> Self {
-        Self {
-            http: reqwest::Client::new(),
-            client_id,
-            client_secret,
-            token: None,
-        }
-    }
-
-    /// 웹소켓 인증은 handshake 때 1회뿐 → 재연결할 때마다 호출. 유효하면 캐시 재사용.
-    async fn get(&mut self) -> Result<String> {
-        if let Some((tok, exp)) = &self.token {
-            if Instant::now() < *exp {
-                return Ok(tok.clone());
-            }
-        }
-        let resp = self
-            .http
-            .post(TOKEN_URL)
-            .form(&[
-                ("grant_type", "client_credentials"),
-                ("client_id", self.client_id.as_str()),
-                ("client_secret", self.client_secret.as_str()),
-            ])
-            .send()
-            .await
-            .context("토큰 요청 실패")?;
-        if !resp.status().is_success() {
-            bail!(
-                "토큰 발급 실패: {} {}",
-                resp.status(),
-                resp.text().await.unwrap_or_default()
-            );
-        }
-        let t: TokenResp = resp.json().await.context("토큰 응답 파싱 실패")?;
-        let ttl = t.expires_in.unwrap_or(3600).saturating_sub(60); // 여유 60초
-        self.token = Some((
-            t.access_token.clone(),
-            Instant::now() + Duration::from_secs(ttl),
-        ));
-        Ok(t.access_token)
-    }
-
-    fn invalidate(&mut self) {
-        self.token = None;
-    }
-}
 
 // ───────────────────────── 시세 상태 ─────────────────────────
 
@@ -212,28 +145,6 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
 
 // ───────────────────────── 웹소켓 세션 ─────────────────────────
 
-/// 6자리 숫자면 국내(kr), 그 외는 해외(us). 해외 티커는 대문자로 정규화.
-fn is_kr(code: &str) -> bool {
-    code.len() == 6 && code.chars().all(|c| c.is_ascii_digit())
-}
-
-/// 구독 선언: 보낸 배열 1개가 곧 "현재 구독 전체"(full-replace).
-fn declaration(codes: &[String]) -> String {
-    let kr: Vec<&String> = codes.iter().filter(|c| is_kr(c)).collect();
-    let us: Vec<&String> = codes.iter().filter(|c| !is_kr(c)).collect();
-
-    let mut body = vec![json!({"id": "req-1"})];
-    if !kr.is_empty() {
-        body.push(json!({"type": "trade:kr", "codes": kr}));
-        body.push(json!({"type": "orderbook:kr", "codes": kr}));
-    }
-    if !us.is_empty() {
-        body.push(json!({"type": "trade:us", "codes": us}));
-        body.push(json!({"type": "orderbook:us", "codes": us}));
-    }
-    Value::Array(body).to_string()
-}
-
 async fn run_session(
     token: &str,
     codes: &mut Vec<String>,
@@ -310,9 +221,7 @@ async fn run_session(
 async fn main() -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let client_id = env::var("TOSS_CLIENT_ID").context("TOSS_CLIENT_ID 환경변수가 필요합니다")?;
-    let client_secret =
-        env::var("TOSS_CLIENT_SECRET").context("TOSS_CLIENT_SECRET 환경변수가 필요합니다")?;
+    let (client_id, client_secret) = load_credentials()?;
 
     let mut codes: Vec<String> = env::args()
         .skip(1)
