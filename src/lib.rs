@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 
 pub const TOKEN_URL: &str = "https://openapi.tossinvest.com/oauth2/token";
 pub const WS_URL: &str = "wss://openapi-ws.tossinvest.com/ws/v1";
+pub const API_BASE: &str = "https://openapi.tossinvest.com";
 pub const MAX_SUBS_PER_CONN: usize = 100; // 연결당 구독 100건 (trade + orderbook = 종목당 2건)
 
 // ───────────────────────── 자격증명 ─────────────────────────

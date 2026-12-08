@@ -5,8 +5,15 @@
 //! ⚠ stdout은 프로토콜 전용 채널이므로 로그는 반드시 stderr로만 출력할 것.
 //!
 //! 제공 도구:
+//!   get_prices { codes: [...] }  (최대 200)
+//!     → REST GET /api/v1/prices. 즉시 응답, 장 마감 후엔 마지막 가격.
+//!   get_candles { code, interval?: 1d|1m, count?: 1~200, before?, adjusted? }
+//!     → REST GET /api/v1/candles. OHLCV (종가·추이), 최신 봉이 첫 요소.
+//!   get_rankings { market: KR|US, type?, duration?, count?: 1~100, exclude_caution? }
+//!     → REST GET /api/v1/rankings. 거래량·거래대금·급등락 순위.
 //!   get_quotes { codes: ["005930", "AAPL", ...], wait_secs?: 1~30 }
 //!     → 웹소켓으로 잠깐 구독해서 종목별 최신 체결/호가를 받아 돌려준다.
+//!       대기 시간 안에 안 온 종목은 REST(/prices, /orderbook)로 보충.
 //!
 //! 자격증명: TOSS_CLIENT_ID / TOSS_CLIENT_SECRET 환경변수, 없으면 ~/.config/toss/credentials
 //! (또는 $TOSS_CREDENTIALS_FILE) 파일에서 읽음. Claude 데스크톱 앱처럼 셸 환경을 물려주지 않는
@@ -27,28 +34,233 @@ use tokio_tungstenite::{
     tungstenite::{client::IntoClientRequest, http::HeaderValue, Error as WsError, Message},
 };
 use toss_ticker::{
-    declaration, load_credentials, normalize_code, TokenCache, MAX_SUBS_PER_CONN, WS_URL,
+    declaration, load_credentials, normalize_code, TokenCache, API_BASE, MAX_SUBS_PER_CONN, WS_URL,
 };
 
 const SERVER_NAME: &str = "toss-invest";
 const SUPPORTED_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_WAIT_SECS: u64 = 5;
 const MAX_WAIT_SECS: u64 = 30;
+const MAX_PRICE_SYMBOLS: usize = 200; // GET /api/v1/prices 다건 조회 한도
+const DEFAULT_CANDLES: u64 = 30;
+const DEFAULT_RANKINGS: u64 = 20;
+const RANKING_TYPES: &[&str] = &[
+    "MARKET_TRADING_VOLUME",
+    "MARKET_TRADING_AMOUNT",
+    "TOP_GAINERS",
+    "TOP_LOSERS",
+    "TOSS_SECURITIES_TRADING_VOLUME",
+    "TOSS_SECURITIES_TRADING_AMOUNT",
+];
+const RANKING_DURATIONS: &[&str] = &["realtime", "1d", "1w", "1mo", "3mo", "6mo", "1y"];
 
 /// 토큰 캐시는 도구 호출 사이에 공유 (환경변수가 없으면 None → 호출 시 에러 안내)
 type SharedAuth = Arc<Mutex<Option<TokenCache>>>;
 
-// ───────────────────────── 도구: get_quotes ─────────────────────────
+// ───────────────────────── 인증 / REST ─────────────────────────
+
+/// 캐시된 토큰 반환. 시작 시 자격증명이 없었더라도 그 사이 파일이 생겼을 수 있으니 매번 재시도.
+async fn token(auth: &SharedAuth) -> Result<String> {
+    let mut guard = auth.lock().await;
+    if guard.is_none() {
+        let (id, secret) = load_credentials()?;
+        *guard = Some(TokenCache::new(id, secret));
+    }
+    guard.as_mut().expect("방금 채움").get().await
+}
+
+async fn invalidate(auth: &SharedAuth) {
+    if let Some(c) = auth.lock().await.as_mut() {
+        c.invalidate();
+    }
+}
+
+fn http() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .expect("reqwest 클라이언트 생성")
+    })
+}
+
+/// REST GET → 성공 envelope의 `result`. 401이면 토큰을 버리고 한 번만 재시도.
+async fn api_get(auth: &SharedAuth, path: &str, query: &[(&str, &str)]) -> Result<Value> {
+    for attempt in 0..2 {
+        let tok = token(auth).await?;
+        let resp = http()
+            .get(format!("{API_BASE}{path}"))
+            .query(query)
+            .bearer_auth(&tok)
+            .send()
+            .await
+            .map_err(|e| anyhow!("{path} 요청 실패: {e}"))?;
+        let status = resp.status();
+        if status.as_u16() == 401 && attempt == 0 {
+            invalidate(auth).await;
+            continue;
+        }
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            match status.as_u16() {
+                403 => bail!("403: 허용 IP 미등록 (WTS > Open API > 허용 IP 관리 확인)"),
+                429 => bail!("429: 요청 한도 초과, 잠시 후 다시 시도하세요"),
+                _ => bail!("{path} 실패: HTTP {status} {body}"),
+            }
+        }
+        let v: Value = serde_json::from_str(&body).map_err(|e| anyhow!("{path} 응답 파싱 실패: {e}"))?;
+        return Ok(v["result"].clone());
+    }
+    bail!("인증 실패 (401)")
+}
+
+/// 종목별 현재가(장 마감 후엔 마지막 가격) — GET /api/v1/prices, 최대 200종목 1회 호출
+async fn fetch_prices(auth: &SharedAuth, codes: &[String]) -> Result<BTreeMap<String, Value>> {
+    let mut out = BTreeMap::new();
+    for chunk in codes.chunks(MAX_PRICE_SYMBOLS) {
+        let symbols = chunk.join(",");
+        let result = api_get(auth, "/api/v1/prices", &[("symbols", &symbols)]).await?;
+        for item in result.as_array().into_iter().flatten() {
+            if let Some(sym) = item["symbol"].as_str() {
+                out.insert(normalize_code(sym), item.clone());
+            }
+        }
+    }
+    Ok(out)
+}
+
+async fn fetch_orderbook(auth: &SharedAuth, code: &str) -> Result<Value> {
+    api_get(auth, "/api/v1/orderbook", &[("symbol", code)]).await
+}
+
+fn parse_codes(args: &Value) -> Result<Vec<String>> {
+    let mut codes: Vec<String> = args["codes"]
+        .as_array()
+        .ok_or_else(|| anyhow!("`codes`(문자열 배열)가 필요합니다"))?
+        .iter()
+        .filter_map(|c| c.as_str())
+        .map(normalize_code)
+        .filter(|c| !c.is_empty())
+        .collect();
+    codes.sort();
+    codes.dedup();
+    if codes.is_empty() {
+        bail!("`codes`가 비어 있습니다");
+    }
+    Ok(codes)
+}
+
+// ───────────────────────── 도구 ─────────────────────────
 
 fn tool_list() -> Value {
     json!({
         "tools": [{
+            "name": "get_prices",
+            "title": "토스증권 현재가 조회 (REST)",
+            "description": "토스증권 Open API REST로 종목의 현재가(lastPrice, timestamp, currency)를 즉시 조회합니다. \
+                            장 마감 후·휴장일에도 마지막 가격(종가)을 돌려줍니다. 호가가 필요 없고 가격만 \
+                            빨리 알고 싶을 때 사용. 국내는 6자리 코드, 해외는 티커. 최대 200종목.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "codes": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "maxItems": MAX_PRICE_SYMBOLS,
+                        "description": "종목코드 목록. 국내 6자리 숫자 또는 해외 티커"
+                    }
+                },
+                "required": ["codes"]
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": true }
+        }, {
+            "name": "get_candles",
+            "title": "토스증권 캔들(OHLCV) 조회",
+            "description": "토스증권 Open API REST로 종목의 캔들(시가·고가·저가·종가·거래량)을 조회합니다. \
+                            종가, 전일 대비 등락, 최근 N일 추이를 볼 때 사용. 최신 봉이 배열 첫 요소. \
+                            더 과거는 응답의 nextBefore를 before로 넘겨 이어서 조회.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "code": {
+                        "type": "string",
+                        "description": "종목코드 1개. 국내 6자리 숫자 또는 해외 티커"
+                    },
+                    "interval": {
+                        "type": "string",
+                        "enum": ["1d", "1m"],
+                        "description": "봉 단위: 1d(일봉, 기본) 또는 1m(분봉)"
+                    },
+                    "count": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 200,
+                        "description": format!("봉 개수. 기본 {DEFAULT_CANDLES}")
+                    },
+                    "before": {
+                        "type": "string",
+                        "description": "이 시각 이전(포함) 봉만. ISO 8601 (예: 2026-12-01T00:00:00+09:00)"
+                    },
+                    "adjusted": {
+                        "type": "boolean",
+                        "description": "수정주가 적용 여부. 기본 true"
+                    }
+                },
+                "required": ["code"]
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": true }
+        }, {
+            "name": "get_rankings",
+            "title": "토스증권 주식 랭킹 조회",
+            "description": "토스증권 Open API REST로 시장별 주식 랭킹(최대 100위)을 조회합니다. \
+                            거래량·거래대금 상위, 급상승·급하락 종목을 볼 때 사용. \
+                            미국 프리마켓/애프터마켓 중에도 realtime으로 조회 가능. \
+                            changeRate는 소수비율(0.0125 = 1.25%). TOP_GAINERS/TOP_LOSERS는 realtime 미지원. \
+                            tradingAmount(거래대금)는 미국 종목도 원화 환산값으로 내려옴.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "type": {
+                        "type": "string",
+                        "enum": RANKING_TYPES,
+                        "description": "MARKET_TRADING_VOLUME(시장 거래량, 기본) / MARKET_TRADING_AMOUNT(시장 거래대금) / \
+                                        TOP_GAINERS(급상승) / TOP_LOSERS(급하락) / \
+                                        TOSS_SECURITIES_TRADING_VOLUME·AMOUNT(토스증권 체결 기준)"
+                    },
+                    "market": {
+                        "type": "string",
+                        "enum": ["KR", "US"],
+                        "description": "KR(국내) 또는 US(미국)"
+                    },
+                    "duration": {
+                        "type": "string",
+                        "enum": RANKING_DURATIONS,
+                        "description": "집계 기간. 기본 realtime (TOP_GAINERS/LOSERS면 기본 1d)"
+                    },
+                    "count": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "description": format!("조회 수. 기본 {DEFAULT_RANKINGS}")
+                    },
+                    "exclude_caution": {
+                        "type": "boolean",
+                        "description": "투자 유의 종목 제외. 기본 false"
+                    }
+                },
+                "required": ["market"]
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": true }
+        }, {
             "name": "get_quotes",
             "title": "토스증권 실시간 시세 조회",
             "description": "토스증권 Open API 웹소켓으로 종목의 최신 체결가(price, volume, timestamp, currency)와 \
                             호가(asks/bids)를 조회합니다. 국내 종목은 6자리 코드(예: 005930 삼성전자), \
                             해외 종목은 티커(예: AAPL)를 사용합니다. 국내·해외 혼합 가능. \
-                            장이 닫혀 있으면 체결 데이터가 오지 않아 해당 필드가 비어 있을 수 있습니다.",
+                            대기 시간 안에 실시간 데이터가 오지 않은 종목(장 마감 등)은 REST로 마지막 가격과 \
+                            호가 스냅샷을 대신 채웁니다(source: \"rest\").",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -79,20 +291,99 @@ struct Snapshot {
     orderbook: Option<Value>,
 }
 
-async fn get_quotes(auth: &SharedAuth, args: &Value) -> Result<Value> {
-    let mut codes: Vec<String> = args["codes"]
-        .as_array()
-        .ok_or_else(|| anyhow!("`codes`(문자열 배열)가 필요합니다"))?
-        .iter()
-        .filter_map(|c| c.as_str())
-        .map(normalize_code)
-        .filter(|c| !c.is_empty())
-        .collect();
-    codes.sort();
-    codes.dedup();
-    if codes.is_empty() {
-        bail!("`codes`가 비어 있습니다");
+async fn get_prices(auth: &SharedAuth, args: &Value) -> Result<Value> {
+    let codes = parse_codes(args)?;
+    if codes.len() > MAX_PRICE_SYMBOLS {
+        bail!("한 번에 최대 {MAX_PRICE_SYMBOLS}종목까지 조회할 수 있습니다");
     }
+    let prices = fetch_prices(auth, &codes).await?;
+    let missing: Vec<&String> = codes.iter().filter(|c| !prices.contains_key(*c)).collect();
+    let mut out = json!({ "prices": prices });
+    if !missing.is_empty() {
+        out["not_found"] = json!(missing);
+    }
+    Ok(out)
+}
+
+async fn get_candles(auth: &SharedAuth, args: &Value) -> Result<Value> {
+    let code = normalize_code(
+        args["code"]
+            .as_str()
+            .ok_or_else(|| anyhow!("`code`(문자열)가 필요합니다"))?,
+    );
+    if code.is_empty() {
+        bail!("`code`가 비어 있습니다");
+    }
+    let interval = args["interval"].as_str().unwrap_or("1d");
+    if !matches!(interval, "1d" | "1m") {
+        bail!("`interval`은 1d 또는 1m만 가능합니다");
+    }
+    let count = args["count"].as_u64().unwrap_or(DEFAULT_CANDLES).clamp(1, 200).to_string();
+    let adjusted = args["adjusted"].as_bool().unwrap_or(true).to_string();
+
+    let mut query = vec![
+        ("symbol", code.as_str()),
+        ("interval", interval),
+        ("count", count.as_str()),
+        ("adjusted", adjusted.as_str()),
+    ];
+    if let Some(b) = args["before"].as_str().filter(|s| !s.is_empty()) {
+        query.push(("before", b)); // reqwest가 `+`를 %2B로 인코딩
+    }
+    let mut out = api_get(auth, "/api/v1/candles", &query).await?;
+    out["symbol"] = json!(code);
+    out["interval"] = json!(interval);
+    Ok(out)
+}
+
+async fn get_rankings(auth: &SharedAuth, args: &Value) -> Result<Value> {
+    let market = args["market"]
+        .as_str()
+        .map(str::to_uppercase)
+        .ok_or_else(|| anyhow!("`market`(KR 또는 US)이 필요합니다"))?;
+    if !matches!(market.as_str(), "KR" | "US") {
+        bail!("`market`은 KR 또는 US만 가능합니다");
+    }
+    let kind = args["type"]
+        .as_str()
+        .map(str::to_uppercase)
+        .unwrap_or_else(|| "MARKET_TRADING_VOLUME".into());
+    if !RANKING_TYPES.contains(&kind.as_str()) {
+        bail!("`type`은 {} 중 하나여야 합니다", RANKING_TYPES.join(", "));
+    }
+    let movers = matches!(kind.as_str(), "TOP_GAINERS" | "TOP_LOSERS");
+    let duration = args["duration"]
+        .as_str()
+        .unwrap_or(if movers { "1d" } else { "realtime" });
+    if !RANKING_DURATIONS.contains(&duration) {
+        bail!("`duration`은 {} 중 하나여야 합니다", RANKING_DURATIONS.join(", "));
+    }
+    if movers && duration == "realtime" {
+        bail!("{kind}는 realtime을 지원하지 않습니다 (1d 이상 사용)");
+    }
+    let count = args["count"].as_u64().unwrap_or(DEFAULT_RANKINGS).clamp(1, 100).to_string();
+    let exclude = args["exclude_caution"].as_bool().unwrap_or(false).to_string();
+
+    let mut out = api_get(
+        auth,
+        "/api/v1/rankings",
+        &[
+            ("type", kind.as_str()),
+            ("marketCountry", market.as_str()),
+            ("duration", duration),
+            ("count", count.as_str()),
+            ("excludeInvestmentCaution", exclude.as_str()),
+        ],
+    )
+    .await?;
+    out["type"] = json!(kind);
+    out["market"] = json!(market);
+    out["duration"] = json!(duration);
+    Ok(out)
+}
+
+async fn get_quotes(auth: &SharedAuth, args: &Value) -> Result<Value> {
+    let codes = parse_codes(args)?;
     if codes.len() * 2 > MAX_SUBS_PER_CONN {
         bail!("한 번에 최대 {}종목까지 조회할 수 있습니다", MAX_SUBS_PER_CONN / 2);
     }
@@ -104,15 +395,7 @@ async fn get_quotes(auth: &SharedAuth, args: &Value) -> Result<Value> {
     // 401이면 토큰을 버리고 한 번만 재시도
     let mut ws = None;
     for attempt in 0..2 {
-        let token = {
-            let mut guard = auth.lock().await;
-            if guard.is_none() {
-                // 시작 시 없었더라도 그 사이 파일이 생겼을 수 있으니 매번 재시도
-                let (id, secret) = load_credentials()?;
-                *guard = Some(TokenCache::new(id, secret));
-            }
-            guard.as_mut().expect("방금 채움").get().await?
-        };
+        let token = token(auth).await?;
         let mut req = WS_URL.into_client_request()?;
         req.headers_mut().insert(
             "Authorization",
@@ -124,11 +407,7 @@ async fn get_quotes(auth: &SharedAuth, args: &Value) -> Result<Value> {
                 break;
             }
             Err(WsError::Http(resp)) => match resp.status().as_u16() {
-                401 if attempt == 0 => {
-                    if let Some(c) = auth.lock().await.as_mut() {
-                        c.invalidate();
-                    }
-                }
+                401 if attempt == 0 => invalidate(auth).await,
                 403 => bail!("403: 허용 IP 미등록 (WTS > Open API > 허용 IP 관리 확인)"),
                 s => bail!("웹소켓 연결 실패: HTTP {s}"),
             },
@@ -185,6 +464,52 @@ async fn get_quotes(auth: &SharedAuth, args: &Value) -> Result<Value> {
     }
     let _ = ws.close(None).await;
 
+    // ── REST 보충: 대기 시간 안에 실시간 데이터가 안 온 종목 (장 마감·거래 없음 등)
+    let no_trade: Vec<String> = snaps
+        .iter()
+        .filter(|(_, s)| s.trade.is_none())
+        .map(|(c, _)| c.clone())
+        .collect();
+    let no_book: Vec<String> = snaps
+        .iter()
+        .filter(|(_, s)| s.orderbook.is_none())
+        .map(|(c, _)| c.clone())
+        .collect();
+    let mut rest_errors: Vec<String> = Vec::new();
+
+    if !no_trade.is_empty() {
+        match fetch_prices(auth, &no_trade).await {
+            Ok(prices) => {
+                for (code, p) in prices {
+                    if let Some(s) = snaps.get_mut(&code) {
+                        s.trade = Some(json!({
+                            "source": "rest",
+                            "price": p["lastPrice"],
+                            "timestamp": p["timestamp"],
+                            "currency": p["currency"],
+                        }));
+                    }
+                }
+            }
+            Err(e) => rest_errors.push(format!("현재가: {e:#}")),
+        }
+    }
+    let books = futures_util::future::join_all(
+        no_book.iter().map(|c| async move { (c.clone(), fetch_orderbook(auth, c).await) }),
+    )
+    .await;
+    for (code, r) in books {
+        match r {
+            Ok(mut b) => {
+                b["source"] = json!("rest");
+                if let Some(s) = snaps.get_mut(&code) {
+                    s.orderbook = Some(b);
+                }
+            }
+            Err(e) => rest_errors.push(format!("{code} 호가: {e:#}")),
+        }
+    }
+
     let mut incomplete = Vec::new();
     let quotes: serde_json::Map<String, Value> = snaps
         .into_iter()
@@ -200,11 +525,23 @@ async fn get_quotes(auth: &SharedAuth, args: &Value) -> Result<Value> {
     if !rejected.is_empty() {
         out["rejected"] = Value::Array(rejected);
     }
-    if !incomplete.is_empty() {
-        out["note"] = json!(format!(
-            "{wait}초 안에 체결 또는 호가가 오지 않은 종목: {} (장 마감/거래 없음일 수 있음, null로 표시)",
-            incomplete.join(", ")
+    let mut notes = Vec::new();
+    if !no_trade.is_empty() || !no_book.is_empty() {
+        notes.push(format!(
+            "{wait}초 안에 실시간 데이터가 오지 않아 REST 스냅샷(source: \"rest\")으로 대체: 체결 [{}], 호가 [{}]. \
+             장 마감 후면 trade.price는 마지막 가격(종가)",
+            no_trade.join(", "),
+            no_book.join(", ")
         ));
+    }
+    if !incomplete.is_empty() {
+        notes.push(format!("데이터 없음(null): {}", incomplete.join(", ")));
+    }
+    if !rest_errors.is_empty() {
+        notes.push(format!("REST 오류: {}", rest_errors.join(" / ")));
+    }
+    if !notes.is_empty() {
+        out["note"] = json!(notes.join(" | "));
     }
     Ok(out)
 }
@@ -234,7 +571,7 @@ async fn handle_request(auth: SharedAuth, id: Value, method: &str, params: Value
                     "protocolVersion": version,
                     "capabilities": { "tools": {} },
                     "serverInfo": { "name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "토스증권 실시간 시세 조회 서버. get_quotes 도구로 국내(6자리 코드)·해외(티커) 종목의 체결가와 호가를 조회."
+                    "instructions": "토스증권 시세 조회 서버. 가격만 필요하면 get_prices(REST, 즉시·장 마감 후에도 종가), 실시간 체결·호가가 필요하면 get_quotes(웹소켓, 안 오면 REST로 보충), 종가·일봉/분봉 추이는 get_candles, 거래량·거래대금·급등락 순위는 get_rankings. 국내는 6자리 코드, 해외는 티커."
                 }),
             )
         }
@@ -242,11 +579,16 @@ async fn handle_request(auth: SharedAuth, id: Value, method: &str, params: Value
         "tools/list" => ok(&id, tool_list()),
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
-            if name != "get_quotes" {
-                return err(&id, -32602, format!("알 수 없는 도구: {name}"));
-            }
+            let args = &params["arguments"];
+            let result = match name {
+                "get_quotes" => get_quotes(&auth, args).await,
+                "get_prices" => get_prices(&auth, args).await,
+                "get_candles" => get_candles(&auth, args).await,
+                "get_rankings" => get_rankings(&auth, args).await,
+                _ => return err(&id, -32602, format!("알 수 없는 도구: {name}")),
+            };
             // 도구 실행 실패는 프로토콜 에러가 아니라 isError 결과로 돌려줘야 모델이 읽을 수 있음
-            let (text, is_error) = match get_quotes(&auth, &params["arguments"]).await {
+            let (text, is_error) = match result {
                 Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_default(), false),
                 Err(e) => (format!("{e:#}"), true),
             };
