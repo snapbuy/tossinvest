@@ -275,7 +275,11 @@ fn tool_list() -> Value {
             "description": "내 종합매매 계좌의 잔고를 조회합니다(읽기 전용). 계좌별로 \
                             현금 매수가능금액(KRW·USD, 미수 미발생 기준)과 보유 주식 요약\
                             (투자원금·평가금액·손익·일간손익, 통화별 합산)과 종목별 내역을 돌려줍니다. \
-                            금액은 문자열 decimal, rate는 소수비율(0.15 = 15%). 계좌번호는 끝 4자리만 표시.",
+                            금액은 문자열 decimal, rate는 소수비율(0.15 = 15%). 계좌번호는 끝 4자리만 표시. \
+                            요약 profitLoss의 rateByCurrency는 통화별 손익/투자원금으로 직접 계산한 수익률. \
+                            한 통화만 보유하면 rate·rateAfterCost도 그 값이며, 토스가 준 원래 값\
+                            (원화 환산 기준으로 보임, 환율 변동 포함)은 tossRate·tossRateAfterCost에 있음. \
+                            여러 통화를 보유하면 rate는 토스 원래 값 그대로.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -434,6 +438,45 @@ fn or_error(r: Result<Value>) -> Value {
     r.unwrap_or_else(|e| json!({ "error": e.to_string() }))
 }
 
+/// 보유 요약의 profitLoss.rate는 원화 환산 기준(환율 변동 포함)으로 보여 달러 보유분의
+/// 실제 수익률과 어긋난다. 통화별로 손익/투자원금을 직접 계산해 rateByCurrency에 넣고,
+/// 한 통화만 보유 중이면 rate·rateAfterCost를 그 값으로 바꾼다(원래 값은 tossRate*로 보존).
+fn fix_summary_rates(holdings: &mut Value) {
+    let num = |v: &Value| v.as_str().and_then(|s| s.parse::<f64>().ok());
+    let fmt = |x: f64| Value::String(format!("{x:.4}"));
+
+    let mut by_currency = serde_json::Map::new();
+    for c in ["krw", "usd"] {
+        let Some(purchase) = num(&holdings["totalPurchaseAmount"][c]).filter(|p| *p > 0.0) else {
+            continue;
+        };
+        let pl = &holdings["profitLoss"];
+        let mut r = serde_json::Map::new();
+        if let Some(a) = num(&pl["amount"][c]) {
+            r.insert("rate".into(), fmt(a / purchase));
+        }
+        if let Some(a) = num(&pl["amountAfterCost"][c]) {
+            r.insert("rateAfterCost".into(), fmt(a / purchase));
+        }
+        by_currency.insert(c.into(), Value::Object(r));
+    }
+
+    let Some(pl) = holdings["profitLoss"].as_object_mut() else { return };
+    if by_currency.len() == 1 {
+        let only = by_currency.values().next().cloned().unwrap_or_default();
+        for (key, orig) in [("rate", "tossRate"), ("rateAfterCost", "tossRateAfterCost")] {
+            if let Some(v) = only.get(key) {
+                if let Some(old) = pl.insert(key.into(), v.clone()) {
+                    pl.insert(orig.into(), old);
+                }
+            }
+        }
+    }
+    if !by_currency.is_empty() {
+        pl.insert("rateByCurrency".into(), Value::Object(by_currency));
+    }
+}
+
 async fn get_balance(auth: &SharedAuth, args: &Value) -> Result<Value> {
     let wanted = args["account_seq"].as_i64();
     let symbol = args["symbol"]
@@ -474,7 +517,7 @@ async fn get_balance(auth: &SharedAuth, args: &Value) -> Result<Value> {
             "accountNo": mask_account_no(a["accountNo"].as_str().unwrap_or("")),
             "accountType": a["accountType"],
             "cashBuyingPower": { "KRW": cash(krw), "USD": cash(usd) },
-            "holdings": or_error(holdings),
+            "holdings": or_error(holdings.map(|mut h| { fix_summary_rates(&mut h); h })),
         }));
     }
     Ok(json!({ "accounts": out }))
@@ -757,4 +800,49 @@ async fn main() -> Result<()> {
     drop(tx);
     let _ = tokio::time::timeout(Duration::from_secs(MAX_WAIT_SECS + 5), writer).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summary_rate_recomputed_for_single_currency() {
+        let mut h = json!({
+            "totalPurchaseAmount": { "krw": "0", "usd": "15.699988" },
+            "profitLoss": {
+                "amount": { "krw": "0", "usd": "0.201346" },
+                "amountAfterCost": { "krw": "0", "usd": "0.181346" },
+                "rate": "0.0084",
+                "rateAfterCost": "0.0068"
+            }
+        });
+        fix_summary_rates(&mut h);
+        let pl = &h["profitLoss"];
+        assert_eq!(pl["rate"], "0.0128");
+        assert_eq!(pl["rateAfterCost"], "0.0116");
+        assert_eq!(pl["tossRate"], "0.0084");
+        assert_eq!(pl["tossRateAfterCost"], "0.0068");
+        assert_eq!(pl["rateByCurrency"]["usd"]["rate"], "0.0128");
+        assert!(pl["rateByCurrency"].get("krw").is_none());
+    }
+
+    #[test]
+    fn summary_rate_kept_for_mixed_currencies() {
+        let mut h = json!({
+            "totalPurchaseAmount": { "krw": "100000", "usd": "100" },
+            "profitLoss": {
+                "amount": { "krw": "5000", "usd": "-2" },
+                "amountAfterCost": { "krw": "4900", "usd": "-2.1" },
+                "rate": "0.0123",
+                "rateAfterCost": "0.0111"
+            }
+        });
+        fix_summary_rates(&mut h);
+        let pl = &h["profitLoss"];
+        assert_eq!(pl["rate"], "0.0123");
+        assert!(pl.get("tossRate").is_none());
+        assert_eq!(pl["rateByCurrency"]["krw"]["rate"], "0.0500");
+        assert_eq!(pl["rateByCurrency"]["usd"]["rate"], "-0.0200");
+    }
 }
