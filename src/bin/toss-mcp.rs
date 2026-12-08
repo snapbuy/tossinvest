@@ -11,6 +11,8 @@
 //!     → REST GET /api/v1/candles. OHLCV (종가·추이), 최신 봉이 첫 요소.
 //!   get_rankings { market: KR|US, type?, duration?, count?: 1~100, exclude_caution? }
 //!     → REST GET /api/v1/rankings. 거래량·거래대금·급등락 순위.
+//!   get_balance { account_seq?, symbol? }
+//!     → REST /api/v1/accounts + /holdings + /buying-power(KRW·USD). 읽기 전용, 주문 기능 없음.
 //!   get_quotes { codes: ["005930", "AAPL", ...], wait_secs?: 1~30 }
 //!     → 웹소켓으로 잠깐 구독해서 종목별 최신 체결/호가를 받아 돌려준다.
 //!       대기 시간 안에 안 온 종목은 REST(/prices, /orderbook)로 보충.
@@ -87,12 +89,26 @@ fn http() -> &'static reqwest::Client {
 
 /// REST GET → 성공 envelope의 `result`. 401이면 토큰을 버리고 한 번만 재시도.
 async fn api_get(auth: &SharedAuth, path: &str, query: &[(&str, &str)]) -> Result<Value> {
+    api_get_as(auth, path, query, None).await
+}
+
+/// 계좌 컨텍스트 API용: `X-Tossinvest-Account: <accountSeq>` 헤더를 붙인다.
+async fn api_get_as(
+    auth: &SharedAuth,
+    path: &str,
+    query: &[(&str, &str)],
+    account: Option<i64>,
+) -> Result<Value> {
     for attempt in 0..2 {
         let tok = token(auth).await?;
-        let resp = http()
+        let mut req = http()
             .get(format!("{API_BASE}{path}"))
             .query(query)
-            .bearer_auth(&tok)
+            .bearer_auth(&tok);
+        if let Some(seq) = account {
+            req = req.header("X-Tossinvest-Account", seq.to_string());
+        }
+        let resp = req
             .send()
             .await
             .map_err(|e| anyhow!("{path} 요청 실패: {e}"))?;
@@ -254,6 +270,27 @@ fn tool_list() -> Value {
             },
             "annotations": { "readOnlyHint": true, "openWorldHint": true }
         }, {
+            "name": "get_balance",
+            "title": "토스증권 계좌 잔고 조회",
+            "description": "내 종합매매 계좌의 잔고를 조회합니다(읽기 전용). 계좌별로 \
+                            현금 매수가능금액(KRW·USD, 미수 미발생 기준)과 보유 주식 요약\
+                            (투자원금·평가금액·손익·일간손익, 통화별 합산)과 종목별 내역을 돌려줍니다. \
+                            금액은 문자열 decimal, rate는 소수비율(0.15 = 15%). 계좌번호는 끝 4자리만 표시.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "account_seq": {
+                        "type": "integer",
+                        "description": "특정 계좌만 조회(accountSeq). 생략하면 전체 계좌"
+                    },
+                    "symbol": {
+                        "type": "string",
+                        "description": "특정 종목만 보유내역 조회 (국내 6자리 코드 또는 해외 티커)"
+                    }
+                }
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": true }
+        }, {
             "name": "get_quotes",
             "title": "토스증권 실시간 시세 조회",
             "description": "토스증권 Open API 웹소켓으로 종목의 최신 체결가(price, volume, timestamp, currency)와 \
@@ -380,6 +417,67 @@ async fn get_rankings(auth: &SharedAuth, args: &Value) -> Result<Value> {
     out["market"] = json!(market);
     out["duration"] = json!(duration);
     Ok(out)
+}
+
+/// 계좌번호는 끝 4자리만 남기고 가림
+fn mask_account_no(no: &str) -> String {
+    let n = no.chars().count();
+    if n <= 4 {
+        return "*".repeat(n);
+    }
+    let tail: String = no.chars().skip(n - 4).collect();
+    format!("{}{tail}", "*".repeat(n - 4))
+}
+
+/// 부분 실패는 전체를 실패시키지 않고 `{error: ...}`로 표시
+fn or_error(r: Result<Value>) -> Value {
+    r.unwrap_or_else(|e| json!({ "error": e.to_string() }))
+}
+
+async fn get_balance(auth: &SharedAuth, args: &Value) -> Result<Value> {
+    let wanted = args["account_seq"].as_i64();
+    let symbol = args["symbol"]
+        .as_str()
+        .map(normalize_code)
+        .filter(|s| !s.is_empty());
+
+    let accounts = api_get(auth, "/api/v1/accounts", &[]).await?;
+    let accounts: Vec<Value> = accounts
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| wanted.is_none() || a["accountSeq"].as_i64() == wanted)
+        .collect();
+    if accounts.is_empty() {
+        return Ok(match wanted {
+            Some(seq) => json!({ "accounts": [], "note": format!("accountSeq {seq} 계좌가 없습니다") }),
+            None => json!({ "accounts": [], "note": "조회 가능한 계좌가 없습니다" }),
+        });
+    }
+
+    let mut out = Vec::new();
+    for a in accounts {
+        let Some(seq) = a["accountSeq"].as_i64() else { continue };
+        let holdings_q: Vec<(&str, &str)> = symbol.iter().map(|s| ("symbol", s.as_str())).collect();
+        let (holdings, krw, usd) = tokio::join!(
+            api_get_as(auth, "/api/v1/holdings", &holdings_q, Some(seq)),
+            api_get_as(auth, "/api/v1/buying-power", &[("currency", "KRW")], Some(seq)),
+            api_get_as(auth, "/api/v1/buying-power", &[("currency", "USD")], Some(seq)),
+        );
+        let cash = |r: Result<Value>| match r {
+            Ok(v) => v["cashBuyingPower"].clone(),
+            Err(e) => json!({ "error": e.to_string() }),
+        };
+        out.push(json!({
+            "accountSeq": seq,
+            "accountNo": mask_account_no(a["accountNo"].as_str().unwrap_or("")),
+            "accountType": a["accountType"],
+            "cashBuyingPower": { "KRW": cash(krw), "USD": cash(usd) },
+            "holdings": or_error(holdings),
+        }));
+    }
+    Ok(json!({ "accounts": out }))
 }
 
 async fn get_quotes(auth: &SharedAuth, args: &Value) -> Result<Value> {
@@ -571,7 +669,7 @@ async fn handle_request(auth: SharedAuth, id: Value, method: &str, params: Value
                     "protocolVersion": version,
                     "capabilities": { "tools": {} },
                     "serverInfo": { "name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "토스증권 시세 조회 서버. 가격만 필요하면 get_prices(REST, 즉시·장 마감 후에도 종가), 실시간 체결·호가가 필요하면 get_quotes(웹소켓, 안 오면 REST로 보충), 종가·일봉/분봉 추이는 get_candles, 거래량·거래대금·급등락 순위는 get_rankings. 국내는 6자리 코드, 해외는 티커."
+                    "instructions": "토스증권 시세 조회 서버. 가격만 필요하면 get_prices(REST, 즉시·장 마감 후에도 종가), 실시간 체결·호가가 필요하면 get_quotes(웹소켓, 안 오면 REST로 보충), 종가·일봉/분봉 추이는 get_candles, 거래량·거래대금·급등락 순위는 get_rankings, 내 계좌 잔고·보유종목·매수가능금액은 get_balance(읽기 전용). 국내는 6자리 코드, 해외는 티커."
                 }),
             )
         }
@@ -585,6 +683,7 @@ async fn handle_request(auth: SharedAuth, id: Value, method: &str, params: Value
                 "get_prices" => get_prices(&auth, args).await,
                 "get_candles" => get_candles(&auth, args).await,
                 "get_rankings" => get_rankings(&auth, args).await,
+                "get_balance" => get_balance(&auth, args).await,
                 _ => return err(&id, -32602, format!("알 수 없는 도구: {name}")),
             };
             // 도구 실행 실패는 프로토콜 에러가 아니라 isError 결과로 돌려줘야 모델이 읽을 수 있음
