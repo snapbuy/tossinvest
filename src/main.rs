@@ -7,6 +7,11 @@
 //!   cargo run --release -- 005930 000660 AAPL TSLA NVDA   (국내+해외 혼합 가능)
 //!
 //! 종목코드를 생략하면 삼성전자(005930)만 구독합니다.
+//!
+//! 랭킹 모드: toss-ticker --rank [KR|US] [volume|amount|gainers|losers|...] [-n N] [-e 초]
+//!   (자세한 옵션은 toss-ticker --rank --help)
+
+mod rank;
 
 use std::{
     collections::BTreeMap,
@@ -221,10 +226,21 @@ async fn run_session(
 async fn main() -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--rank") {
+        let opts = rank::parse_args(&args[1..])?;
+        let (client_id, client_secret) = load_credentials()?;
+        let auth = TokenCache::new(client_id, client_secret);
+        return tokio::select! {
+            r = rank::run(opts, auth) => r,
+            _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
+        };
+    }
+
     let (client_id, client_secret) = load_credentials()?;
 
-    let mut codes: Vec<String> = env::args()
-        .skip(1)
+    let mut codes: Vec<String> = args
+        .into_iter()
         .map(|c| if is_kr(&c) { c } else { c.to_uppercase() })
         .collect();
     if codes.is_empty() {
