@@ -207,12 +207,13 @@ fn confirm(prompt: &str) -> Result<bool> {
     Ok(matches!(line.trim().to_lowercase().as_str(), "y" | "yes"))
 }
 
-async fn place(api: &mut Api, side: &str, a: &Args) -> Result<()> {
+/// 주문 요청 본문을 만들고 검증한다 (네트워크 없음). (본문, 확인 화면용 요약) 반환.
+fn build_order(side: &str, a: &Args, client_order_id: &str) -> Result<(Value, String)> {
     let symbol = normalize_code(a.positional.first().ok_or_else(|| anyhow!("종목이 필요합니다\n\n{USAGE}"))?);
     let kr = is_kr(&symbol);
     let currency = if kr { "KRW" } else { "USD" };
 
-    let mut body = json!({ "clientOrderId": client_order_id(), "symbol": symbol, "side": side });
+    let mut body = json!({ "clientOrderId": client_order_id, "symbol": symbol, "side": side });
     let summary;
     if let Some(amount) = &a.amount {
         if kr {
@@ -256,6 +257,17 @@ async fn place(api: &mut Api, side: &str, a: &Args) -> Result<()> {
     if a.high_value {
         body["confirmHighValueOrder"] = json!(true);
     }
+    Ok((body, summary))
+}
+
+fn print_dry_run(body: &Value) -> Result<()> {
+    println!("\n[dry-run] 전송하지 않음. 보낼 요청:\nPOST /api/v1/orders\n{}", serde_json::to_string_pretty(body)?);
+    Ok(())
+}
+
+async fn place(api: &mut Api, side: &str, a: &Args, body: Value, summary: String) -> Result<()> {
+    let symbol = body["symbol"].as_str().unwrap_or_default().to_string();
+    let currency = if is_kr(&symbol) { "KRW" } else { "USD" };
 
     let account = api.account(a.account).await?;
 
@@ -306,8 +318,7 @@ async fn place(api: &mut Api, side: &str, a: &Args) -> Result<()> {
     println!("{color}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\x1b[0m");
 
     if a.dry_run {
-        println!("\n[dry-run] 전송하지 않음. 보낼 요청:\nPOST /api/v1/orders\n{}", serde_json::to_string_pretty(&body)?);
-        return Ok(());
+        return print_dry_run(&body);
     }
     if !confirm(&format!("\n위 내용으로 {side_ko} 주문을 전송할까요?"))? {
         println!("취소했습니다. 주문을 보내지 않았습니다.");
@@ -408,16 +419,139 @@ async fn main() -> Result<()> {
         bail!("알 수 없는 명령: {cmd}\n\n{USAGE}");
     }
 
-    let (id, secret) = load_credentials()?;
+    // 주문 본문은 인증 전에 만들고 검증한다 → 입력 오류는 키 없이도 바로 드러남
+    let order = match cmd.as_str() {
+        "buy" => Some(build_order("BUY", &args, &client_order_id())?),
+        "sell" => Some(build_order("SELL", &args, &client_order_id())?),
+        _ => None,
+    };
+
+    let (id, secret) = match load_credentials() {
+        Ok(c) => c,
+        // 인증 정보가 없어도 dry-run 주문은 검증된 요청 본문까지는 보여준다
+        Err(e) if args.dry_run && order.is_some() => {
+            eprintln!("인증 정보를 불러오지 못해 계좌·시세 조회 없이 요청 본문만 출력합니다: {e:#}");
+            return print_dry_run(&order.unwrap().0);
+        }
+        Err(e) => return Err(e),
+    };
     let mut api = Api {
         http: reqwest::Client::builder().timeout(Duration::from_secs(15)).build()?,
         auth: TokenCache::new(id, secret),
     };
     match cmd.as_str() {
-        "buy" => place(&mut api, "BUY", &args).await,
-        "sell" => place(&mut api, "SELL", &args).await,
+        "buy" | "sell" => {
+            let (body, summary) = order.expect("buy/sell은 위에서 본문을 만든다");
+            let side = if cmd == "buy" { "BUY" } else { "SELL" };
+            place(&mut api, side, &args, body, summary).await
+        }
         "list" | "ls" => list(&mut api, &args).await,
         "cancel" => cancel(&mut api, &args).await,
         _ => unreachable!(),
+    }
+}
+
+// ───────────────────────── 테스트 ─────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &str) -> Args {
+        let v: Vec<String> = s.split_whitespace().map(String::from).collect();
+        parse(&v).unwrap()
+    }
+
+    fn build(side: &str, s: &str) -> Result<(Value, String)> {
+        build_order(side, &args(s), "cid-1")
+    }
+
+    fn err(side: &str, s: &str) -> String {
+        format!("{:#}", build(side, s).unwrap_err())
+    }
+
+    #[test]
+    fn parse_reads_dry_run_and_options() {
+        let a = args("aapl 3 -p 190.5 --tif cls --account 2 --dry-run --high-value");
+        assert!(a.dry_run && a.high_value);
+        assert_eq!(a.positional, ["aapl", "3"]);
+        assert_eq!(a.price.as_deref(), Some("190.5"));
+        assert_eq!(a.tif.as_deref(), Some("CLS"));
+        assert_eq!(a.account, Some(2));
+        assert!(!args("aapl 3").dry_run);
+    }
+
+    #[test]
+    fn parse_rejects_unknown_flag_and_missing_value() {
+        let v = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        assert!(parse(&v("aapl 1 --dryrun")).is_err());
+        assert!(parse(&v("aapl 1 -p")).is_err());
+        assert!(parse(&v("--account x")).is_err());
+    }
+
+    #[test]
+    fn decimal_validation() {
+        for ok in ["1", "0.5", "190.25", "10"] {
+            assert_eq!(decimal(ok, "x").unwrap(), ok);
+        }
+        for bad in ["0", "0.0", "", "1.", ".5", "1.2.3", "-1", "1e3", "abc"] {
+            assert!(decimal(bad, "x").is_err(), "{bad} should be rejected");
+        }
+    }
+
+    #[test]
+    fn us_limit_buy_body() {
+        let (b, summary) = build("BUY", "aapl 3 -p 190.5 --tif cls").unwrap();
+        assert_eq!(
+            b,
+            json!({
+                "clientOrderId": "cid-1", "symbol": "AAPL", "side": "BUY",
+                "quantity": "3", "orderType": "LIMIT", "price": "190.5", "timeInForce": "CLS"
+            })
+        );
+        assert!(summary.contains("190.5 USD") && summary.contains("3주"));
+    }
+
+    #[test]
+    fn kr_market_sell_body() {
+        let (b, _) = build("SELL", "005930 10").unwrap();
+        assert_eq!(
+            b,
+            json!({ "clientOrderId": "cid-1", "symbol": "005930", "side": "SELL", "quantity": "10", "orderType": "MARKET" })
+        );
+    }
+
+    #[test]
+    fn us_amount_order_body() {
+        let (b, summary) = build("BUY", "tsla --amount 25.5 --high-value").unwrap();
+        assert_eq!(
+            b,
+            json!({
+                "clientOrderId": "cid-1", "symbol": "TSLA", "side": "BUY",
+                "orderType": "MARKET", "orderAmount": "25.5", "confirmHighValueOrder": true
+            })
+        );
+        assert!(summary.contains("$25.5"));
+    }
+
+    #[test]
+    fn fractional_quantity_only_for_us_market_sell() {
+        assert!(build("SELL", "aapl 0.5").is_ok());
+        assert!(err("BUY", "aapl 0.5").contains("소수점"));
+        assert!(err("SELL", "aapl 0.5 -p 100").contains("소수점"));
+        assert!(err("SELL", "005930 0.5").contains("소수점"));
+    }
+
+    #[test]
+    fn invalid_orders_are_rejected() {
+        assert!(err("BUY", "").contains("종목"));
+        assert!(err("BUY", "aapl").contains("수량"));
+        assert!(err("BUY", "aapl 1 2").contains("너무 많"));
+        assert!(err("BUY", "aapl 0").contains("0보다"));
+        assert!(err("BUY", "aapl 1 -p 0").contains("0보다"));
+        assert!(err("BUY", "aapl 1 --tif GTC").contains("--tif"));
+        assert!(err("BUY", "005930 --amount 100").contains("미국"));
+        assert!(err("BUY", "aapl 1 --amount 100").contains("--amount"));
+        assert!(err("BUY", "aapl --amount 100 -p 5").contains("--amount"));
     }
 }
