@@ -590,6 +590,22 @@ fn check_tp_qty(qty: &str, kr: bool, market: bool) -> Result<()> {
     Ok(())
 }
 
+/// 소수점 수량 조건주문이 invalid-request로 거절되면 원인과 대안을 덧붙인다.
+/// 토스는 소수점 수량을 "미국 시장가 매도, 정규장 시작~종료 1시간 전"에만 받는데(FAQ),
+/// 조건주문은 정규장 밖에서도 발동할 수 있어 소수점 수량을 거절하는 것으로 보인다 (문서 미기재).
+fn explain_tp_error(e: anyhow::Error, qty: &str) -> anyhow::Error {
+    let msg = format!("{e:#}");
+    if qty.contains('.') && msg.contains("invalid-request") {
+        anyhow!(
+            "{msg}\n  원인 추정: 소수점 수량({qty}주)은 조건주문으로 받지 않는 것으로 보입니다.\n  \
+             - 1주 이상 보유 중이면 정수 수량으로 다시 시도: toss-order take-profit <종목> <R%> <정수수량>\n  \
+             - 소수점 보유분은 정규장(종료 1시간 전까지)에 `toss-order sell <종목> --amount all`로 직접 매도"
+        )
+    } else {
+        e
+    }
+}
+
 /// 보유분 익절: SINGLE 매도 조건주문 본문
 fn build_take_profit(
     symbol: &str,
@@ -731,12 +747,17 @@ async fn take_profit(api: &mut Api, a: &Args) -> Result<()> {
     }
     println!("  만료일    {expire}");
     println!("  계좌      accountSeq {account}");
+    if qty.contains('.') {
+        println!("  \x1b[33m주의: 소수점 수량은 조건주문에서 거절될 수 있습니다 (400 invalid-request 사례 있음)\x1b[0m");
+    }
     println!("\x1b[35m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\x1b[0m");
 
     if a.dry_run {
         return print_cond_dry_run(&body);
     }
-    submit_cond(api, account, &body, "\n위 내용으로 익절 조건주문을 등록할까요?").await
+    submit_cond(api, account, &body, "\n위 내용으로 익절 조건주문을 등록할까요?")
+        .await
+        .map_err(|e| explain_tp_error(e, &qty))
 }
 
 fn cond_line(o: &Value) -> String {
@@ -1247,5 +1268,17 @@ mod tests {
         let e = format!("{:#}", check_tp_qty("3.5", false, false).unwrap_err());
         assert!(e.contains("예: 3"), "{e}");
         assert!(check_tp_qty("1.5", true, true).is_err());
+    }
+
+    #[test]
+    fn fractional_take_profit_error_gets_hint() {
+        let e = explain_tp_error(anyhow!("HTTP 400 Bad Request [invalid-request] 잘못된 요청"), "0.122713");
+        let m = format!("{e:#}");
+        assert!(m.contains("소수점 수량(0.122713주)") && m.contains("--amount all"), "{m}");
+        // 정수 수량이거나 다른 오류면 그대로
+        let m = format!("{:#}", explain_tp_error(anyhow!("HTTP 400 Bad Request [invalid-request] x"), "3"));
+        assert!(!m.contains("원인 추정"));
+        let m = format!("{:#}", explain_tp_error(anyhow!("HTTP 422 [condition-already-met]"), "0.5"));
+        assert!(!m.contains("원인 추정"));
     }
 }
