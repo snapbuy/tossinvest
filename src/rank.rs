@@ -129,7 +129,7 @@ async fn api_get(
             auth.invalidate();
             continue;
         }
-        let body = resp.text().await.unwrap_or_default();
+        let body = toss_ticker::read_body(resp).await;
         match status.as_u16() {
             200..=299 => {}
             403 => bail!("403: 허용 IP 미등록 (WTS > Open API > 허용 IP 관리 확인)"),

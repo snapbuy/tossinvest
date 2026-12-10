@@ -31,7 +31,7 @@ use std::{
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
-use toss_ticker::{is_kr, load_credentials, normalize_code, TokenCache, API_BASE};
+use toss_ticker::{is_kr, load_credentials, normalize_code, read_body, TokenCache, API_BASE};
 
 const USAGE: &str = "\
 사용법:
@@ -101,8 +101,12 @@ impl Api {
                 self.auth.invalidate();
                 continue;
             }
-            let text = resp.text().await.unwrap_or_default();
+            let text = read_body(resp).await;
             let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            // 성공인데 본문을 해석하지 못하면 결과(주문ID 등)를 모르므로 조용히 넘어가지 않는다
+            if status.is_success() && v.is_null() && !text.trim().is_empty() {
+                bail!("HTTP {status} 응답을 해석하지 못했습니다: {text}\n  요청은 처리됐을 수 있으니 `toss-order list` / `list --cond`로 확인하세요.");
+            }
             if !status.is_success() {
                 let e = &v["error"];
                 let code = e["code"].as_str().unwrap_or("");
@@ -566,6 +570,26 @@ fn build_oto(a: &Args, client_order_id: &str, expire: &str) -> Result<(Value, St
     Ok((body, summary))
 }
 
+/// 소수점 수량은 일반 주문과 같은 규칙으로 미국 시장가 매도만 허용 (지정가 소수점은 서버가 거절)
+fn check_tp_qty(qty: &str, kr: bool, market: bool) -> Result<()> {
+    if !qty.contains('.') {
+        return Ok(());
+    }
+    if kr {
+        bail!("국내 주식은 소수점 수량으로 팔 수 없습니다: {qty}");
+    }
+    if !market {
+        let whole = qty.split('.').next().unwrap_or("0");
+        let hint = if whole.trim_start_matches('0').is_empty() {
+            String::new()
+        } else {
+            format!(", 또는 정수 수량 지정 (예: {whole})")
+        };
+        bail!("소수점 수량({qty}주)은 지정가로 팔 수 없습니다 (소수점은 미국 시장가 매도만 가능).\n  --market 을 붙여 조건 충족 시 시장가로 팔게 하세요{hint}");
+    }
+    Ok(())
+}
+
 /// 보유분 익절: SINGLE 매도 조건주문 본문
 fn build_take_profit(
     symbol: &str,
@@ -673,6 +697,7 @@ async fn take_profit(api: &mut Api, a: &Args) -> Result<()> {
     if qty.parse::<f64>().unwrap_or(0.0) > held_f {
         bail!("보유수량({held})보다 많이 팔 수 없습니다: {qty}");
     }
+    check_tp_qty(&qty, kr, a.market)?;
     let (base, base_label) = match &base_arg {
         Some(b) => (b.parse::<f64>()?, "기준가 (--base)"),
         None => (
@@ -1210,5 +1235,17 @@ mod tests {
         let l = cond_line(&o);
         assert!(l.contains("매수@190→190[WATCHING] ⇒ 매도@195.7→195.7[HOLDING]"), "{l}");
         assert!(l.contains("12-10 21:30") && l.ends_with("co-1"), "{l}");
+    }
+
+    #[test]
+    fn take_profit_fractional_quantity_rules() {
+        assert!(check_tp_qty("12", false, false).is_ok());
+        assert!(check_tp_qty("12", true, false).is_ok());
+        assert!(check_tp_qty("0.122713", false, true).is_ok());
+        let e = format!("{:#}", check_tp_qty("0.122713", false, false).unwrap_err());
+        assert!(e.contains("--market") && !e.contains("예:"), "{e}");
+        let e = format!("{:#}", check_tp_qty("3.5", false, false).unwrap_err());
+        assert!(e.contains("예: 3"), "{e}");
+        assert!(check_tp_qty("1.5", true, true).is_err());
     }
 }
