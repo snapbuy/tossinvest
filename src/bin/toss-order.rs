@@ -4,6 +4,8 @@
 //!   toss-order buy  <종목> --amount <달러>                        미국 시장가 금액 주문
 //!   toss-order sell <종목> <수량> [-p 가격] [--tif ...]           매도 (미국 시장가 매도만 소수점 수량 가능)
 //!   toss-order sell <종목> --amount <달러>
+//!   toss-order buy  <종목> --amount all                          미국: 매수가능 달러 전부로 시장가 매수
+//!   toss-order sell <종목> --amount all                          보유수량 전부 시장가 매도 (국내·미국)
 //!   toss-order list [--closed] [종목] [-n N]                      미체결(기본) / 종료된 주문
 //!   toss-order cancel <주문ID>                                    주문 취소
 //!
@@ -30,12 +32,15 @@ const USAGE: &str = "\
   toss-order buy  <종목> --amount <달러>          (미국 시장가 금액 주문, 정규장 중에만)
   toss-order sell <종목> <수량> [-p 가격] [--tif DAY|CLS|OPG]
   toss-order sell <종목> --amount <달러>
+  toss-order buy  <종목> --amount all             (미국, 매수가능 달러 전부)
+  toss-order sell <종목> --amount all             (국내·미국, 보유수량 전부 시장가 매도)
   toss-order list [--closed] [종목] [-n 개수]
   toss-order cancel <주문ID>
 
   -p, --price P     지정가 (생략하면 시장가)
   --tif T           DAY(기본) / CLS(미국 지정가 장마감) / OPG(국내 시가단일가)
-  --amount A        금액 주문 (달러, 미국 시장가 전용)
+  --amount A        금액 주문 (달러, 미국 시장가 전용). all이면 매수는 매수가능 금액 전부,
+                    매도는 보유수량 전부
   --high-value      1억원 이상 주문 확인 플래그 (API가 요구할 때만)
   --account N       accountSeq (생략 시 첫 계좌)
   --dry-run         실제로 보내지 않고 요청 내용만 출력
@@ -215,7 +220,17 @@ fn build_order(side: &str, a: &Args, client_order_id: &str) -> Result<(Value, St
 
     let mut body = json!({ "clientOrderId": client_order_id, "symbol": symbol, "side": side });
     let summary;
-    if let Some(amount) = &a.amount {
+    if let Some(amount) = a.amount.as_deref().filter(|s| is_all(s)) {
+        if a.positional.len() > 1 || a.price.is_some() || a.tif.is_some() {
+            bail!("--amount {amount}는 수량·가격·--tif와 함께 쓸 수 없습니다");
+        }
+        if side == "BUY" && kr {
+            bail!("매수 --amount all은 미국 주식 전용입니다 (국내 주식은 수량을 지정하세요)");
+        }
+        // 금액(매수) / 수량(매도)은 계좌 조회 후 fill_all()이 채운다
+        body["orderType"] = json!("MARKET");
+        summary = if side == "BUY" { "시장가 · 매수가능 금액 전부".to_string() } else { "시장가 · 보유수량 전부".to_string() };
+    } else if let Some(amount) = &a.amount {
         if kr {
             bail!("금액 주문(--amount)은 미국 주식 시장가 전용입니다");
         }
@@ -260,12 +275,40 @@ fn build_order(side: &str, a: &Args, client_order_id: &str) -> Result<(Value, St
     Ok((body, summary))
 }
 
+/// --amount all 인지
+fn is_all(s: &str) -> bool {
+    s.eq_ignore_ascii_case("all")
+}
+
+/// --amount all 주문 본문에 실제 금액(매수: 매수가능 달러, 센트 단위 내림) 또는
+/// 수량(매도: 보유수량 전부)을 채운다. 확인 화면용 설명을 반환.
+fn fill_all(side: &str, body: &mut Value, cash: Option<&str>, held: &str) -> Result<String> {
+    if side == "BUY" {
+        let cash = cash.map(|c| c.replace(',', "")).ok_or_else(|| anyhow!("매수가능 금액을 조회하지 못해 --amount all을 쓸 수 없습니다"))?;
+        // 센트 단위로 내림 (반올림하면 매수가능 금액을 넘을 수 있음)
+        let amount = match cash.split_once('.') {
+            Some((int, frac)) => {
+                let frac = &frac[..frac.len().min(2)];
+                if frac.trim_end_matches('0').is_empty() { int.to_string() } else { format!("{int}.{frac}") }
+            }
+            None => cash.clone(),
+        };
+        let amount = decimal(&amount, "매수가능 금액").map_err(|_| anyhow!("매수가능 금액이 없습니다 ({cash} USD)"))?;
+        body["orderAmount"] = json!(amount);
+        Ok(format!("${amount}어치"))
+    } else {
+        let qty = decimal(&held.replace(',', ""), "보유수량").map_err(|_| anyhow!("보유수량이 없어 매도할 수 없습니다 (보유 {held})"))?;
+        body["quantity"] = json!(qty);
+        Ok(format!("{qty}주"))
+    }
+}
+
 fn print_dry_run(body: &Value) -> Result<()> {
     println!("\n[dry-run] 전송하지 않음. 보낼 요청:\nPOST /api/v1/orders\n{}", serde_json::to_string_pretty(body)?);
     Ok(())
 }
 
-async fn place(api: &mut Api, side: &str, a: &Args, body: Value, summary: String) -> Result<()> {
+async fn place(api: &mut Api, side: &str, a: &Args, mut body: Value, mut summary: String) -> Result<()> {
     let symbol = body["symbol"].as_str().unwrap_or_default().to_string();
     let currency = if is_kr(&symbol) { "KRW" } else { "USD" };
 
@@ -295,7 +338,12 @@ async fn place(api: &mut Api, side: &str, a: &Args, body: Value, summary: String
         .and_then(|v| v["items"][0]["quantity"].as_str().map(String::from))
         .unwrap_or_else(|| "0".into());
 
-    let est = match (&a.amount, body["quantity"].as_str(), a.price.as_deref().or(last.as_deref())) {
+    if a.amount.as_deref().is_some_and(is_all) {
+        let what = fill_all(side, &mut body, cash.as_deref(), &held)?;
+        summary = format!("{summary} ({what})");
+    }
+
+    let est = match (body["orderAmount"].as_str(), body["quantity"].as_str(), a.price.as_deref().or(last.as_deref())) {
         (Some(amt), _, _) => amt.parse::<f64>().ok(),
         (None, Some(q), Some(p)) => Some(q.parse::<f64>().unwrap_or(0.0) * p.parse::<f64>().unwrap_or(0.0)),
         _ => None,
@@ -431,6 +479,9 @@ async fn main() -> Result<()> {
         // 인증 정보가 없어도 dry-run 주문은 검증된 요청 본문까지는 보여준다
         Err(e) if args.dry_run && order.is_some() => {
             eprintln!("인증 정보를 불러오지 못해 계좌·시세 조회 없이 요청 본문만 출력합니다: {e:#}");
+            if args.amount.as_deref().is_some_and(is_all) {
+                eprintln!("--amount all: 금액(매수)·수량(매도)은 계좌 조회 후 채워지므로 아래 본문에는 빠져 있습니다");
+            }
             return print_dry_run(&order.unwrap().0);
         }
         Err(e) => return Err(e),
@@ -553,5 +604,58 @@ mod tests {
         assert!(err("BUY", "005930 --amount 100").contains("미국"));
         assert!(err("BUY", "aapl 1 --amount 100").contains("--amount"));
         assert!(err("BUY", "aapl --amount 100 -p 5").contains("--amount"));
+    }
+
+    #[test]
+    fn amount_all_builds_market_order_without_value() {
+        let (b, summary) = build("BUY", "aapl --amount ALL").unwrap();
+        assert_eq!(b, json!({ "clientOrderId": "cid-1", "symbol": "AAPL", "side": "BUY", "orderType": "MARKET" }));
+        assert!(summary.contains("매수가능 금액 전부"));
+
+        let (b, summary) = build("SELL", "005930 --amount all").unwrap();
+        assert_eq!(b, json!({ "clientOrderId": "cid-1", "symbol": "005930", "side": "SELL", "orderType": "MARKET" }));
+        assert!(summary.contains("보유수량 전부"));
+    }
+
+    #[test]
+    fn amount_all_rejections() {
+        assert!(err("BUY", "005930 --amount all").contains("미국"));
+        assert!(err("BUY", "aapl 3 --amount all").contains("함께"));
+        assert!(err("SELL", "aapl --amount all -p 100").contains("함께"));
+        assert!(err("SELL", "aapl --amount all --tif DAY").contains("함께"));
+    }
+
+    fn fill(side: &str, cash: Option<&str>, held: &str) -> Result<(Value, String)> {
+        let (mut b, _) = build(side, "aapl --amount all").unwrap();
+        let what = fill_all(side, &mut b, cash, held)?;
+        Ok((b, what))
+    }
+
+    #[test]
+    fn fill_all_buy_uses_buying_power_rounded_down_to_cents() {
+        let (b, what) = fill("BUY", Some("1234.5678"), "0").unwrap();
+        assert_eq!(b["orderAmount"], "1234.56");
+        assert_eq!(what, "$1234.56어치");
+        assert!(b.get("quantity").is_none());
+        assert_eq!(fill("BUY", Some("1,500.1"), "0").unwrap().0["orderAmount"], "1500.1");
+        assert_eq!(fill("BUY", Some("800.00"), "0").unwrap().0["orderAmount"], "800");
+        assert_eq!(fill("BUY", Some("42"), "0").unwrap().0["orderAmount"], "42");
+    }
+
+    #[test]
+    fn fill_all_buy_fails_without_cash() {
+        assert!(fill("BUY", None, "0").is_err());
+        assert!(fill("BUY", Some("0"), "0").is_err());
+        assert!(fill("BUY", Some("0.004"), "0").is_err());
+    }
+
+    #[test]
+    fn fill_all_sell_uses_whole_position() {
+        let (b, what) = fill("SELL", None, "0.123456").unwrap();
+        assert_eq!(b["quantity"], "0.123456");
+        assert_eq!(what, "0.123456주");
+        assert!(b.get("orderAmount").is_none());
+        assert_eq!(fill("SELL", None, "1,500").unwrap().0["quantity"], "1500");
+        assert!(fill("SELL", None, "0").is_err());
     }
 }
