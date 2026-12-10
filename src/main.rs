@@ -20,7 +20,7 @@ use std::{
 };
 
 use anyhow::{bail, Result};
-use toss_ticker::{declaration, is_kr, load_credentials, TokenCache, MAX_SUBS_PER_CONN, WS_URL};
+use toss_ticker::{declaration, is_kr, with_commas, load_credentials, TokenCache, MAX_SUBS_PER_CONN, WS_URL};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::time::{interval, sleep};
@@ -99,6 +99,15 @@ fn apply_message(quotes: &mut BTreeMap<String, Quote>, topic: &str, data: &Value
 
 // ───────────────────────── 화면 ─────────────────────────
 
+/// 원화 가격이면 천 단위 콤마 (체결 통화가 아직 없으면 국내 종목코드로 판단)
+fn won(code: &str, q: &Quote, price: &str) -> String {
+    let krw = if q.currency.is_empty() { is_kr(code) } else { q.currency == "KRW" };
+    match krw.then(|| with_commas(price)).flatten() {
+        Some(c) => c,
+        None => price.to_string(),
+    }
+}
+
 fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
     const RED: &str = "\x1b[31m"; // 한국식: 상승 빨강
     const BLUE: &str = "\x1b[34m"; // 하락 파랑
@@ -125,7 +134,7 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
             -1 => "▼",
             _ => " ",
         };
-        let price = if q.price.is_empty() { "-" } else { &q.price };
+        let price = if q.price.is_empty() { "-".to_string() } else { won(code, q, &q.price) };
         out += &format!(
             "{:<10}{color}{:>12} {arrow}{RST}{:>10}  {:<30}{:>8}\n",
             code, price, q.volume, q.ts, q.ticks
@@ -139,10 +148,10 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
         }
         out += &format!("\n[{code} 호가]\n");
         for (p, v) in q.asks.iter().take(5).rev() {
-            out += &format!("  {BLUE}매도 {:>12} {:>10}{RST}\n", p, v);
+            out += &format!("  {BLUE}매도 {:>12} {:>10}{RST}\n", won(code, q, p), v);
         }
         for (p, v) in q.bids.iter().take(5) {
-            out += &format!("  {RED}매수 {:>12} {:>10}{RST}\n", p, v);
+            out += &format!("  {RED}매수 {:>12} {:>10}{RST}\n", won(code, q, p), v);
         }
     }
     print!("{out}");

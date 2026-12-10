@@ -36,6 +36,7 @@ use tokio_tungstenite::{
     tungstenite::{client::IntoClientRequest, http::HeaderValue, Error as WsError, Message},
 };
 use toss_ticker::{
+    with_commas,
     declaration, load_credentials, normalize_code, TokenCache, API_BASE, MAX_SUBS_PER_CONN, WS_URL,
 };
 
@@ -275,7 +276,7 @@ fn tool_list() -> Value {
             "description": "내 종합매매 계좌의 잔고를 조회합니다(읽기 전용). 계좌별로 \
                             현금 매수가능금액(KRW·USD, 미수 미발생 기준)과 보유 주식 요약\
                             (투자원금·평가금액·손익·일간손익, 통화별 합산)과 종목별 내역을 돌려줍니다. \
-                            금액은 문자열 decimal, rate는 소수비율(0.15 = 15%). 계좌번호는 끝 4자리만 표시. \
+                            금액은 문자열 decimal(원화 금액은 천 단위 콤마 포함), rate는 소수비율(0.15 = 15%). 계좌번호는 끝 4자리만 표시. \
                             요약 profitLoss의 rateByCurrency는 통화별 손익/투자원금으로 직접 계산한 수익률. \
                             한 통화만 보유하면 rate·rateAfterCost도 그 값이며, 토스가 준 원래 값\
                             (원화 환산 기준으로 보임, 환율 변동 포함)은 tossRate·tossRateAfterCost에 있음. \
@@ -477,6 +478,55 @@ fn fix_summary_rates(holdings: &mut Value) {
     }
 }
 
+/// 문자열 금액 하나에 천 단위 콤마
+fn comma_in_place(v: &mut Value) {
+    if let Some(c) = v.as_str().and_then(with_commas) {
+        *v = Value::String(c);
+    }
+}
+
+/// 원화 금액에 천 단위 콤마를 넣는다(비율·수량은 그대로). 계산이 끝난 뒤 표시용으로만 호출.
+/// - 요약: `krw` 키의 값
+/// - 종목: currency가 KRW인 종목의 금액 필드
+fn comma_krw(v: &mut Value) {
+    fn krw_keys(v: &mut Value) {
+        match v {
+            Value::Object(m) => {
+                for (k, x) in m.iter_mut() {
+                    if k == "krw" {
+                        comma_in_place(x);
+                    } else {
+                        krw_keys(x);
+                    }
+                }
+            }
+            Value::Array(a) => a.iter_mut().for_each(krw_keys),
+            _ => {}
+        }
+    }
+    fn amounts(v: &mut Value) {
+        match v {
+            Value::Object(m) => {
+                for (k, x) in m.iter_mut() {
+                    let skip = k.to_ascii_lowercase().contains("rate")
+                        || matches!(k.as_str(), "quantity" | "symbol" | "name" | "currency" | "marketCountry");
+                    if !skip {
+                        amounts(x);
+                    }
+                }
+            }
+            s @ Value::String(_) => comma_in_place(s),
+            _ => {}
+        }
+    }
+    krw_keys(v);
+    if let Some(items) = v["items"].as_array_mut() {
+        for it in items.iter_mut().filter(|it| it["currency"] == "KRW") {
+            amounts(it);
+        }
+    }
+}
+
 async fn get_balance(auth: &SharedAuth, args: &Value) -> Result<Value> {
     let wanted = args["account_seq"].as_i64();
     let symbol = args["symbol"]
@@ -512,12 +562,21 @@ async fn get_balance(auth: &SharedAuth, args: &Value) -> Result<Value> {
             Ok(v) => v["cashBuyingPower"].clone(),
             Err(e) => json!({ "error": e.to_string() }),
         };
+        let mut krw_cash = cash(krw);
+        comma_in_place(&mut krw_cash);
         out.push(json!({
             "accountSeq": seq,
             "accountNo": mask_account_no(a["accountNo"].as_str().unwrap_or("")),
             "accountType": a["accountType"],
-            "cashBuyingPower": { "KRW": cash(krw), "USD": cash(usd) },
-            "holdings": or_error(holdings.map(|mut h| { fix_summary_rates(&mut h); h })),
+            "cashBuyingPower": {
+                "KRW": krw_cash,
+                "USD": cash(usd),
+            },
+            "holdings": or_error(holdings.map(|mut h| {
+                fix_summary_rates(&mut h);
+                comma_krw(&mut h);
+                h
+            })),
         }));
     }
     Ok(json!({ "accounts": out }))
@@ -844,5 +903,41 @@ mod tests {
         assert!(pl.get("tossRate").is_none());
         assert_eq!(pl["rateByCurrency"]["krw"]["rate"], "0.0500");
         assert_eq!(pl["rateByCurrency"]["usd"]["rate"], "-0.0200");
+    }
+
+    #[test]
+    fn commas_inserted() {
+        assert_eq!(with_commas("0").as_deref(), Some("0"));
+        assert_eq!(with_commas("999").as_deref(), Some("999"));
+        assert_eq!(with_commas("1000").as_deref(), Some("1,000"));
+        assert_eq!(with_commas("1234567.89").as_deref(), Some("1,234,567.89"));
+        assert_eq!(with_commas("-123456").as_deref(), Some("-123,456"));
+        assert_eq!(with_commas("abc"), None);
+    }
+
+    #[test]
+    fn krw_amounts_get_commas_usd_and_rates_do_not() {
+        let mut h = json!({
+            "totalPurchaseAmount": { "krw": "1500000", "usd": "1234.5" },
+            "profitLoss": { "amount": { "krw": "-25000", "usd": "1000.1" }, "rate": "0.0123" },
+            "items": [
+                { "currency": "KRW", "lastPrice": "71200", "quantity": "1500",
+                  "marketValue": { "amount": "106800000" },
+                  "profitLoss": { "amount": "1200000", "rate": "1234.5" } },
+                { "currency": "USD", "lastPrice": "1320.5", "quantity": "2" }
+            ]
+        });
+        comma_krw(&mut h);
+        assert_eq!(h["totalPurchaseAmount"]["krw"], "1,500,000");
+        assert_eq!(h["totalPurchaseAmount"]["usd"], "1234.5");
+        assert_eq!(h["profitLoss"]["amount"]["krw"], "-25,000");
+        assert_eq!(h["profitLoss"]["rate"], "0.0123");
+        let k = &h["items"][0];
+        assert_eq!(k["lastPrice"], "71,200");
+        assert_eq!(k["quantity"], "1500");
+        assert_eq!(k["marketValue"]["amount"], "106,800,000");
+        assert_eq!(k["profitLoss"]["amount"], "1,200,000");
+        assert_eq!(k["profitLoss"]["rate"], "1234.5");
+        assert_eq!(h["items"][1]["lastPrice"], "1320.5");
     }
 }
