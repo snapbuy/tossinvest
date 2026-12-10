@@ -9,6 +9,13 @@
 //!   toss-order list [--closed] [종목] [-n N]                      미체결(기본) / 종료된 주문
 //!   toss-order cancel <주문ID>                                    주문 취소
 //!
+//!   조건주문 (토스 서버가 감시 → 이 프로그램을 켜 둘 필요 없음):
+//!   toss-order buy <종목> <수량> -p 가격 --take-profit 3%          OTO: 지정가 매수 체결 후 +3% 지정가 매도 감시
+//!   toss-order take-profit <종목> 3% [수량|all] [--market] [--base 기준가]
+//!                                                                 보유분 익절: 평균단가(또는 기준가) +3%에 매도
+//!   toss-order list --cond [--closed] [종목]                      조건주문 목록
+//!   toss-order cancel --cond <조건주문ID>                         조건주문 취소 (이미 나간 주문은 그대로)
+//!
 //!   공통: --account <accountSeq> (생략 시 첫 계좌), --dry-run (보낼 요청만 출력)
 //!
 //! 안전장치:
@@ -37,6 +44,12 @@ const USAGE: &str = "\
   toss-order list [--closed] [종목] [-n 개수]
   toss-order cancel <주문ID>
 
+조건주문 (토스 서버가 감시, 만료일까지 유효):
+  toss-order buy <종목> <수량> -p 가격 --take-profit 3%   지정가 매수 체결 후 +3%에 지정가 매도 (OTO)
+  toss-order take-profit <종목> 3% [수량|all]             보유분을 평균단가 +3%에 매도 (기본 지정가, 전량)
+  toss-order list --cond [--closed] [종목]
+  toss-order cancel --cond <조건주문ID>
+
   -p, --price P     지정가 (생략하면 시장가)
   --tif T           DAY(기본) / CLS(미국 지정가 장마감) / OPG(국내 시가단일가)
   --amount A        금액 주문 (달러, 미국 시장가 전용). all이면 매수는 매수가능 금액 전부,
@@ -44,6 +57,11 @@ const USAGE: &str = "\
   --high-value      1억원 이상 주문 확인 플래그 (API가 요구할 때만)
   --account N       accountSeq (생략 시 첫 계좌)
   --dry-run         실제로 보내지 않고 요청 내용만 출력
+  --take-profit R   익절 수익률 % (예: 3, 3%, 2.5%). 감시가는 호가 단위로 올림
+  --expire E        조건주문 만료일: YYYY-MM-DD 또는 30d (기본 30일, 최대 1년)
+  --market          take-profit 조건 충족 시 시장가로 매도 (기본은 감시가 지정가)
+  --base P          take-profit 기준가 (생략 시 보유 평균단가)
+  --cond            list/cancel을 조건주문 대상으로
 
   주문·취소는 실행 전 터미널에서 y를 직접 입력해야 전송됩니다.";
 
@@ -155,6 +173,11 @@ struct Args {
     dry_run: bool,
     closed: bool,
     limit: Option<u32>,
+    take_profit: Option<String>,
+    expire: Option<String>,
+    market: bool,
+    base: Option<String>,
+    cond: bool,
 }
 
 fn parse(args: &[String]) -> Result<Args> {
@@ -170,6 +193,11 @@ fn parse(args: &[String]) -> Result<Args> {
             "--account" => a.account = Some(val()?.parse().map_err(|_| anyhow!("--account는 숫자"))?),
             "--dry-run" => a.dry_run = true,
             "--closed" => a.closed = true,
+            "--take-profit" | "--tp" => a.take_profit = Some(val()?),
+            "--expire" => a.expire = Some(val()?),
+            "--market" => a.market = true,
+            "--base" => a.base = Some(val()?),
+            "--cond" => a.cond = true,
             "-n" => a.limit = Some(val()?.parse().map_err(|_| anyhow!("-n은 숫자"))?),
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -218,6 +246,9 @@ fn build_order(side: &str, a: &Args, client_order_id: &str) -> Result<(Value, St
     let kr = is_kr(&symbol);
     let currency = if kr { "KRW" } else { "USD" };
 
+    if a.market || a.base.is_some() || a.expire.is_some() {
+        bail!("--market·--base·--expire는 조건주문(take-profit, --take-profit) 전용입니다");
+    }
     let mut body = json!({ "clientOrderId": client_order_id, "symbol": symbol, "side": side });
     let summary;
     if let Some(amount) = a.amount.as_deref().filter(|s| is_all(s)) {
@@ -381,6 +412,380 @@ async fn place(api: &mut Api, side: &str, a: &Args, mut body: Value, mut summary
     Ok(())
 }
 
+// ───────────────────────── 조건주문 ─────────────────────────
+//
+// 토스 서버가 가격을 감시하다가 조건이 맞으면 주문을 낸다 (POST /api/v1/conditional-orders).
+// 감시가는 절대 가격만 받으므로 수익률(%)은 여기서 계산해 호가 단위로 올림한다.
+
+const COND_PATH: &str = "/api/v1/conditional-orders";
+
+/// "3", "3%", "2.5%" → 3.0
+fn percent(s: &str) -> Result<f64> {
+    let t = s.trim().trim_end_matches('%');
+    let r: f64 = decimal(t, "익절 수익률")
+        .map_err(|_| anyhow!("익절 수익률은 0보다 큰 숫자(%)여야 합니다: {s}"))?
+        .parse()?;
+    if r > 1000.0 {
+        bail!("익절 수익률이 너무 큽니다: {s}");
+    }
+    Ok(r)
+}
+
+/// 호가 단위. KR: KRX 2023 개편 기준, US: $1 미만 0.0001 / 이상 0.01
+fn tick(price: f64, kr: bool) -> f64 {
+    if kr {
+        match price {
+            p if p < 2_000.0 => 1.0,
+            p if p < 5_000.0 => 5.0,
+            p if p < 20_000.0 => 10.0,
+            p if p < 50_000.0 => 50.0,
+            p if p < 200_000.0 => 100.0,
+            p if p < 500_000.0 => 500.0,
+            _ => 1_000.0,
+        }
+    } else if price < 1.0 {
+        0.0001
+    } else {
+        0.01
+    }
+}
+
+fn fmt_price(p: f64, kr: bool) -> String {
+    if kr {
+        format!("{}", p.round() as i64)
+    } else {
+        let s = format!("{p:.4}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+/// 기준가 × (1 + rate%) 를 호가 단위로 올림 → 수익률이 rate% 이상이 되도록
+fn take_profit_price(base: f64, rate: f64, kr: bool) -> String {
+    let up = |x: f64| {
+        let t = tick(x, kr);
+        (x / t - 1e-9).ceil() * t
+    };
+    // 올림으로 가격대가 바뀌면 새 호가 단위로 한 번 더 맞춘다
+    let p = up(up(base * (1.0 + rate / 100.0)));
+    fmt_price(p, kr)
+}
+
+/// 일수(1970-01-01 기준) → (년, 월, 일)
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = m as i64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn today_kst() -> i64 {
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    (secs + 9 * 3600).div_euclid(86_400)
+}
+
+/// --expire 값 → YYYY-MM-DD. 없으면 30일 뒤, "Nd"는 N일 뒤, 오늘~1년 사이만 허용
+fn expire_date(arg: Option<&str>, today: i64) -> Result<String> {
+    let day = match arg {
+        None => today + 30,
+        Some(s) if s.ends_with(['d', 'D']) => {
+            let n: i64 = s[..s.len() - 1].parse().map_err(|_| anyhow!("--expire 형식: YYYY-MM-DD 또는 30d"))?;
+            today + n
+        }
+        Some(s) => {
+            let p: Vec<&str> = s.split('-').collect();
+            let parsed = (p.len() == 3)
+                .then(|| Some((p[0].parse::<i64>().ok()?, p[1].parse::<u32>().ok()?, p[2].parse::<u32>().ok()?)))
+                .flatten()
+                .filter(|&(_, m, d)| (1..=12).contains(&m) && (1..=31).contains(&d));
+            let (y, m, d) = parsed.ok_or_else(|| anyhow!("--expire 형식: YYYY-MM-DD 또는 30d ({s})"))?;
+            let day = days_from_civil(y, m, d);
+            if civil_from_days(day) != (y, m, d) {
+                bail!("없는 날짜입니다: {s}");
+            }
+            day
+        }
+    };
+    if day < today || day > today + 365 {
+        bail!("만료일은 오늘부터 1년 이내여야 합니다");
+    }
+    let (y, m, d) = civil_from_days(day);
+    Ok(format!("{y:04}-{m:02}-{d:02}"))
+}
+
+/// buy ... -p 가격 --take-profit R → OTO 조건주문 본문 (지정가 매수 체결 후 익절 매도 감시)
+fn build_oto(a: &Args, client_order_id: &str, expire: &str) -> Result<(Value, String)> {
+    let symbol = normalize_code(a.positional.first().ok_or_else(|| anyhow!("종목이 필요합니다\n\n{USAGE}"))?);
+    let kr = is_kr(&symbol);
+    let currency = if kr { "KRW" } else { "USD" };
+    if a.amount.is_some() || a.tif.is_some() || a.market {
+        bail!("--take-profit은 --amount·--tif·--market과 함께 쓸 수 없습니다 (지정가 수량 매수만)");
+    }
+    let qty = decimal(a.positional.get(1).ok_or_else(|| anyhow!("수량이 필요합니다\n\n{USAGE}"))?, "수량")?;
+    if a.positional.len() > 2 {
+        bail!("인자가 너무 많습니다: {:?}", &a.positional[2..]);
+    }
+    if qty.contains('.') {
+        bail!("--take-profit 매수는 정수 수량만 가능합니다");
+    }
+    let price = decimal(
+        a.price.as_deref().ok_or_else(|| anyhow!("--take-profit은 지정가 매수(-p 가격)에서만 쓸 수 있습니다 (토스 OTO는 지정가 전용)"))?,
+        "가격",
+    )?;
+    let rate = percent(a.take_profit.as_deref().unwrap_or_default())?;
+    let tp = take_profit_price(price.parse()?, rate, kr);
+
+    let mut body = json!({
+        "clientOrderId": client_order_id,
+        "symbol": symbol,
+        "type": "OTO",
+        "quantity": qty,
+        "orderType": "LIMIT",
+        "expireDate": expire,
+        "first": { "orderSide": "BUY", "triggerPrice": price, "orderPrice": price },
+        "second": { "orderSide": "SELL", "triggerPrice": tp, "orderPrice": tp },
+    });
+    if a.high_value {
+        body["confirmHighValueOrder"] = json!(true);
+    }
+    let summary = format!("지정가 {price} {currency} × {qty}주 매수 → 체결 후 {tp} {currency} (+{rate}%) 지정가 매도");
+    Ok((body, summary))
+}
+
+/// 보유분 익절: SINGLE 매도 조건주문 본문
+fn build_take_profit(
+    symbol: &str,
+    qty: &str,
+    base: f64,
+    rate: f64,
+    market: bool,
+    expire: &str,
+    client_order_id: &str,
+) -> Value {
+    let tp = take_profit_price(base, rate, is_kr(symbol));
+    let mut first = json!({ "orderSide": "SELL", "triggerPrice": tp });
+    if !market {
+        first["orderPrice"] = json!(tp);
+    }
+    json!({
+        "clientOrderId": client_order_id,
+        "symbol": symbol,
+        "type": "SINGLE",
+        "quantity": qty,
+        "orderType": if market { "MARKET" } else { "LIMIT" },
+        "expireDate": expire,
+        "first": first,
+    })
+}
+
+fn print_cond_dry_run(body: &Value) -> Result<()> {
+    println!("\n[dry-run] 전송하지 않음. 보낼 요청:\nPOST {COND_PATH}\n{}", serde_json::to_string_pretty(body)?);
+    Ok(())
+}
+
+async fn submit_cond(api: &mut Api, account: i64, body: &Value, prompt: &str) -> Result<()> {
+    if !confirm(prompt)? {
+        println!("취소했습니다. 조건주문을 보내지 않았습니다.");
+        return Ok(());
+    }
+    let r = api.post(COND_PATH, account, body).await?;
+    println!("\n조건주문 등록됨");
+    println!("  conditionalOrderId  {}", r["conditionalOrderId"].as_str().unwrap_or("-"));
+    println!("확인: `toss-order list --cond` / 취소: `toss-order cancel --cond <ID>`");
+    Ok(())
+}
+
+/// buy --take-profit: OTO 확인 화면 → 전송
+async fn place_oto(api: &mut Api, a: &Args, body: Value, summary: String) -> Result<()> {
+    let symbol = body["symbol"].as_str().unwrap_or_default().to_string();
+    let currency = if is_kr(&symbol) { "KRW" } else { "USD" };
+    let account = api.account(a.account).await?;
+    let last = api
+        .get("/api/v1/prices", &[("symbols", &symbol)], None)
+        .await
+        .ok()
+        .and_then(|v| v[0]["lastPrice"].as_str().map(String::from));
+    let cash = api
+        .get("/api/v1/buying-power", &[("currency", currency)], Some(account))
+        .await
+        .ok()
+        .and_then(|v| v["cashBuyingPower"].as_str().map(String::from));
+
+    println!("\n\x1b[35m━━━━━━━━━━ 조건주문 확인 (OTO) ━━━━━━━━━━\x1b[0m");
+    println!("  종목      {symbol}");
+    println!("  주문      {summary}");
+    println!("  현재가    {} {currency}", last.as_deref().unwrap_or("-"));
+    println!("  매수가능  {} {currency}", cash.as_deref().unwrap_or("-"));
+    println!("  만료일    {} (이때까지 미체결이면 자동 만료)", body["expireDate"].as_str().unwrap_or("-"));
+    println!("  계좌      accountSeq {account}");
+    println!("  토스 서버가 감시합니다. 매수가 체결된 뒤부터 매도 조건을 감시합니다.");
+    println!("\x1b[35m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\x1b[0m");
+
+    if a.dry_run {
+        return print_cond_dry_run(&body);
+    }
+    submit_cond(api, account, &body, "\n위 내용으로 조건주문을 등록할까요?").await
+}
+
+/// take-profit <종목> <R%> [수량|all]: 보유분을 평균단가(또는 --base) 대비 R% 위에서 매도
+async fn take_profit(api: &mut Api, a: &Args) -> Result<()> {
+    let symbol = normalize_code(a.positional.first().ok_or_else(|| anyhow!("종목이 필요합니다\n\n{USAGE}"))?);
+    let kr = is_kr(&symbol);
+    let currency = if kr { "KRW" } else { "USD" };
+    let rate = percent(a.positional.get(1).ok_or_else(|| anyhow!("익절 수익률(예: 3%)이 필요합니다\n\n{USAGE}"))?)?;
+    if a.positional.len() > 3 {
+        bail!("인자가 너무 많습니다: {:?}", &a.positional[3..]);
+    }
+    if a.price.is_some() || a.amount.is_some() || a.tif.is_some() || a.take_profit.is_some() {
+        bail!("take-profit에는 -p·--amount·--tif·--take-profit을 쓸 수 없습니다 (--market, --base, --expire만)");
+    }
+    let want = a.positional.get(2).filter(|s| !is_all(s)).map(|s| decimal(s, "수량")).transpose()?;
+    let base_arg = a.base.as_deref().map(|b| decimal(b, "기준가")).transpose()?;
+    let expire = expire_date(a.expire.as_deref(), today_kst())?;
+
+    let account = api.account(a.account).await?;
+    let h = api.get("/api/v1/holdings", &[("symbol", &symbol)], Some(account)).await?;
+    let item = h["items"]
+        .as_array()
+        .and_then(|v| v.iter().find(|i| i["symbol"].as_str() == Some(symbol.as_str())))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let held = item["quantity"].as_str().unwrap_or("0").replace(',', "");
+    let held_f: f64 = held.parse().unwrap_or(0.0);
+    if held_f <= 0.0 {
+        bail!("{symbol} 보유수량이 없습니다");
+    }
+    let qty = want.unwrap_or_else(|| held.clone());
+    if qty.parse::<f64>().unwrap_or(0.0) > held_f {
+        bail!("보유수량({held})보다 많이 팔 수 없습니다: {qty}");
+    }
+    let (base, base_label) = match &base_arg {
+        Some(b) => (b.parse::<f64>()?, "기준가 (--base)"),
+        None => (
+            item["averagePurchasePrice"]
+                .as_str()
+                .and_then(|p| p.replace(',', "").parse::<f64>().ok())
+                .filter(|p| *p > 0.0)
+                .ok_or_else(|| anyhow!("평균단가를 알 수 없습니다. --base 가격으로 기준가를 지정하세요"))?,
+            "평균단가",
+        ),
+    };
+
+    let body = build_take_profit(&symbol, &qty, base, rate, a.market, &expire, &client_order_id());
+    let tp = body["first"]["triggerPrice"].as_str().unwrap_or("-").to_string();
+    let last = item["lastPrice"].as_str().map(String::from);
+    let name = item["name"].as_str().unwrap_or_default();
+
+    println!("\n\x1b[35m━━━━━━━━━━ 익절 조건주문 확인 ━━━━━━━━━━\x1b[0m");
+    println!("  종목      {symbol} {name}");
+    println!("  수량      {qty}주 매도 (보유 {held})");
+    println!("  {base_label:<8}  {} {currency}", fmt_price(base, kr));
+    println!(
+        "  감시가    {tp} {currency} (+{rate}%) → {}",
+        if a.market { "시장가 매도".to_string() } else { format!("{tp} {currency} 지정가 매도") }
+    );
+    println!("  현재가    {} {currency}", last.as_deref().unwrap_or("-"));
+    if let (Some(l), Ok(t)) = (last.as_deref().and_then(|l| l.parse::<f64>().ok()), tp.parse::<f64>()) {
+        if l >= t {
+            println!("  \x1b[33m주의: 현재가가 이미 감시가 이상이라 등록 즉시 발동할 수 있습니다\x1b[0m");
+        }
+    }
+    println!("  만료일    {expire}");
+    println!("  계좌      accountSeq {account}");
+    println!("\x1b[35m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\x1b[0m");
+
+    if a.dry_run {
+        return print_cond_dry_run(&body);
+    }
+    submit_cond(api, account, &body, "\n위 내용으로 익절 조건주문을 등록할까요?").await
+}
+
+fn cond_line(o: &Value) -> String {
+    let s = |v: &Value| v.as_str().map(String::from).unwrap_or_else(|| v.to_string());
+    let leg = |c: &Value| {
+        if c.is_null() {
+            return String::new();
+        }
+        let side = if c["orderSide"] == "BUY" { "매수" } else { "매도" };
+        let when = match c["targetProfitRate"].as_str() {
+            Some(r) => format!("+{r}%"),
+            None => format!("@{}", s(&c["triggerPrice"])),
+        };
+        let price = c["orderPrice"].as_str().map(|p| format!("→{p}")).unwrap_or_else(|| "→시장가".into());
+        format!("{side}{when}{price}[{}]", c["status"].as_str().unwrap_or("-"))
+    };
+    let at = s(&o["createdAt"]);
+    let at = at.get(5..16).unwrap_or(&at).replace('T', " ");
+    let legs = [leg(&o["first"]), leg(&o["second"])].into_iter().filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ⇒ ");
+    format!(
+        "{at}  {:<6} {:<9} {:<8} {}주  {}  ~{}  {}",
+        s(&o["type"]),
+        s(&o["status"]),
+        s(&o["symbol"]),
+        s(&o["quantity"]),
+        legs,
+        o["expireDate"].as_str().unwrap_or("-"),
+        s(&o["conditionalOrderId"])
+    )
+}
+
+async fn list_cond(api: &mut Api, a: &Args) -> Result<()> {
+    let account = api.account(a.account).await?;
+    let status = if a.closed { "CLOSED" } else { "OPEN" };
+    let symbol = a.positional.first().map(|s| normalize_code(s));
+    let limit = a.limit.unwrap_or(20).clamp(1, 100).to_string();
+    let mut q = vec![("status", status), ("limit", limit.as_str())];
+    if let Some(s) = &symbol {
+        q.push(("symbol", s));
+    }
+    let r = api.get(COND_PATH, &q, Some(account)).await?;
+    let orders = r["conditionalOrders"].as_array().cloned().unwrap_or_default();
+    println!("{} 조건주문 {}건 (accountSeq {account})", if a.closed { "종료된" } else { "진행 중" }, orders.len());
+    for o in &orders {
+        println!("  {}", cond_line(o));
+    }
+    if r["hasNext"].as_bool() == Some(true) {
+        println!("  … 더 있음 (-n으로 개수 조정)");
+    }
+    Ok(())
+}
+
+async fn cancel_cond(api: &mut Api, a: &Args) -> Result<()> {
+    let id = a.positional.first().ok_or_else(|| anyhow!("취소할 조건주문ID가 필요합니다 (toss-order list --cond로 확인)"))?;
+    let account = api.account(a.account).await?;
+    let path = format!("{COND_PATH}/{id}");
+    let o = api.get(&path, &[], Some(account)).await?;
+    println!("취소 대상:\n  {}", cond_line(&o));
+    if matches!(o["status"].as_str(), Some("ORDERED" | "ORDERING")) {
+        println!("  이미 주문이 나갔습니다. 조건주문을 취소해도 그 주문은 남으니 필요하면 `toss-order cancel <주문ID>`로 취소하세요.");
+    }
+    if a.dry_run {
+        println!("\n[dry-run] 전송하지 않음: DELETE {path}");
+        return Ok(());
+    }
+    if !confirm("이 조건주문을 취소할까요?")? {
+        println!("그대로 두었습니다.");
+        return Ok(());
+    }
+    api.call(reqwest::Method::DELETE, &path, &[], Some(account), None).await?;
+    println!("조건주문을 취소했습니다.");
+    Ok(())
+}
+
 // ───────────────────────── 조회 / 취소 ─────────────────────────
 
 fn order_line(o: &Value) -> String {
@@ -463,12 +868,20 @@ async fn main() -> Result<()> {
         return Ok(());
     };
     let args = parse(&argv[1..])?;
-    if !matches!(cmd.as_str(), "buy" | "sell" | "list" | "ls" | "cancel") {
+    if !matches!(cmd.as_str(), "buy" | "sell" | "list" | "ls" | "cancel" | "take-profit" | "tp") {
         bail!("알 수 없는 명령: {cmd}\n\n{USAGE}");
     }
 
     // 주문 본문은 인증 전에 만들고 검증한다 → 입력 오류는 키 없이도 바로 드러남
+    let oto = match cmd.as_str() {
+        "buy" if args.take_profit.is_some() => {
+            Some(build_oto(&args, &client_order_id(), &expire_date(args.expire.as_deref(), today_kst())?)?)
+        }
+        "sell" if args.take_profit.is_some() => bail!("--take-profit은 buy에서만 씁니다. 보유분 익절은 `toss-order take-profit <종목> 3%`"),
+        _ => None,
+    };
     let order = match cmd.as_str() {
+        _ if oto.is_some() => None,
         "buy" => Some(build_order("BUY", &args, &client_order_id())?),
         "sell" => Some(build_order("SELL", &args, &client_order_id())?),
         _ => None,
@@ -477,6 +890,10 @@ async fn main() -> Result<()> {
     let (id, secret) = match load_credentials() {
         Ok(c) => c,
         // 인증 정보가 없어도 dry-run 주문은 검증된 요청 본문까지는 보여준다
+        Err(e) if args.dry_run && oto.is_some() => {
+            eprintln!("인증 정보를 불러오지 못해 계좌·시세 조회 없이 요청 본문만 출력합니다: {e:#}");
+            return print_cond_dry_run(&oto.unwrap().0);
+        }
         Err(e) if args.dry_run && order.is_some() => {
             eprintln!("인증 정보를 불러오지 못해 계좌·시세 조회 없이 요청 본문만 출력합니다: {e:#}");
             if args.amount.as_deref().is_some_and(is_all) {
@@ -491,6 +908,13 @@ async fn main() -> Result<()> {
         auth: TokenCache::new(id, secret),
     };
     match cmd.as_str() {
+        "buy" if oto.is_some() => {
+            let (body, summary) = oto.expect("위에서 확인");
+            place_oto(&mut api, &args, body, summary).await
+        }
+        "take-profit" | "tp" => take_profit(&mut api, &args).await,
+        "list" | "ls" if args.cond => list_cond(&mut api, &args).await,
+        "cancel" if args.cond => cancel_cond(&mut api, &args).await,
         "buy" | "sell" => {
             let (body, summary) = order.expect("buy/sell은 위에서 본문을 만든다");
             let side = if cmd == "buy" { "BUY" } else { "SELL" };
@@ -657,5 +1081,134 @@ mod tests {
         assert!(b.get("orderAmount").is_none());
         assert_eq!(fill("SELL", None, "1,500").unwrap().0["quantity"], "1500");
         assert!(fill("SELL", None, "0").is_err());
+    }
+
+    // ── 조건주문 ──
+
+    #[test]
+    fn percent_parsing() {
+        assert_eq!(percent("3").unwrap(), 3.0);
+        assert_eq!(percent("3%").unwrap(), 3.0);
+        assert_eq!(percent("2.5%").unwrap(), 2.5);
+        for bad in ["0", "0%", "-3", "abc", "%", "1001"] {
+            assert!(percent(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn take_profit_price_rounds_up_to_tick() {
+        // US: 0.01 단위
+        assert_eq!(take_profit_price(190.0, 3.0, false), "195.7");
+        assert_eq!(take_profit_price(100.0, 3.0, false), "103");
+        assert_eq!(take_profit_price(10.01, 3.0, false), "10.32"); // 10.3103 → 10.32
+        // US: $1 미만 0.0001 단위
+        assert_eq!(take_profit_price(0.5, 3.0, false), "0.515");
+        assert_eq!(take_profit_price(0.12345, 3.0, false), "0.1272"); // 0.12715 → 0.1272
+        // KR 호가 단위
+        assert_eq!(take_profit_price(1_000.0, 3.0, true), "1030");
+        assert_eq!(take_profit_price(3_000.0, 3.0, true), "3090");
+        assert_eq!(take_profit_price(10_000.0, 3.0, true), "10300");
+        assert_eq!(take_profit_price(30_000.0, 3.0, true), "30900");
+        assert_eq!(take_profit_price(71_200.0, 3.0, true), "73400"); // 73336 → 100원 단위 올림
+        assert_eq!(take_profit_price(300_000.0, 3.0, true), "309000");
+        assert_eq!(take_profit_price(700_000.0, 3.0, true), "721000");
+        // 가격대 경계를 넘으면 새 호가 단위에 맞춘다: 1950 × 1.03 = 2008.5 → 5원 단위 2010
+        assert_eq!(take_profit_price(1_950.0, 3.0, true), "2010");
+    }
+
+    #[test]
+    fn take_profit_is_at_least_the_rate() {
+        for base in [1.0, 7.77, 123.45, 999.99] {
+            let p: f64 = take_profit_price(base, 3.0, false).parse().unwrap();
+            assert!(p >= base * 1.03 - 1e-9, "{base} → {p}");
+        }
+        for base in [1_999.0, 4_870.0, 19_990.0, 49_950.0, 199_900.0, 499_500.0] {
+            let p: f64 = take_profit_price(base, 3.0, true).parse().unwrap();
+            assert!(p >= base * 1.03 && p % tick(p, true) == 0.0, "{base} → {p}");
+        }
+    }
+
+    #[test]
+    fn dates() {
+        let d = days_from_civil(2026, 12, 10);
+        assert_eq!(civil_from_days(d), (2026, 12, 10));
+        assert_eq!(expire_date(None, d).unwrap(), "2027-01-09");
+        assert_eq!(expire_date(Some("7d"), d).unwrap(), "2026-12-17");
+        assert_eq!(expire_date(Some("2027-02-28"), d).unwrap(), "2027-02-28");
+        assert_eq!(expire_date(Some("2026-12-10"), d).unwrap(), "2026-12-10");
+        assert!(expire_date(Some("2027-02-29"), d).is_err()); // 없는 날짜
+        assert!(expire_date(Some("2026-12-09"), d).is_err()); // 과거
+        assert!(expire_date(Some("400d"), d).is_err()); // 1년 초과
+        assert!(expire_date(Some("12/31"), d).is_err());
+        assert_eq!(civil_from_days(days_from_civil(2028, 2, 29)), (2028, 2, 29));
+    }
+
+    fn oto(s: &str) -> Result<(Value, String)> {
+        build_oto(&args(s), "cid-1", "2027-01-09")
+    }
+
+    #[test]
+    fn oto_body() {
+        let (b, summary) = oto("aapl 10 -p 190 --take-profit 3%").unwrap();
+        assert_eq!(
+            b,
+            json!({
+                "clientOrderId": "cid-1", "symbol": "AAPL", "type": "OTO", "quantity": "10",
+                "orderType": "LIMIT", "expireDate": "2027-01-09",
+                "first": { "orderSide": "BUY", "triggerPrice": "190", "orderPrice": "190" },
+                "second": { "orderSide": "SELL", "triggerPrice": "195.7", "orderPrice": "195.7" }
+            })
+        );
+        assert!(summary.contains("195.7") && summary.contains("+3%"));
+        let (b, _) = oto("005930 5 -p 71200 --tp 3 --high-value").unwrap();
+        assert_eq!(b["second"]["triggerPrice"], "73400");
+        assert_eq!(b["confirmHighValueOrder"], true);
+    }
+
+    #[test]
+    fn oto_rejections() {
+        let e = |s: &str| format!("{:#}", oto(s).unwrap_err());
+        assert!(e("aapl 10 --take-profit 3").contains("지정가"));
+        assert!(e("aapl --amount 100 --take-profit 3").contains("--amount"));
+        assert!(e("aapl 10 -p 190 --tif CLS --take-profit 3").contains("--tif"));
+        assert!(e("aapl 1.5 -p 190 --take-profit 3").contains("정수"));
+        assert!(e("aapl 10 -p 190 --take-profit 0").contains("수익률"));
+        assert!(e("aapl -p 190 --take-profit 3").contains("수량"));
+    }
+
+    #[test]
+    fn take_profit_body_limit_and_market() {
+        let b = build_take_profit("NVDA", "12", 120.0, 3.0, false, "2027-01-09", "cid-1");
+        assert_eq!(
+            b,
+            json!({
+                "clientOrderId": "cid-1", "symbol": "NVDA", "type": "SINGLE", "quantity": "12",
+                "orderType": "LIMIT", "expireDate": "2027-01-09",
+                "first": { "orderSide": "SELL", "triggerPrice": "123.6", "orderPrice": "123.6" }
+            })
+        );
+        let b = build_take_profit("NVDA", "0.5", 120.0, 3.0, true, "2027-01-09", "cid-1");
+        assert_eq!(b["orderType"], "MARKET");
+        assert_eq!(b["first"], json!({ "orderSide": "SELL", "triggerPrice": "123.6" }));
+    }
+
+    #[test]
+    fn regular_orders_reject_conditional_only_flags() {
+        assert!(err("BUY", "aapl 1 --market").contains("전용"));
+        assert!(err("SELL", "aapl 1 --expire 7d").contains("전용"));
+    }
+
+    #[test]
+    fn cond_line_formats_legs() {
+        let o = json!({
+            "conditionalOrderId": "co-1", "type": "OTO", "status": "WATCHING", "symbol": "AAPL",
+            "quantity": "10", "orderType": "LIMIT", "expireDate": "2027-01-09",
+            "createdAt": "2026-12-10T21:30:00+09:00",
+            "first": { "type": "STOP", "status": "WATCHING", "orderSide": "BUY", "triggerPrice": "190", "orderPrice": "190" },
+            "second": { "type": "STOP", "status": "HOLDING", "orderSide": "SELL", "triggerPrice": "195.7", "orderPrice": "195.7" }
+        });
+        let l = cond_line(&o);
+        assert!(l.contains("매수@190→190[WATCHING] ⇒ 매도@195.7→195.7[HOLDING]"), "{l}");
+        assert!(l.contains("12-10 21:30") && l.ends_with("co-1"), "{l}");
     }
 }
