@@ -11,6 +11,46 @@ pub const WS_URL: &str = "wss://openapi-ws.tossinvest.com/ws/v1";
 pub const API_BASE: &str = "https://openapi.tossinvest.com";
 pub const MAX_SUBS_PER_CONN: usize = 100; // 연결당 구독 100건 (trade + orderbook = 종목당 2건)
 
+// ───────────────────────── 응답 본문 ─────────────────────────
+
+/// HTTP 응답을 사람이 읽을 수 있는 텍스트로 읽는다.
+/// reqwest가 Content-Encoding(gzip/br/deflate/zstd)은 자동으로 풀지만, 헤더 없이 gzip으로 온
+/// 본문도 풀어 주고, 그래도 텍스트가 아니면 바이트를 그대로 터미널에 찍지 않고 요약만 돌려준다.
+pub async fn read_body(resp: reqwest::Response) -> String {
+    let header = |k: reqwest::header::HeaderName| {
+        resp.headers().get(k).and_then(|v| v.to_str().ok()).map(String::from)
+    };
+    let ctype = header(reqwest::header::CONTENT_TYPE);
+    let cenc = header(reqwest::header::CONTENT_ENCODING);
+    match resp.bytes().await {
+        Ok(b) => decode_body(&b, ctype.as_deref(), cenc.as_deref()),
+        Err(e) => format!("(응답 본문을 읽지 못함: {e})"),
+    }
+}
+
+/// 바이트 → 읽을 수 있는 텍스트 ([`read_body`] 참고)
+pub fn decode_body(bytes: &[u8], content_type: Option<&str>, content_encoding: Option<&str>) -> String {
+    use std::io::Read;
+    let mut owned = Vec::new();
+    let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
+        match flate2::read::MultiGzDecoder::new(bytes).read_to_end(&mut owned) {
+            Ok(_) => &owned[..],
+            Err(_) => bytes,
+        }
+    } else {
+        bytes
+    };
+    match std::str::from_utf8(bytes) {
+        Ok(t) if !t.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) => t.to_string(),
+        _ => format!(
+            "(텍스트가 아닌 응답 {}바이트, Content-Type: {}, Content-Encoding: {})",
+            bytes.len(),
+            content_type.unwrap_or("-"),
+            content_encoding.unwrap_or("-")
+        ),
+    }
+}
+
 // ───────────────────────── 자격증명 ─────────────────────────
 
 /// 자격증명 파일 경로: $TOSS_CREDENTIALS_FILE, 없으면 ~/.config/toss/credentials
@@ -125,7 +165,7 @@ impl TokenCache {
             bail!(
                 "토큰 발급 실패: {} {}",
                 resp.status(),
-                resp.text().await.unwrap_or_default()
+                read_body(resp).await
             );
         }
         let t: TokenResp = resp.json().await.context("토큰 응답 파싱 실패")?;
@@ -198,4 +238,35 @@ pub fn declaration(codes: &[String]) -> String {
         body.push(json!({"type": "orderbook:us", "codes": us}));
     }
     Value::Array(body).to_string()
+}
+
+#[cfg(test)]
+mod body_tests {
+    use super::decode_body;
+    use std::io::Write;
+
+    #[test]
+    fn plain_json_passes_through() {
+        let j = r#"{"error":{"code":"invalid-request","message":"x"}}"#;
+        assert_eq!(decode_body(j.as_bytes(), None, None), j);
+    }
+
+    #[test]
+    fn unlabeled_gzip_is_decompressed() {
+        let j = r#"{"error":{"code":"invalid-request","message":"수량 오류"}}"#;
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(j.as_bytes()).unwrap();
+        let gz = enc.finish().unwrap();
+        assert_eq!(decode_body(&gz, Some("application/json"), None), j);
+    }
+
+    #[test]
+    fn binary_is_summarized_not_printed() {
+        let junk = [0x8bu8, 0x55, 0x00, 0xff, 0x1b, 0x5b, 0x32, 0x4a];
+        let out = decode_body(&junk, Some("application/json"), Some("br"));
+        assert!(out.starts_with("(텍스트가 아닌 응답 8바이트"), "{out}");
+        assert!(out.contains("Content-Encoding: br"));
+        // 텍스트처럼 보여도 터미널 제어문자(ESC)가 섞이면 그대로 찍지 않는다
+        assert!(decode_body(b"ok\x1b[2J", None, None).starts_with("(텍스트가 아닌"));
+    }
 }
