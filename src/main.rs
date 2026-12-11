@@ -11,7 +11,7 @@
 //! 랭킹 모드: toss-ticker --rank [KR|US] [volume|amount|gainers|losers|...] [-n N] [-e 초]
 //!   (자세한 옵션은 toss-ticker --rank --help)
 //!
-//! 차트: toss-ticker chart <종목> [1d|1m] [-n N] [--line] [-e 초]
+//! 차트: toss-ticker chart <종목> [-d 일봉|-m 분봉] [-n N] [--line] [-e 초]
 //!   (자세한 옵션은 toss-ticker chart --help)
 
 mod chart;

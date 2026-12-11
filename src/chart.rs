@@ -18,10 +18,14 @@ const VOL_ROWS: usize = 3;
 const MIN_EVERY_SECS: u64 = 5;
 
 pub const USAGE: &str = "\
-사용법: toss-ticker chart <종목> [1d|1m] [옵션]
+사용법: toss-ticker chart <종목> [옵션]
 
   종목      국내 6자리 코드(005930) 또는 해외 티커(NVDA)
-  1d|1m     일봉(기본) / 분봉 (분봉은 국내 종목만 — 토스 Open API 제한)
+
+  봉 단위:
+    -d, --daily      일봉 (기본)
+    -m, --minute     분봉 (국내 종목만 — 토스 Open API 제한)
+    -i, --interval I 1d 또는 1m 으로 지정 (종목 뒤에 1d / 1m 만 써도 됨)
 
   옵션:
     -n, --count N    봉 개수 (기본: 화면 폭에 맞춤, 최대 1000)
@@ -36,7 +40,7 @@ pub const USAGE: &str = "\
   색: 상승 빨강, 하락 파랑 (NO_COLOR 환경변수나 파이프 출력이면 색 없음)
 
   예: toss-ticker chart NVDA
-      toss-ticker chart 005930 1m -e 10
+      toss-ticker chart 005930 -m -e 10
       toss-ticker chart AAPL -n 500 --line";
 
 // ───────────────────────── 옵션 ─────────────────────────
@@ -67,6 +71,7 @@ pub fn parse_args(args: &[String]) -> Result<Opts> {
         adjusted: true,
     };
     let mut positional = Vec::new();
+    let mut interval: Option<String> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = |name: &str| {
@@ -83,6 +88,9 @@ pub fn parse_args(args: &[String]) -> Result<Opts> {
                 let n: usize = value(a)?.parse().map_err(|_| anyhow!("--count는 숫자"))?;
                 o.count = Some(n.clamp(1, MAX_COUNT));
             }
+            "-d" | "--daily" => interval = Some("1d".into()),
+            "-m" | "--minute" => interval = Some("1m".into()),
+            "-i" | "--interval" => interval = Some(value(a)?),
             "-l" | "--line" => o.line = true,
             "-H" | "--height" => {
                 let h: usize = value(a)?.parse().map_err(|_| anyhow!("--height는 숫자"))?;
@@ -101,7 +109,11 @@ pub fn parse_args(args: &[String]) -> Result<Opts> {
     }
     let mut pos = positional.into_iter();
     o.symbol = normalize_code(&pos.next().ok_or_else(|| anyhow!("종목이 필요합니다\n\n{USAGE}"))?);
-    if let Some(iv) = pos.next() {
+    let pos_iv = pos.next();
+    if let (Some(_), Some(p)) = (&interval, &pos_iv) {
+        bail!("봉 단위를 두 번 지정했습니다: {p} (옵션과 함께 쓰지 마세요)");
+    }
+    if let Some(iv) = interval.or(pos_iv) {
         o.minute = match iv.to_lowercase().as_str() {
             "1d" | "d" | "day" | "daily" | "일" | "일봉" => false,
             "1m" | "m" | "min" | "minute" | "분" | "분봉" => true,
@@ -790,6 +802,11 @@ mod tests {
         assert!(args("005930 1m -e 1").unwrap().every == Some(MIN_EVERY_SECS));
         assert!(format!("{:#}", args("NVDA 1m").unwrap_err()).contains("국내"));
         assert!(args("NVDA 5m").is_err());
+        assert!(args("005930 -m").unwrap().minute);
+        assert!(args("005930 --interval 1m").unwrap().minute);
+        assert!(!args("005930 -m --daily").unwrap().minute); // 마지막 지정이 이김
+        assert!(format!("{:#}", args("NVDA --minute").unwrap_err()).contains("국내"));
+        assert!(args("005930 1m -d").is_err());
         assert!(args("").is_err());
         assert_eq!(args("AAPL --before 2026-06-30").unwrap().before.as_deref(), Some("2026-06-30T23:59:59+09:00"));
     }
