@@ -110,7 +110,7 @@ pub fn parse_args(args: &[String]) -> Result<Opts> {
 
 // ───────────────────────── REST ─────────────────────────
 
-async fn api_get(
+pub(crate) async fn api_get(
     http: &reqwest::Client,
     auth: &mut TokenCache,
     path: &str,
