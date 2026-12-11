@@ -11,7 +11,7 @@
 //! 랭킹 모드: toss-ticker --rank [KR|US] [volume|amount|gainers|losers|...] [-n N] [-e 초]
 //!   (자세한 옵션은 toss-ticker --rank --help)
 //!
-//! 차트: toss-ticker chart <종목> [-d 일봉|-m 분봉] [-n N] [--line] [-e 초]
+//! 차트: toss-ticker chart <종목> [-d 일봉|-m 분봉] [-n N] [--line] [--once]
 //!   (자세한 옵션은 toss-ticker chart --help)
 
 mod chart;
@@ -255,8 +255,8 @@ async fn main() -> Result<()> {
         let (client_id, client_secret) = load_credentials()?;
         let auth = TokenCache::new(client_id, client_secret);
         return tokio::select! {
-            r = chart::run(opts, auth) => r,
-            _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
+            r = chart::run(opts, auth) => { print!("\x1b[?25h"); r }
+            _ = tokio::signal::ctrl_c() => { println!("\x1b[?25h\n종료합니다."); Ok(()) }
         };
     }
 
