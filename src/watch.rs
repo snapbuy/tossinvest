@@ -735,7 +735,7 @@ pub async fn run(cmd: Cmd, auth: TokenCache) -> Result<()> {
 
 // ───────────────────────── 실시간 ─────────────────────────
 
-type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub(crate) type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// 체결(trade)만 구독하는 선언 — 종목당 1건이라 연결당 100종목
 pub fn trade_declaration(codes: &[String]) -> String {
@@ -751,7 +751,7 @@ pub fn trade_declaration(codes: &[String]) -> String {
     Value::Array(body).to_string()
 }
 
-async fn connect_ws(auth: &mut TokenCache, codes: &[String]) -> Result<Ws> {
+pub(crate) async fn connect_ws(auth: &mut TokenCache, codes: &[String]) -> Result<Ws> {
     let token = auth.get().await?;
     let mut req = WS_URL.into_client_request()?;
     req.headers_mut().insert("Authorization", HeaderValue::from_str(&format!("Bearer {token}"))?);
@@ -771,7 +771,7 @@ async fn connect_ws(auth: &mut TokenCache, codes: &[String]) -> Result<Ws> {
     Ok(ws)
 }
 
-async fn next_msg(ws: &mut Option<Ws>) -> Option<Result<Message, WsError>> {
+pub(crate) async fn next_msg(ws: &mut Option<Ws>) -> Option<Result<Message, WsError>> {
     match ws {
         Some(sock) => sock.next().await,
         None => std::future::pending().await,

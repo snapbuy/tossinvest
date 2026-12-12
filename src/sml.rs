@@ -7,15 +7,22 @@
 //! 시장 지수: 토스증권 Open API는 KOSPI·S&P 500 같은 지수 시세를 주지 않아서, 지수를 따라가는
 //! ETF 일봉을 시장 대용(proxy)으로 쓴다. 국내 KODEX 200(069500, KOSPI200 추종), 해외 SPY(S&P 500 추종).
 //! 국내·해외 종목은 시장·무위험수익률·통화가 달라 SML을 따로 그린다.
+//!
+//! 실시간: 웹소켓 체결(trade)로 종목·시장 ETF의 오늘 가격을 마지막 종가에 반영해
+//! 실현수익률·시장수익률·알파를 다시 그린다. β는 일봉 기준.
 
 use std::{
     collections::{HashMap, HashSet},
-    io::IsTerminal,
-    time::Duration,
+    io::{IsTerminal, Write},
+    time::{Duration, Instant},
 };
 
 use anyhow::{anyhow, bail, Result};
-use toss_ticker::{is_kr, normalize_code, TokenCache};
+use futures_util::SinkExt;
+use serde_json::Value;
+use tokio::time::interval;
+use tokio_tungstenite::tungstenite::Message;
+use toss_ticker::{is_kr, normalize_code, TokenCache, MAX_SUBS_PER_CONN};
 
 use crate::{
     chart::{parse_candles, term_size, Candle},
@@ -28,6 +35,10 @@ const MAX_DAYS: usize = 1000;
 const MIN_DAYS: usize = 30;
 const MIN_PAIRS: usize = 20; // 수익률 쌍이 이보다 적으면 베타를 믿기 어려워 제외
 const TRADING_DAYS: f64 = 252.0;
+const FRAME_MS: u64 = 250; // 체결이 몰려도 화면은 초당 4번까지만
+const PING_SECS: u64 = 60;
+const DEFAULT_EVERY_SECS: u64 = 300;
+const MIN_EVERY_SECS: u64 = 30;
 
 pub const DEFAULT_DAYS: usize = 250; // 약 1년
 pub const DEFAULT_RF_KR: f64 = 3.6; // 국고채 3년 (2026-12-10 3.63%, 한국은행 ECOS)
@@ -52,6 +63,13 @@ pub const USAGE: &str = "\
     --market-kr CODE   국내 시장 대용 종목 (기본 069500 KODEX 200)
     --market-us CODE   해외 시장 대용 종목 (기본 SPY)
     -H, --height N     그래프 높이(줄) (기본: 터미널 높이에 맞춤)
+    --once             한 번만 그리고 끝냄 (기본은 실시간 갱신)
+    -e, --every S      실시간 모드에서 일봉 전체를 다시 받는 주기(초, 기본 300, 최소 30)
+
+  실시간: 터미널에서 실행하면 웹소켓 체결을 받아 오늘 가격으로 각 종목과 시장의 마지막 종가를 고치고
+          실현수익률·시장수익률(→ SML 기울기)·알파를 바로 다시 그립니다. β는 일봉 기준이라
+          체결마다 크게 변하지 않습니다. 장이 닫혀 있으면 체결이 없어 마지막 종가 기준으로 보입니다.
+          파이프로 출력하거나 --once면 한 번만 그림.
 
   계산:
     β = Cov(종목 일간수익률, 시장 일간수익률) / Var(시장 일간수익률)  (같은 날짜끼리 맞춤)
@@ -74,6 +92,8 @@ pub struct Opts {
     market_kr: String,
     market_us: String,
     height: Option<usize>,
+    once: bool,
+    every: u64,
 }
 
 fn pct(name: &str, s: &str) -> Result<f64> {
@@ -97,6 +117,8 @@ pub fn parse_args(args: &[String]) -> Result<Opts> {
         market_kr: DEFAULT_MARKET_KR.into(),
         market_us: DEFAULT_MARKET_US.into(),
         height: None,
+        once: false,
+        every: DEFAULT_EVERY_SECS,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -127,6 +149,11 @@ pub fn parse_args(args: &[String]) -> Result<Opts> {
             "-H" | "--height" => {
                 let h: usize = value(a)?.parse().map_err(|_| anyhow!("--height는 숫자"))?;
                 o.height = Some(h.clamp(8, 80));
+            }
+            "--once" => o.once = true,
+            "-e" | "--every" => {
+                let v: u64 = value(a)?.parse().map_err(|_| anyhow!("--every는 숫자(초)"))?;
+                o.every = v.max(MIN_EVERY_SECS);
             }
             s if s.starts_with('-') => bail!("알 수 없는 옵션: {s}\n\n{USAGE}"),
             s => {
@@ -543,6 +570,153 @@ async fn fetch_names(http: &reqwest::Client, auth: &mut TokenCache, codes: &[Str
     m
 }
 
+/// 시장 하나(국내/해외)의 원자료. 실시간 체결은 이 봉들의 마지막 종가를 고친다
+pub struct Group {
+    pub label: &'static str,
+    pub mcode: String,
+    pub rf: f64, // 소수
+    pub market: Vec<Candle>,
+    pub stocks: Vec<(String, Vec<Candle>)>,
+    pub errors: Vec<(String, String)>, // 조회 실패
+}
+
+impl Group {
+    fn codes(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.mcode).chain(self.stocks.iter().map(|(c, _)| c))
+    }
+}
+
+/// 체결 1건을 일봉에 반영. 같은 날이면 마지막 봉의 종가·고저를 고치고, 국내 종목에서 날짜가 바뀌었으면
+/// 오늘 봉을 새로 붙인다(가장 오래된 봉은 버려 기간 유지). 해외는 일봉 날짜 경계가 KST와 달라
+/// 마지막 봉만 고치고 새 봉은 REST 재동기화 때 붙인다. 반영했으면 true
+pub fn apply_live(cs: &mut Vec<Candle>, price: f64, ts: &str, kr: bool) -> bool {
+    if price <= 0.0 || ts.len() < 10 {
+        return false;
+    }
+    let Some(last) = cs.last() else { return false };
+    let (today, last_day) = (day(ts), day(&last.ts).to_string());
+    if kr && today > last_day.as_str() {
+        cs.push(Candle { ts: ts.to_string(), o: price, h: price, l: price, c: price, v: 0.0 });
+        cs.remove(0);
+        return true;
+    }
+    if kr && today < last_day.as_str() {
+        return false; // 늦게 온 이전 날 체결
+    }
+    let c = cs.last_mut().expect("비어 있지 않음");
+    c.c = price;
+    c.h = c.h.max(price);
+    c.l = c.l.min(price);
+    true
+}
+
+impl Group {
+    /// 체결 메시지를 해당 종목(또는 시장 ETF) 봉에 반영
+    fn apply(&mut self, code: &str, price: f64, ts: &str) -> bool {
+        let kr = is_kr(code);
+        let mut hit = false;
+        if self.mcode == code {
+            hit |= apply_live(&mut self.market, price, ts, kr);
+        }
+        for (c, cs) in self.stocks.iter_mut() {
+            if c == code {
+                hit |= apply_live(cs, price, ts, kr);
+            }
+        }
+        hit
+    }
+}
+
+/// 원자료 → 그릴 SML
+pub fn build(g: &Group, names: &HashMap<String, String>, rm: Option<f64>) -> Sml {
+    let m = &g.market;
+    let n = m.len().saturating_sub(1);
+    let mret = if n > 0 { annualize(m[0].c, m[n].c, n) } else { 0.0 };
+    let mut s = Sml {
+        title: format!("증권시장선 · {}", g.label),
+        market: format!("{} {}", names.get(&g.mcode).cloned().unwrap_or_default(), g.mcode).trim().to_string(),
+        rf: g.rf,
+        rm: rm.map(|v| v / 100.0).unwrap_or(mret),
+        rm_given: rm.is_some(),
+        period: (
+            m.first().map(|c| day(&c.ts).to_string()).unwrap_or_default(),
+            m.last().map(|c| day(&c.ts).to_string()).unwrap_or_default(),
+        ),
+        days: n,
+        points: Vec::new(),
+        skipped: Vec::new(),
+    };
+    for (code, cs) in &g.stocks {
+        if *code == g.mcode {
+            s.skipped.push((code.clone(), "시장 대용 종목 자체 (β=1)".into()));
+            continue;
+        }
+        let name = names.get(code).cloned().unwrap_or_default();
+        match point(code, &name, cs, m) {
+            Ok(p) => s.points.push(p),
+            Err(why) => s.skipped.push((code.clone(), why)),
+        }
+    }
+    s.skipped.extend(g.errors.iter().cloned());
+    s
+}
+
+async fn load_group(
+    http: &reqwest::Client,
+    auth: &mut TokenCache,
+    label: &'static str,
+    mcode: &str,
+    rf_pct: f64,
+    codes: &[String],
+    days: usize,
+) -> Result<Group> {
+    let market = fetch_daily(http, auth, mcode, days + 1).await?;
+    if market.len() < MIN_PAIRS + 1 {
+        bail!("시장 대용 {mcode}의 일봉이 부족합니다 ({}개)", market.len());
+    }
+    let mut g = Group { label, mcode: mcode.to_string(), rf: rf_pct / 100.0, market, stocks: Vec::new(), errors: Vec::new() };
+    for code in codes {
+        match fetch_daily(http, auth, code, days + 1).await {
+            Ok(cs) => g.stocks.push((code.clone(), cs)),
+            Err(e) => g.errors.push((code.clone(), format!("일봉 조회 실패: {e:#}"))),
+        }
+    }
+    Ok(g)
+}
+
+/// 전체 화면 (그룹별 그래프 + 표)
+fn screen(groups: &[Group], names: &HashMap<String, String>, o: &Opts, color: bool) -> String {
+    let (tw, th) = term_size();
+    let n = groups.len().max(1);
+    let mut out = String::new();
+    for (i, g) in groups.iter().enumerate() {
+        let s = build(g, names, o.rm);
+        let reserve = 10 + s.points.len() + s.skipped.len();
+        let h = o.height.unwrap_or_else(|| (th.saturating_sub(2) / n).saturating_sub(reserve).clamp(8, 30));
+        out += &render(&s, tw.min(140), h, color);
+        if i + 1 < groups.len() {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+type Spec = (&'static str, String, f64, Vec<String>);
+
+async fn load_all(http: &reqwest::Client, auth: &mut TokenCache, specs: &[Spec], days: usize, progress: bool) -> Result<Vec<Group>> {
+    let mut groups = Vec::new();
+    for (label, mcode, rf, codes) in specs {
+        if progress {
+            eprint!("{label} 일봉 받는 중… ({}종목 + 시장 {mcode})\x1b[K\r", codes.len());
+        }
+        groups.push(load_group(http, auth, label, mcode, *rf, codes, days).await?);
+    }
+    if progress {
+        eprint!("\x1b[K");
+    }
+    Ok(groups)
+}
+
 pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
     let mut symbols = o.symbols.clone();
     if symbols.is_empty() {
@@ -554,67 +728,170 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
     let http = reqwest::Client::builder().timeout(Duration::from_secs(15)).build()?;
     let tty = std::io::stdout().is_terminal();
     let color = tty && std::env::var_os("NO_COLOR").is_none();
-    let (tw, th) = term_size();
+    let once = o.once || !tty;
 
-    let groups: Vec<(&str, &str, f64, Vec<String>)> = [
-        ("국내", o.market_kr.as_str(), o.rf_kr, symbols.iter().filter(|c| is_kr(c)).cloned().collect::<Vec<_>>()),
-        ("해외", o.market_us.as_str(), o.rf_us, symbols.iter().filter(|c| !is_kr(c)).cloned().collect()),
+    let specs: Vec<Spec> = [
+        ("국내", o.market_kr.clone(), o.rf_kr, symbols.iter().filter(|c| is_kr(c)).cloned().collect::<Vec<_>>()),
+        ("해외", o.market_us.clone(), o.rf_us, symbols.iter().filter(|c| !is_kr(c)).cloned().collect()),
     ]
     .into_iter()
     .filter(|g| !g.3.is_empty())
     .collect();
 
     let mut all: Vec<String> = symbols.clone();
-    for g in &groups {
-        all.push(g.1.to_string());
-    }
+    all.extend(specs.iter().map(|g| g.1.clone()));
     let names = fetch_names(&http, &mut auth, &all).await;
 
-    let n_groups = groups.len();
-    for (gi, (label, mcode, rf_pct, codes)) in groups.into_iter().enumerate() {
-        eprint!("{label} 일봉 받는 중… ({}종목 + 시장 {mcode})\r", codes.len());
-        let market = fetch_daily(&http, &mut auth, mcode, o.days + 1).await?;
-        if market.len() < MIN_PAIRS + 1 {
-            bail!("시장 대용 {mcode}의 일봉이 부족합니다 ({}개)", market.len());
-        }
-        let mret = annualize(market[0].c, market[market.len() - 1].c, market.len() - 1);
-        let mut s = Sml {
-            title: format!("증권시장선 · {label}"),
-            market: format!("{} {mcode}", names.get(mcode).cloned().unwrap_or_default()).trim().to_string(),
-            rf: rf_pct / 100.0,
-            rm: o.rm.map(|v| v / 100.0).unwrap_or(mret),
-            rm_given: o.rm.is_some(),
-            period: (day(&market[0].ts).to_string(), day(&market[market.len() - 1].ts).to_string()),
-            days: market.len() - 1,
-            points: Vec::new(),
-            skipped: Vec::new(),
-        };
-        for code in &codes {
-            if code == mcode {
-                s.skipped.push((code.clone(), "시장 대용 종목 자체 (β=1)".into()));
-                continue;
+    let mut groups = load_all(&http, &mut auth, &specs, o.days, tty).await?;
+    if once {
+        print!("{}", screen(&groups, &names, &o, color));
+        return Ok(());
+    }
+
+    // ── 실시간: 베타는 일봉으로 두고, 오늘 체결가로 마지막 종가를 고쳐 실현수익률·시장수익률·알파를 다시 그림 ──
+    // 장이 닫혀 있으면 체결이 오지 않으므로 마지막 종가 그대로. 주기적으로 일봉 전체를 다시 받아 새 날 봉을 붙임.
+    let mut live: Vec<String> = Vec::new();
+    for g in &groups {
+        for c in g.codes() {
+            if !live.contains(c) {
+                live.push(c.clone());
             }
-            let name = names.get(code).cloned().unwrap_or_default();
-            match fetch_daily(&http, &mut auth, code, o.days + 1).await {
-                Ok(cs) => match point(code, &name, &cs, &market) {
-                    Ok(p) => s.points.push(p),
-                    Err(why) => s.skipped.push((code.clone(), why)),
-                },
-                Err(e) => s.skipped.push((code.clone(), format!("일봉 조회 실패: {e:#}"))),
-            }
-        }
-        eprint!("{}\r", " ".repeat(60));
-        // 그룹이 둘이면 화면 높이를 나눠 씀 (표 몫을 뺌)
-        let reserve = 9 + s.points.len() + s.skipped.len();
-        let h = o
-            .height
-            .unwrap_or_else(|| (th / n_groups).saturating_sub(reserve).clamp(10, 30));
-        print!("{}", render(&s, tw.min(140), h, color));
-        if gi + 1 < n_groups {
-            println!();
         }
     }
-    Ok(())
+    live.truncate(MAX_SUBS_PER_CONN);
+    let (dim, rst) = if color { ("\x1b[2m", "\x1b[0m") } else { ("", "") };
+    let mut status = String::from("웹소켓 연결 중");
+    let mut rest_status = String::new();
+    let mut last_trade: Option<String> = None;
+    let mut ws: Option<watch::Ws> = None;
+    let mut backoff = 1u64;
+    let mut retry_at = Instant::now();
+    let mut dirty = true;
+    let mut frame = interval(Duration::from_millis(FRAME_MS));
+    let mut resync = interval(Duration::from_secs(o.every));
+    resync.tick().await; // 방금 받았으므로 첫 tick 소비
+    let mut ping = interval(Duration::from_secs(PING_SECS));
+    ping.tick().await;
+    print!("\x1b[?25l\x1b[2J"); // 커서 숨김 (종료 시 main에서 복구)
+
+    loop {
+        if ws.is_none() && Instant::now() >= retry_at {
+            match watch::connect_ws(&mut auth, &live).await {
+                Ok(sock) => {
+                    ws = Some(sock);
+                    status = "실시간 연결됨 · 체결 대기 중 (장이 닫혀 있으면 마지막 종가 기준)".into();
+                    backoff = 1;
+                }
+                Err(e) => {
+                    status = format!("웹소켓 연결 실패: {e:#} — {backoff}초 후 재시도");
+                    retry_at = Instant::now() + Duration::from_secs(backoff);
+                    backoff = (backoff * 2).min(60);
+                }
+            }
+            dirty = true;
+        }
+
+        tokio::select! {
+            _ = frame.tick() => {
+                if dirty {
+                    let live_s = match &last_trade {
+                        Some(t) => format!("● 실시간 · 마지막 체결 {}", t.get(11..19).unwrap_or(t)),
+                        None => format!("○ {status}"),
+                    };
+                    let mut scr = format!(
+                        "{dim}{live_s} · 일봉 재동기화 {}초 · β는 일봉 기준, 오늘 체결가로 수익률·알파 갱신 · Ctrl+C 종료{rst}\n",
+                        o.every
+                    );
+                    if !rest_status.is_empty() {
+                        scr += &format!("{dim}{rest_status}{rst}\n");
+                    }
+                    scr += &screen(&groups, &names, &o, color);
+                    let body = scr.replace('\n', "\x1b[K\n");
+                    let mut out = std::io::stdout().lock();
+                    let _ = write!(out, "\x1b[H{body}\x1b[K\x1b[J");
+                    let _ = out.flush();
+                    dirty = false;
+                }
+            }
+            _ = resync.tick() => {
+                match load_all(&http, &mut auth, &specs, o.days, false).await {
+                    Ok(fresh) => {
+                        groups = fresh;
+                        rest_status.clear();
+                    }
+                    Err(e) => rest_status = format!("일봉 재동기화 실패: {e:#}"),
+                }
+                dirty = true;
+            }
+            _ = ping.tick(), if ws.is_some() => {
+                if let Some(sock) = ws.as_mut() {
+                    if sock.send(Message::Text("PING".into())).await.is_err() {
+                        ws = None;
+                    }
+                }
+            }
+            msg = watch::next_msg(&mut ws) => {
+                let text = match msg {
+                    Some(Ok(Message::Text(t))) => t,
+                    Some(Ok(Message::Close(_))) | None => {
+                        ws = None;
+                        status = "웹소켓이 닫힘 — 재연결".into();
+                        dirty = true;
+                        continue;
+                    }
+                    Some(Ok(_)) => continue,
+                    Some(Err(e)) => {
+                        ws = None;
+                        status = format!("웹소켓 끊김: {e} — 재연결");
+                        retry_at = Instant::now() + Duration::from_secs(backoff);
+                        dirty = true;
+                        continue;
+                    }
+                };
+                let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
+                match v["type"].as_str().unwrap_or("") {
+                    "message" => {
+                        if let Some((code, price, ts)) = parse_trade(v["topic"].as_str().unwrap_or(""), &v["data"]) {
+                            let mut hit = false;
+                            for g in groups.iter_mut() {
+                                hit |= g.apply(&code, price, &ts);
+                            }
+                            if hit {
+                                last_trade = Some(ts);
+                                dirty = true;
+                            }
+                        }
+                    }
+                    "subscriptions" => {
+                        if let Some(rej) = v["rejected"].as_array().filter(|a| !a.is_empty()) {
+                            rest_status = format!("일부 실시간 구독 거부: {} — 해당 종목은 재동기화 때만 갱신", Value::Array(rej.clone()));
+                            dirty = true;
+                        }
+                    }
+                    "error" => {
+                        ws = None;
+                        status = format!("웹소켓 오류: {} — 재연결", v["error"]);
+                        retry_at = Instant::now() + Duration::from_secs(backoff);
+                        backoff = (backoff * 2).min(60);
+                        dirty = true;
+                    }
+                    _ => {} // pong 등
+                }
+            }
+        }
+    }
+}
+
+/// "trade:kr:005930" 체결 → (종목, 가격, 체결 시각)
+pub fn parse_trade(topic: &str, data: &Value) -> Option<(String, f64, String)> {
+    let mut parts = topic.splitn(3, ':');
+    if parts.next()? != "trade" {
+        return None;
+    }
+    let code = normalize_code(parts.nth(1)?);
+    let price = data["price"].as_str().and_then(|s| s.parse().ok()).or_else(|| data["price"].as_f64())?;
+    let ts = data["timestamp"].as_str()?.to_string();
+    Some((code, price, ts))
 }
 
 // ───────────────────────── 테스트 ─────────────────────────
@@ -704,8 +981,8 @@ mod tests {
         let o = args("005930 aapl,nvda --rf 3 -n 500 --rm 8%").unwrap();
         assert_eq!(o.symbols, vec!["005930", "AAPL", "NVDA"]);
         assert_eq!((o.rf_kr, o.rf_us, o.days, o.rm), (3.0, 3.0, 500, Some(8.0)));
-        let o = args("--rf-us 4 -n 5").unwrap();
-        assert_eq!((o.rf_kr, o.rf_us, o.days), (DEFAULT_RF_KR, 4.0, MIN_DAYS));
+        let o = args("--rf-us 4 -n 5 --once -e 1").unwrap();
+        assert_eq!((o.rf_kr, o.rf_us, o.days, o.once, o.every), (DEFAULT_RF_KR, 4.0, MIN_DAYS, true, MIN_EVERY_SECS));
         assert!(args("--rf abc").is_err());
         assert!(args("--market-kr SPY").is_err());
         assert!(args("--market-us 069500").is_err());
@@ -740,5 +1017,55 @@ mod tests {
         assert!(!out.contains('\x1b'));
         assert_eq!(marker(0), '1');
         assert_eq!(marker(9), 'A');
+    }
+
+    #[test]
+    fn live_trade_updates_last_close_or_appends_today() {
+        let mut k = cs(&[100.0, 101.0, 102.0], 0); // 2026-01-01..03
+        // 같은 날: 종가·고가만 고침
+        assert!(apply_live(&mut k, 105.0, "2026-01-03T10:00:00+09:00", true));
+        assert_eq!((k.len(), k[2].c, k[2].h), (3, 105.0, 105.0));
+        // 국내, 새 날: 오늘 봉을 붙이고 가장 오래된 봉을 버려 기간 유지
+        assert!(apply_live(&mut k, 99.0, "2026-01-04T09:00:01+09:00", true));
+        assert_eq!((k.len(), k[0].c, day(&k[2].ts)), (3, 101.0, "2026-01-04"));
+        // 늦게 온 이전 날 체결은 무시
+        assert!(!apply_live(&mut k, 1.0, "2026-01-03T15:00:00+09:00", true));
+        // 해외: 날짜 경계가 달라 마지막 봉만 고침
+        let mut u = cs(&[10.0, 11.0], 0);
+        assert!(apply_live(&mut u, 12.0, "2026-01-03T23:40:00+09:00", false));
+        assert_eq!((u.len(), u[1].c), (2, 12.0));
+        assert!(!apply_live(&mut u, 0.0, "2026-01-03T23:40:00+09:00", false));
+    }
+
+    #[test]
+    fn live_prices_move_return_alpha_and_market_line() {
+        let m = market_path(60);
+        let mut g = Group {
+            label: "국내",
+            mcode: "069500".into(),
+            rf: 0.03,
+            market: cs(&m, 0),
+            stocks: vec![("005930".into(), cs(&levered(&m, 1.5), 0))],
+            errors: vec![],
+        };
+        let names = HashMap::new();
+        let before = build(&g, &names, None);
+        let last_ts = g.market.last().unwrap().ts.clone();
+        let p0 = g.stocks[0].1.last().unwrap().c;
+        assert!(g.apply("005930", p0 * 1.10, &last_ts));
+        assert!(g.apply("069500", g.market.last().unwrap().c * 1.02, &last_ts));
+        assert!(!g.apply("000660", 1.0, &last_ts));
+        let after = build(&g, &names, None);
+        assert!(after.points[0].ret > before.points[0].ret);
+        assert!(after.rm > before.rm);
+        assert_eq!(after.days, before.days);
+    }
+
+    #[test]
+    fn parses_trade_messages() {
+        let d = serde_json::json!({"price": "71200", "timestamp": "2026-12-11T10:00:00+09:00"});
+        assert_eq!(parse_trade("trade:kr:005930", &d), Some(("005930".into(), 71200.0, "2026-12-11T10:00:00+09:00".into())));
+        assert_eq!(parse_trade("orderbook:kr:005930", &d), None);
+        assert_eq!(parse_trade("trade:us:aapl", &d).map(|t| t.0), Some("AAPL".into()));
     }
 }

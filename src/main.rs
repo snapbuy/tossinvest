@@ -14,8 +14,8 @@
 //! 차트: toss-ticker chart <종목> [-d 일봉|-m 분봉] [-n N] [--line] [--once]
 //!   (자세한 옵션은 toss-ticker chart --help)
 //!
-//! 증권시장선: toss-ticker sml [종목...] [-n 거래일] [--rf PCT] [--rm PCT]
-//!   (베타 vs 실현수익률, CAPM. 자세한 옵션은 toss-ticker sml --help)
+//! 증권시장선: toss-ticker sml [종목...] [-n 거래일] [--rf PCT] [--rm PCT] [--once]
+//!   (베타 vs 실현수익률, CAPM. 실시간 체결로 수익률·알파 갱신. 자세한 옵션은 toss-ticker sml --help)
 //!
 //! 관심종목: toss-ticker watch [add|rm|list|clear] [종목...] [-s rate] [--once]
 //!   (자세한 옵션은 toss-ticker watch --help)
@@ -309,8 +309,8 @@ async fn main() -> Result<()> {
         let (client_id, client_secret) = load_credentials()?;
         let auth = TokenCache::new(client_id, client_secret);
         return tokio::select! {
-            r = sml::run(opts, auth) => r,
-            _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
+            r = sml::run(opts, auth) => { print!("\x1b[?25h"); r }
+            _ = tokio::signal::ctrl_c() => { println!("\x1b[?25h\n종료합니다."); Ok(()) }
         };
     }
 
