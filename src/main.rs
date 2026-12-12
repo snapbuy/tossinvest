@@ -29,7 +29,7 @@ use std::{
 };
 
 use anyhow::{bail, Result};
-use toss_ticker::{declaration, is_kr, with_commas, load_credentials, TokenCache, MAX_SUBS_PER_CONN, WS_URL};
+use toss_ticker::{declaration, is_kr, normalize_code, with_commas, load_credentials, TokenCache, MAX_SUBS_PER_CONN, WS_URL};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::time::{interval, sleep};
@@ -164,6 +164,41 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
         }
     }
     print!("{out}");
+}
+
+/// 웹소켓 체결은 장중에만 오므로, 시작할 때 REST로 마지막 가격을 채워 둔다
+/// (휴장·장 마감이면 현재가 API → 그것도 없으면 최근 일봉 종가). 실패해도 실시간 수신은 계속.
+async fn seed_quotes(auth: &mut TokenCache, codes: &[String], quotes: &mut BTreeMap<String, Quote>) {
+    let Ok(http) = reqwest::Client::builder().timeout(Duration::from_secs(10)).build() else { return };
+    let joined = codes.join(",");
+    if let Ok(list) = rank::api_get(&http, auth, "/api/v1/prices", &[("symbols", &joined)]).await {
+        for item in list.as_array().into_iter().flatten() {
+            let (Some(sym), Some(price)) = (item["symbol"].as_str(), item["lastPrice"].as_str()) else { continue };
+            let q = quotes.entry(normalize_code(sym)).or_default();
+            if q.price.is_empty() {
+                q.price = price.to_string();
+                q.prev = price.parse().ok();
+                q.currency = item["currency"].as_str().unwrap_or("").to_string();
+                q.ts = item["timestamp"].as_str().unwrap_or("").to_string();
+            }
+        }
+    }
+    for code in codes {
+        if quotes.get(code).is_some_and(|q| !q.price.is_empty()) {
+            continue;
+        }
+        let q = [("symbol", code.as_str()), ("interval", "1d"), ("count", "1")];
+        if let Ok(r) = rank::api_get(&http, auth, "/api/v1/candles", &q).await {
+            let c = &r["candles"][0];
+            if let Some(p) = c["closePrice"].as_str() {
+                let q = quotes.entry(code.clone()).or_default();
+                q.price = p.to_string();
+                q.prev = p.parse().ok();
+                q.currency = c["currency"].as_str().unwrap_or("").to_string();
+                q.ts = format!("{} 종가", c["timestamp"].as_str().unwrap_or("").get(..10).unwrap_or(""));
+            }
+        }
+    }
 }
 
 // ───────────────────────── 웹소켓 세션 ─────────────────────────
@@ -302,6 +337,7 @@ async fn main() -> Result<()> {
     let mut auth = TokenCache::new(client_id, client_secret);
     let mut quotes: BTreeMap<String, Quote> = BTreeMap::new();
     let mut backoff = 1u64;
+    seed_quotes(&mut auth, &codes, &mut quotes).await;
 
     let work = async {
         loop {

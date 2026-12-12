@@ -3,6 +3,7 @@
 //! 목록은 텍스트 파일 한 줄에 한 종목 ($TOSS_WATCHLIST_FILE, 없으면 ~/.config/toss/watchlist).
 //! 현재가는 REST GET /api/v1/prices 한 번(최대 200종목)으로 받고, 응답에 전일 대비가 없어서
 //! 종목별 일봉 2개(GET /api/v1/candles)로 직전 종가를 구해 등락을 계산한다(10분마다 다시 받음).
+//! 휴장·장 마감 등으로 현재가가 안 오면 최근 일봉 종가로 대신 표시한다.
 //! 종목명은 GET /api/v1/stocks로 한 번만 조회.
 
 use std::{
@@ -248,6 +249,8 @@ pub struct Row {
     pub base: Option<f64>,
     pub currency: String,
     pub ts: String,
+    /// 현재가 API에 없어서 최근 일봉 종가로 대신 표시함
+    pub from_close: bool,
 }
 
 impl Row {
@@ -271,9 +274,20 @@ fn num(v: &Value) -> Option<f64> {
     v.as_str().and_then(|s| s.parse().ok()).or_else(|| v.as_f64())
 }
 
-/// 일봉 응답(최신이 먼저)에서 직전 거래일 종가
-pub fn prev_close(candles_result: &Value) -> Option<f64> {
-    num(&candles_result["candles"][1]["closePrice"])
+/// 일봉 2개(최신이 먼저)에서 얻는 값: 최근 종가·시각과 그 직전 거래일 종가
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Daily {
+    pub last: Option<(f64, String)>,
+    pub prev: Option<f64>,
+}
+
+pub fn parse_daily(candles_result: &Value) -> Daily {
+    let c = &candles_result["candles"];
+    Daily {
+        last: num(&c[0]["closePrice"])
+            .map(|p| (p, c[0]["timestamp"].as_str().unwrap_or("").to_string())),
+        prev: num(&c[1]["closePrice"]),
+    }
 }
 
 pub fn sort_rows(rows: &mut [Row], sort: &Sort) {
@@ -342,7 +356,11 @@ pub fn render_table(rows: &[Row], color: bool) -> String {
             None => ("-".into(), "-".into(), ""),
         };
         let price = if !krw && r.price.is_some() { format!("${price}") } else { price };
-        let ts = r.ts.get(11..19).unwrap_or(&r.ts);
+        let ts = if r.from_close {
+            format!("{} 종가", r.ts.get(..10).unwrap_or(&r.ts))
+        } else {
+            r.ts.get(11..19).unwrap_or(&r.ts).to_string()
+        };
         out += &format!(
             "{} {} {c}{} {} {}{rst}  {ts}\n",
             left(&r.code, 8),
@@ -359,7 +377,7 @@ struct Fetcher {
     http: reqwest::Client,
     auth: TokenCache,
     names: HashMap<String, String>,
-    bases: HashMap<String, f64>,
+    bases: HashMap<String, Daily>,
     bases_at: Option<Instant>,
 }
 
@@ -385,7 +403,7 @@ impl Fetcher {
         }
     }
 
-    /// 직전 종가. 10분마다 다시 받음 (실패한 종목은 등락 없이 표시)
+    /// 최근·직전 종가. 10분마다 다시 받음 (실패한 종목은 등락 없이 표시)
     async fn fill_bases(&mut self, codes: &[String]) {
         let stale = self.bases_at.map_or(true, |t| t.elapsed() > Duration::from_secs(BASE_REFRESH_SECS));
         if stale {
@@ -398,41 +416,69 @@ impl Fetcher {
             }
             let q = [("symbol", c.as_str()), ("interval", "1d"), ("count", "2"), ("adjusted", "true")];
             if let Ok(r) = api_get(&self.http, &mut self.auth, "/api/v1/candles", &q).await {
-                if let Some(b) = prev_close(&r) {
-                    self.bases.insert(c.clone(), b);
+                let d = parse_daily(&r);
+                if d.last.is_some() {
+                    self.bases.insert(c.clone(), d);
                 }
             }
         }
     }
 
-    async fn rows(&mut self, codes: &[String]) -> Result<Vec<Row>> {
+    /// (행, 현재가 조회 에러). 현재가가 없거나 조회가 실패한 종목은 최근 일봉 종가로 대신 채운다.
+    async fn rows(&mut self, codes: &[String]) -> Result<(Vec<Row>, Option<String>)> {
         let mut prices: HashMap<String, Value> = HashMap::new();
+        let mut price_err = None;
         for chunk in codes.chunks(MAX_PRICE_SYMBOLS) {
             let joined = chunk.join(",");
-            let result = api_get(&self.http, &mut self.auth, "/api/v1/prices", &[("symbols", &joined)]).await?;
-            for item in result.as_array().into_iter().flatten() {
-                if let Some(sym) = item["symbol"].as_str() {
-                    prices.insert(normalize_code(sym), item.clone());
+            match api_get(&self.http, &mut self.auth, "/api/v1/prices", &[("symbols", &joined)]).await {
+                Ok(result) => {
+                    for item in result.as_array().into_iter().flatten() {
+                        if let Some(sym) = item["symbol"].as_str() {
+                            prices.insert(normalize_code(sym), item.clone());
+                        }
+                    }
                 }
+                Err(e) => price_err = Some(format!("{e:#}")),
             }
         }
         self.fill_names(codes).await;
         self.fill_bases(codes).await;
-        Ok(codes
+        let rows: Vec<Row> = codes
             .iter()
             .map(|c| {
-                let p = prices.get(c);
-                Row {
-                    code: c.clone(),
-                    name: self.names.get(c).cloned().unwrap_or_default(),
-                    price: p.and_then(|p| num(&p["lastPrice"])),
-                    base: self.bases.get(c).copied(),
-                    currency: p.and_then(|p| p["currency"].as_str()).unwrap_or("").to_string(),
-                    ts: p.and_then(|p| p["timestamp"].as_str()).unwrap_or("").to_string(),
-                }
+                build_row(c, self.names.get(c), prices.get(c), self.bases.get(c))
             })
-            .collect())
+            .collect();
+        if rows.iter().all(|r| r.price.is_none()) {
+            if let Some(e) = price_err {
+                bail!("{e}");
+            }
+        }
+        Ok((rows, price_err))
     }
+}
+
+/// 현재가 응답 항목 + 일봉 → 한 줄. 현재가가 없으면(휴장·조회 실패) 최근 종가로 대신 채움
+pub fn build_row(code: &str, name: Option<&String>, price: Option<&Value>, daily: Option<&Daily>) -> Row {
+    let mut r = Row {
+        code: code.to_string(),
+        name: name.cloned().unwrap_or_default(),
+        price: price.and_then(|p| num(&p["lastPrice"])),
+        currency: price.and_then(|p| p["currency"].as_str()).unwrap_or("").to_string(),
+        ts: price.and_then(|p| p["timestamp"].as_str()).unwrap_or("").to_string(),
+        ..Default::default()
+    };
+    if let Some(d) = daily {
+        r.base = d.prev;
+        if r.price.is_none() {
+            if let Some((p, ts)) = &d.last {
+                r.price = Some(*p);
+                r.ts = ts.clone();
+                r.from_close = true;
+            }
+        }
+    }
+    r
 }
 
 // ───────────────────────── 실행 ─────────────────────────
@@ -492,6 +538,25 @@ pub fn run_local(cmd: &Cmd) -> Result<bool> {
     Ok(true)
 }
 
+/// 표 아래 안내: 종가로 대신한 종목, 시세를 못 받은 종목, 현재가 조회 에러
+pub fn footnote(rows: &[Row], price_err: Option<&str>) -> String {
+    let mut out = String::new();
+    if rows.iter().any(|r| r.from_close) {
+        out += "\n* 시각에 \"종가\"가 붙은 종목은 현재가가 없어 최근 일봉 종가로 표시 (휴장·장 마감)";
+    }
+    let missing: Vec<&str> = rows.iter().filter(|r| r.price.is_none()).map(|r| r.code.as_str()).collect();
+    if !missing.is_empty() {
+        out += &format!("\n* 시세를 받지 못한 종목: {} (종목코드 확인)", missing.join(", "));
+    }
+    if let Some(e) = price_err {
+        out += &format!("\n* 현재가 조회 실패: {e}");
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
 pub async fn run(cmd: Cmd, auth: TokenCache) -> Result<()> {
     let Cmd::Show { codes, sort, every, once } = cmd else { return Ok(()) };
     let codes = if codes.is_empty() { load()? } else { codes };
@@ -509,20 +574,22 @@ pub async fn run(cmd: Cmd, auth: TokenCache) -> Result<()> {
         bases_at: None,
     };
     let (dim, bold, rst) = if color { ("\x1b[2m", "\x1b[1m", "\x1b[0m") } else { ("", "", "") };
-    let mut last: Option<Vec<Row>> = None;
+    let mut last: Option<(Vec<Row>, String)> = None;
     loop {
         let result = f.rows(&codes).await;
         if once {
-            let mut rows = result?;
+            let (mut rows, warn) = result?;
             sort_rows(&mut rows, &sort);
             println!("{bold}관심종목 {}개{rst}\n", rows.len());
             print!("{}", render_table(&rows, color));
+            print!("{}", footnote(&rows, warn.as_deref()));
             return Ok(());
         }
         let status = match result {
-            Ok(mut rows) => {
+            Ok((mut rows, warn)) => {
                 sort_rows(&mut rows, &sort);
-                last = Some(rows);
+                let note = footnote(&rows, warn.as_deref());
+                last = Some((rows, note));
                 "갱신됨".to_string()
             }
             Err(e) => format!("조회 실패: {e:#}"),
@@ -532,8 +599,9 @@ pub async fn run(cmd: Cmd, auth: TokenCache) -> Result<()> {
             "{bold}토스증권 관심종목 {}개{rst}   {dim}{every}초마다 갱신 · {status} · Ctrl+C 종료{rst}\n\n",
             codes.len()
         );
-        if let Some(rows) = &last {
+        if let Some((rows, note)) = &last {
             out += &render_table(rows, color);
+            out += note;
         }
         print!("{out}");
         sleep(Duration::from_secs(every)).await;
@@ -588,12 +656,35 @@ mod tests {
     }
 
     #[test]
-    fn prev_close_is_second_candle() {
+    fn daily_has_last_and_prev_close() {
         let v = serde_json::json!({"candles": [
-            {"closePrice": "56500"}, {"closePrice": "55800"}
+            {"closePrice": "56500", "timestamp": "2026-12-11T00:00:00+09:00"}, {"closePrice": "55800"}
         ]});
-        assert_eq!(prev_close(&v), Some(55800.0));
-        assert_eq!(prev_close(&serde_json::json!({"candles": [{"closePrice": "1"}]})), None);
+        let d = parse_daily(&v);
+        assert_eq!(d.last, Some((56500.0, "2026-12-11T00:00:00+09:00".to_string())));
+        assert_eq!(d.prev, Some(55800.0));
+        assert_eq!(parse_daily(&serde_json::json!({"candles": [{"closePrice": "1"}]})).prev, None);
+    }
+
+    #[test]
+    fn closed_market_falls_back_to_last_close() {
+        let d = Daily { last: Some((56500.0, "2026-12-11T00:00:00+09:00".into())), prev: Some(55800.0) };
+        let r = build_row("005930", None, None, Some(&d));
+        assert_eq!(r.price, Some(56500.0));
+        assert!(r.from_close);
+        assert!(r.krw());
+        let t = render_table(&[r.clone()], false);
+        assert!(t.contains("2026-12-11 종가"), "{t}");
+        assert!(t.contains("+1.25%"), "{t}");
+        assert!(footnote(&[r], None).contains("종가"));
+        // 현재가가 오면 그걸 쓰고 종가 표시는 안 함
+        let p = serde_json::json!({"lastPrice": "57000", "currency": "KRW", "timestamp": "2026-12-14T09:00:01+09:00"});
+        let r = build_row("005930", None, Some(&p), Some(&d));
+        assert_eq!(r.price, Some(57000.0));
+        assert!(!r.from_close);
+        // 아무것도 없으면 빈 줄 + 안내
+        let r = build_row("ZZZZ", None, None, None);
+        assert!(footnote(&[r], Some("HTTP 500")).contains("ZZZZ"));
     }
 
     fn row(code: &str, price: f64, base: Option<f64>) -> Row {
