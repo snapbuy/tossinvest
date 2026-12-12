@@ -6,16 +6,21 @@
 //!   (또는 ~/.config/toss/credentials 파일에 같은 KEY=VALUE 형식으로 저장)
 //!   cargo run --release -- 005930 000660 AAPL TSLA NVDA   (국내+해외 혼합 가능)
 //!
-//! 종목코드를 생략하면 삼성전자(005930)만 구독합니다.
+//! 종목코드를 생략하면 관심종목(toss-ticker watch), 그것도 없으면 삼성전자(005930)를 구독합니다.
 //!
 //! 랭킹 모드: toss-ticker --rank [KR|US] [volume|amount|gainers|losers|...] [-n N] [-e 초]
 //!   (자세한 옵션은 toss-ticker --rank --help)
 //!
 //! 차트: toss-ticker chart <종목> [-d 일봉|-m 분봉] [-n N] [--line] [--once]
 //!   (자세한 옵션은 toss-ticker chart --help)
+//!
+//! 관심종목: toss-ticker watch [add|rm|list|clear] [종목...] [-s rate] [--once]
+//!   (자세한 옵션은 toss-ticker watch --help)
+//!   종목코드 없이 실행하면 저장된 관심종목을 실시간으로 구독합니다 (비어 있으면 삼성전자).
 
 mod chart;
 mod rank;
+mod watch;
 
 use std::{
     collections::BTreeMap,
@@ -260,12 +265,33 @@ async fn main() -> Result<()> {
         };
     }
 
+    if matches!(args.first().map(String::as_str), Some("watch" | "--watch" | "watchlist")) {
+        let cmd = watch::parse_args(&args[1..])?;
+        if watch::run_local(&cmd)? {
+            return Ok(());
+        }
+        let (client_id, client_secret) = load_credentials()?;
+        let auth = TokenCache::new(client_id, client_secret);
+        return tokio::select! {
+            r = watch::run(cmd, auth) => r,
+            _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
+        };
+    }
+
     let (client_id, client_secret) = load_credentials()?;
 
     let mut codes: Vec<String> = args
         .into_iter()
         .map(|c| if is_kr(&c) { c } else { c.to_uppercase() })
         .collect();
+    if codes.is_empty() {
+        codes = watch::load().unwrap_or_default();
+        let max = MAX_SUBS_PER_CONN / 2;
+        if codes.len() > max {
+            eprintln!("관심종목 {}개 중 앞의 {max}개만 실시간 구독합니다 (연결당 구독 한도)", codes.len());
+            codes.truncate(max);
+        }
+    }
     if codes.is_empty() {
         codes.push("005930".into());
     }
