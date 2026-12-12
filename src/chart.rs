@@ -644,7 +644,7 @@ fn time_axis(cs: &[Candle], xs: &[usize], pw: usize, minute: bool) -> String {
 // ───────────────────────── 실행 ─────────────────────────
 
 /// 터미널 (열, 행). COLUMNS/LINES 환경변수 → `stty size` → 기본 100×30
-fn term_size() -> (usize, usize) {
+pub(crate) fn term_size() -> (usize, usize) {
     let env = |k: &str| std::env::var(k).ok().and_then(|s| s.parse::<usize>().ok());
     if let (Some(c), Some(l)) = (env("COLUMNS"), env("LINES")) {
         return (c, l);

@@ -14,12 +14,16 @@
 //! 차트: toss-ticker chart <종목> [-d 일봉|-m 분봉] [-n N] [--line] [--once]
 //!   (자세한 옵션은 toss-ticker chart --help)
 //!
+//! 증권시장선: toss-ticker sml [종목...] [-n 거래일] [--rf PCT] [--rm PCT]
+//!   (베타 vs 실현수익률, CAPM. 자세한 옵션은 toss-ticker sml --help)
+//!
 //! 관심종목: toss-ticker watch [add|rm|list|clear] [종목...] [-s rate] [--once]
 //!   (자세한 옵션은 toss-ticker watch --help)
 //!   종목코드 없이 실행하면 저장된 관심종목을 실시간으로 구독합니다 (비어 있으면 삼성전자).
 
 mod chart;
 mod rank;
+mod sml;
 mod watch;
 
 use std::{
@@ -297,6 +301,16 @@ async fn main() -> Result<()> {
         return tokio::select! {
             r = chart::run(opts, auth) => { print!("\x1b[?25h"); r }
             _ = tokio::signal::ctrl_c() => { println!("\x1b[?25h\n종료합니다."); Ok(()) }
+        };
+    }
+
+    if matches!(args.first().map(String::as_str), Some("sml" | "--sml")) {
+        let opts = sml::parse_args(&args[1..])?;
+        let (client_id, client_secret) = load_credentials()?;
+        let auth = TokenCache::new(client_id, client_secret);
+        return tokio::select! {
+            r = sml::run(opts, auth) => r,
+            _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
         };
     }
 
