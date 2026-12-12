@@ -308,8 +308,8 @@ async fn main() -> Result<()> {
         let (client_id, client_secret) = load_credentials()?;
         let auth = TokenCache::new(client_id, client_secret);
         return tokio::select! {
-            r = watch::run(cmd, auth) => r,
-            _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
+            r = watch::run(cmd, auth) => { print!("\x1b[?25h"); r }
+            _ = tokio::signal::ctrl_c() => { println!("\x1b[?25h\n종료합니다."); Ok(()) }
         };
     }
 

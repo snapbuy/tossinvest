@@ -4,27 +4,36 @@
 //! 현재가는 REST GET /api/v1/prices 한 번(최대 200종목)으로 받고, 응답에 전일 대비가 없어서
 //! 종목별 일봉 2개(GET /api/v1/candles)로 직전 종가를 구해 등락을 계산한다(10분마다 다시 받음).
 //! 휴장·장 마감 등으로 현재가가 안 오면 최근 일봉 종가로 대신 표시한다.
+//! 터미널에서는 웹소켓 체결(trade)을 구독해 현재가를 실시간으로 고치고, REST로 주기적으로 다시 맞춘다.
 //! 종목명은 GET /api/v1/stocks로 한 번만 조회.
 
 use std::{
     collections::HashMap,
-    io::IsTerminal,
+    io::{IsTerminal, Write},
     path::PathBuf,
     time::{Duration, Instant},
 };
 
 use anyhow::{anyhow, bail, Context, Result};
-use serde_json::Value;
-use tokio::time::sleep;
-use toss_ticker::{is_kr, normalize_code, TokenCache};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::{net::TcpStream, time::interval};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{client::IntoClientRequest, http::HeaderValue, Error as WsError, Message},
+    MaybeTlsStream, WebSocketStream,
+};
+use toss_ticker::{is_kr, normalize_code, TokenCache, MAX_SUBS_PER_CONN, WS_URL};
 
 use crate::chart::fmt_price;
 use crate::rank::api_get;
 
 const MAX_PRICE_SYMBOLS: usize = 200; // GET /api/v1/prices 다건 조회 한도
 const MAX_WATCH: usize = 200;
-const DEFAULT_EVERY_SECS: u64 = 10;
-const MIN_EVERY_SECS: u64 = 3;
+const DEFAULT_EVERY_SECS: u64 = 60;
+const MIN_EVERY_SECS: u64 = 5;
+const FRAME_MS: u64 = 250; // 체결이 몰려도 화면은 초당 4번까지만
+const PING_SECS: u64 = 60;
 const BASE_REFRESH_SECS: u64 = 600;
 
 pub const USAGE: &str = "\
@@ -41,11 +50,14 @@ pub const USAGE: &str = "\
 
   옵션 (시세 표시):
     -s, --sort K     정렬: rate(등락률 높은 순) | code | name. 기본은 저장한 순서
-    -e, --every S    갱신 주기(초, 기본 10, 최소 3)
+    -e, --every S    REST로 전체를 다시 맞추는 주기(초, 기본 60, 최소 5)
     --once           한 번만 표시하고 끝냄 (파이프 출력이면 자동으로 한 번만)
 
+  실시간: 터미널에서 실행하면 웹소켓 체결을 받아 현재가·등락을 바로 고칩니다(최대 100종목).
+          장 마감·휴장이면 체결이 오지 않으므로 최근 종가를 보여 줍니다.
+
   목록 파일: $TOSS_WATCHLIST_FILE 또는 ~/.config/toss/watchlist (한 줄에 한 종목, # 주석)
-  실시간 체결·호가로 보려면 종목 없이 `toss-ticker`를 실행하세요 (관심종목을 구독).
+  호가까지 보려면 종목 없이 `toss-ticker`를 실행하세요 (관심종목의 체결·호가를 구독).
 
   예: toss-ticker watch add 005930 000660 AAPL NVDA
       toss-ticker watch -s rate
@@ -574,38 +586,233 @@ pub async fn run(cmd: Cmd, auth: TokenCache) -> Result<()> {
         bases_at: None,
     };
     let (dim, bold, rst) = if color { ("\x1b[2m", "\x1b[1m", "\x1b[0m") } else { ("", "", "") };
-    let mut last: Option<(Vec<Row>, String)> = None;
-    loop {
-        let result = f.rows(&codes).await;
-        if once {
-            let (mut rows, warn) = result?;
-            sort_rows(&mut rows, &sort);
-            println!("{bold}관심종목 {}개{rst}\n", rows.len());
-            print!("{}", render_table(&rows, color));
-            print!("{}", footnote(&rows, warn.as_deref()));
-            return Ok(());
-        }
-        let status = match result {
-            Ok((mut rows, warn)) => {
-                sort_rows(&mut rows, &sort);
-                let note = footnote(&rows, warn.as_deref());
-                last = Some((rows, note));
-                "갱신됨".to_string()
-            }
-            Err(e) => format!("조회 실패: {e:#}"),
-        };
-        let mut out = String::from("\x1b[2J\x1b[H");
-        out += &format!(
-            "{bold}토스증권 관심종목 {}개{rst}   {dim}{every}초마다 갱신 · {status} · Ctrl+C 종료{rst}\n\n",
-            codes.len()
-        );
-        if let Some((rows, note)) = &last {
-            out += &render_table(rows, color);
-            out += note;
-        }
-        print!("{out}");
-        sleep(Duration::from_secs(every)).await;
+    if once {
+        let (mut rows, warn) = f.rows(&codes).await?;
+        sort_rows(&mut rows, &sort);
+        println!("{bold}관심종목 {}개{rst}\n", rows.len());
+        print!("{}", render_table(&rows, color));
+        print!("{}", footnote(&rows, warn.as_deref()));
+        return Ok(());
     }
+
+    // ── 실시간: REST로 시작값(장 마감이면 종가)을 채우고 웹소켓 체결로 바로 갱신 ──
+    // 체결만 구독하므로 연결당 100종목까지. 나머지 종목과 등락 기준은 REST 재동기화로 갱신.
+    let live: Vec<String> = codes.iter().take(MAX_SUBS_PER_CONN).cloned().collect();
+    let mut rows: Vec<Row> = Vec::new();
+    let mut note = String::new();
+    let mut status = String::from("웹소켓 연결 중");
+    let mut rest_status = String::new();
+    let mut last_trade: Option<String> = None;
+    let mut ws: Option<Ws> = None;
+    let mut backoff = 1u64;
+    let mut retry_at = Instant::now();
+    let mut dirty = true;
+    let mut frame = interval(Duration::from_millis(FRAME_MS));
+    let mut resync = interval(Duration::from_secs(every)); // 첫 tick 즉시 → 시작값 조회
+    let mut ping = interval(Duration::from_secs(PING_SECS));
+    ping.tick().await;
+    print!("\x1b[?25l\x1b[2J"); // 커서 숨김 (종료 시 main에서 복구)
+
+    loop {
+        if ws.is_none() && Instant::now() >= retry_at {
+            match connect_ws(&mut f.auth, &live).await {
+                Ok(sock) => {
+                    ws = Some(sock);
+                    status = "실시간 연결됨 · 체결 대기 중 (장 시간이 아니면 체결이 오지 않음)".into();
+                    backoff = 1;
+                }
+                Err(e) => {
+                    status = format!("웹소켓 연결 실패: {e:#} — {backoff}초 후 재시도 (REST {every}초 갱신은 계속)");
+                    retry_at = Instant::now() + Duration::from_secs(backoff);
+                    backoff = (backoff * 2).min(60);
+                }
+            }
+            dirty = true;
+        }
+
+        tokio::select! {
+            _ = frame.tick() => {
+                if dirty {
+                    let mut shown = rows.clone();
+                    sort_rows(&mut shown, &sort);
+                    let live_s = match &last_trade {
+                        Some(t) => format!("● 실시간 · 마지막 체결 {}", t.get(11..19).unwrap_or(t)),
+                        None => format!("○ {status}"),
+                    };
+                    let mut screen = format!(
+                        "{bold}토스증권 관심종목 {}개{rst}   {dim}{live_s} · REST 재동기화 {every}초 · Ctrl+C 종료{rst}\n",
+                        codes.len()
+                    );
+                    if last_trade.is_some() && !status.starts_with("실시간") {
+                        screen += &format!("{dim}{status}{rst}\n");
+                    }
+                    if !rest_status.is_empty() {
+                        screen += &format!("{dim}{rest_status}{rst}\n");
+                    }
+                    if codes.len() > live.len() {
+                        screen += &format!(
+                            "{dim}앞의 {}종목만 실시간, 나머지는 REST {every}초 갱신 (연결당 구독 한도){rst}\n",
+                            live.len()
+                        );
+                    }
+                    screen += "\n";
+                    screen += &render_table(&shown, color);
+                    screen += &note;
+                    // 지우고 다시 그리면 깜빡이므로 덮어쓰고 줄 끝만 지운다
+                    let body = screen.replace('\n', "\x1b[K\n");
+                    let mut out = std::io::stdout().lock();
+                    let _ = write!(out, "\x1b[H{body}\x1b[K\x1b[J");
+                    let _ = out.flush();
+                    dirty = false;
+                }
+            }
+            _ = resync.tick() => {
+                match f.rows(&codes).await {
+                    Ok((fresh, warn)) => {
+                        rows = merge_rest(&rows, fresh);
+                        note = footnote(&rows, warn.as_deref());
+                        rest_status.clear();
+                    }
+                    Err(e) => rest_status = format!("REST 갱신 실패: {e:#}"),
+                }
+                dirty = true;
+            }
+            _ = ping.tick(), if ws.is_some() => {
+                if let Some(sock) = ws.as_mut() {
+                    if sock.send(Message::Text("PING".into())).await.is_err() {
+                        ws = None;
+                    }
+                }
+            }
+            msg = next_msg(&mut ws) => {
+                let text = match msg {
+                    Some(Ok(Message::Text(t))) => t,
+                    Some(Ok(Message::Close(_))) | None => {
+                        ws = None;
+                        status = "웹소켓이 닫힘 — 재연결".into();
+                        dirty = true;
+                        continue;
+                    }
+                    Some(Ok(_)) => continue,
+                    Some(Err(e)) => {
+                        ws = None;
+                        status = format!("웹소켓 끊김: {e} — 재연결");
+                        retry_at = Instant::now() + Duration::from_secs(backoff);
+                        dirty = true;
+                        continue;
+                    }
+                };
+                let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
+                match v["type"].as_str().unwrap_or("") {
+                    "message" => {
+                        let topic = v["topic"].as_str().unwrap_or("");
+                        if let Some(ts) = apply_trade(&mut rows, topic, &v["data"]) {
+                            last_trade = Some(ts);
+                            status = "실시간".into();
+                            note = footnote(&rows, None);
+                            dirty = true;
+                        }
+                    }
+                    "subscriptions" => {
+                        if let Some(rej) = v["rejected"].as_array().filter(|a| !a.is_empty()) {
+                            status = format!("일부 실시간 구독 거부: {} — 해당 종목은 REST로만 갱신", Value::Array(rej.clone()));
+                            dirty = true;
+                        }
+                    }
+                    "error" => {
+                        ws = None;
+                        status = format!("웹소켓 오류: {} — 재연결", v["error"]);
+                        retry_at = Instant::now() + Duration::from_secs(backoff);
+                        backoff = (backoff * 2).min(60);
+                        dirty = true;
+                    }
+                    _ => {} // pong 등
+                }
+            }
+        }
+    }
+}
+
+// ───────────────────────── 실시간 ─────────────────────────
+
+type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// 체결(trade)만 구독하는 선언 — 종목당 1건이라 연결당 100종목
+pub fn trade_declaration(codes: &[String]) -> String {
+    let kr: Vec<&String> = codes.iter().filter(|c| is_kr(c)).collect();
+    let us: Vec<&String> = codes.iter().filter(|c| !is_kr(c)).collect();
+    let mut body = vec![json!({"id": "watch-1"})];
+    if !kr.is_empty() {
+        body.push(json!({"type": "trade:kr", "codes": kr}));
+    }
+    if !us.is_empty() {
+        body.push(json!({"type": "trade:us", "codes": us}));
+    }
+    Value::Array(body).to_string()
+}
+
+async fn connect_ws(auth: &mut TokenCache, codes: &[String]) -> Result<Ws> {
+    let token = auth.get().await?;
+    let mut req = WS_URL.into_client_request()?;
+    req.headers_mut().insert("Authorization", HeaderValue::from_str(&format!("Bearer {token}"))?);
+    let conn = tokio::time::timeout(Duration::from_secs(10), connect_async(req))
+        .await
+        .map_err(|_| anyhow!("연결 시간 초과"))?;
+    let (mut ws, _) = match conn {
+        Ok(x) => x,
+        Err(WsError::Http(r)) if r.status().as_u16() == 401 => {
+            auth.invalidate();
+            bail!("401 (토큰 재발급 후 재시도)");
+        }
+        Err(WsError::Http(r)) if r.status().as_u16() == 403 => bail!("403: 허용 IP 미등록"),
+        Err(e) => return Err(e.into()),
+    };
+    ws.send(Message::Text(trade_declaration(codes).into())).await?;
+    Ok(ws)
+}
+
+async fn next_msg(ws: &mut Option<Ws>) -> Option<Result<Message, WsError>> {
+    match ws {
+        Some(sock) => sock.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// 체결 메시지("trade:kr:005930")를 해당 행에 반영. 반영했으면 체결 시각
+pub fn apply_trade(rows: &mut [Row], topic: &str, data: &Value) -> Option<String> {
+    let mut parts = topic.splitn(3, ':');
+    if parts.next()? != "trade" {
+        return None;
+    }
+    let code = normalize_code(parts.nth(1)?);
+    let row = rows.iter_mut().find(|r| r.code == code)?;
+    let price = num(&data["price"])?;
+    let ts = data["timestamp"].as_str().unwrap_or("").to_string();
+    row.price = Some(price);
+    row.ts = ts.clone();
+    row.from_close = false;
+    if let Some(c) = data["currency"].as_str().filter(|c| !c.is_empty()) {
+        row.currency = c.to_string();
+    }
+    Some(ts)
+}
+
+/// REST 재동기화 결과를 반영하되, 실시간 체결이 REST 값보다 최신이면 체결 가격을 유지
+pub fn merge_rest(old: &[Row], fresh: Vec<Row>) -> Vec<Row> {
+    fresh
+        .into_iter()
+        .map(|mut r| {
+            if let Some(o) = old.iter().find(|o| o.code == r.code) {
+                let newer = !o.from_close && o.price.is_some() && (r.from_close || r.price.is_none() || o.ts > r.ts);
+                if newer {
+                    r.price = o.price;
+                    r.ts = o.ts.clone();
+                    r.from_close = false;
+                }
+            }
+            r
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -640,11 +847,11 @@ mod tests {
     fn args_default_to_show_and_split_commas() {
         assert_eq!(
             args("").unwrap(),
-            Cmd::Show { codes: vec![], sort: Sort::Saved, every: 10, once: false }
+            Cmd::Show { codes: vec![], sort: Sort::Saved, every: 60, once: false }
         );
         assert_eq!(
             args("show aapl,005930 -s rate -e 1 --once").unwrap(),
-            Cmd::Show { codes: s(&["AAPL", "005930"]), sort: Sort::Rate, every: 3, once: true }
+            Cmd::Show { codes: s(&["AAPL", "005930"]), sort: Sort::Rate, every: 5, once: true }
         );
         assert_eq!(args("add tsla 005930 TSLA").unwrap(), Cmd::Add(s(&["TSLA", "005930"])));
         assert_eq!(args("rm nvda").unwrap(), Cmd::Remove(s(&["NVDA"])));
@@ -727,6 +934,41 @@ mod tests {
             })
             .collect();
         assert_eq!(ends[0] + "56,500".len(), ends[1] + "$190.50".len());
+    }
+
+    #[test]
+    fn trades_update_price_and_clear_close_mark() {
+        let d = Daily { last: Some((56500.0, "2026-12-11T00:00:00+09:00".into())), prev: Some(55800.0) };
+        let mut rows = vec![build_row("005930", None, None, Some(&d)), row("AAPL", 190.0, Some(195.0))];
+        let data = serde_json::json!({"price": "57000", "timestamp": "2026-12-14T09:00:01+09:00", "currency": "KRW"});
+        assert_eq!(apply_trade(&mut rows, "trade:kr:005930", &data).as_deref(), Some("2026-12-14T09:00:01+09:00"));
+        assert_eq!(rows[0].price, Some(57000.0));
+        assert!(!rows[0].from_close);
+        assert_eq!(rows[0].base, Some(55800.0)); // 등락 기준은 그대로
+        assert!(apply_trade(&mut rows, "orderbook:kr:005930", &data).is_none());
+        assert!(apply_trade(&mut rows, "trade:us:MSFT", &data).is_none());
+        assert!(apply_trade(&mut rows, "trade:us:aapl", &serde_json::json!({"price": "191.2"})).is_some());
+        assert_eq!(rows[1].price, Some(191.2));
+    }
+
+    #[test]
+    fn rest_resync_keeps_newer_trade() {
+        let mut live = row("005930", 57100.0, Some(55800.0));
+        live.ts = "2026-12-14T09:00:05+09:00".into();
+        let mut rest = row("005930", 57000.0, Some(55800.0));
+        rest.ts = "2026-12-14T09:00:01+09:00".into();
+        let merged = merge_rest(&[live.clone()], vec![rest.clone()]);
+        assert_eq!(merged[0].price, Some(57100.0));
+        rest.ts = "2026-12-14T09:01:00+09:00".into();
+        rest.price = Some(57200.0);
+        assert_eq!(merge_rest(&[live], vec![rest])[0].price, Some(57200.0));
+    }
+
+    #[test]
+    fn trade_declaration_has_only_trades() {
+        let d = trade_declaration(&s(&["005930", "AAPL"]));
+        assert!(d.contains("trade:kr") && d.contains("trade:us"));
+        assert!(!d.contains("orderbook"));
     }
 
     #[test]
