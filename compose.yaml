@@ -1,0 +1,17 @@
+# docker compose build
+# docker compose run --rm toss 005930 AAPL        # 실시간 시세
+# docker compose run --rm toss watch add 005930   # 관심종목 추가 (toss-data 볼륨에 저장)
+# docker compose run --rm toss watch              # 관심종목 실시간
+# docker compose run --rm --entrypoint toss-order toss list
+services:
+  toss:
+    build: .
+    image: toss-ticker
+    env_file: .env          # TOSS_CLIENT_ID / TOSS_CLIENT_SECRET
+    volumes:
+      - toss-data:/data     # 관심종목 파일(/data/watchlist) 유지
+    stdin_open: true        # watch, sml, chart 같은 화면 갱신 모드는 TTY 필요
+    tty: true
+
+volumes:
+  toss-data:
