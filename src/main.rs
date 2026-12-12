@@ -6,16 +6,21 @@
 //!   (또는 ~/.config/toss/credentials 파일에 같은 KEY=VALUE 형식으로 저장)
 //!   cargo run --release -- 005930 000660 AAPL TSLA NVDA   (국내+해외 혼합 가능)
 //!
-//! 종목코드를 생략하면 삼성전자(005930)만 구독합니다.
+//! 종목코드를 생략하면 관심종목(toss-ticker watch), 그것도 없으면 삼성전자(005930)를 구독합니다.
 //!
 //! 랭킹 모드: toss-ticker --rank [KR|US] [volume|amount|gainers|losers|...] [-n N] [-e 초]
 //!   (자세한 옵션은 toss-ticker --rank --help)
 //!
 //! 차트: toss-ticker chart <종목> [-d 일봉|-m 분봉] [-n N] [--line] [--once]
 //!   (자세한 옵션은 toss-ticker chart --help)
+//!
+//! 관심종목: toss-ticker watch [add|rm|list|clear] [종목...] [-s rate] [--once]
+//!   (자세한 옵션은 toss-ticker watch --help)
+//!   종목코드 없이 실행하면 저장된 관심종목을 실시간으로 구독합니다 (비어 있으면 삼성전자).
 
 mod chart;
 mod rank;
+mod watch;
 
 use std::{
     collections::BTreeMap,
@@ -24,7 +29,7 @@ use std::{
 };
 
 use anyhow::{bail, Result};
-use toss_ticker::{declaration, is_kr, with_commas, load_credentials, TokenCache, MAX_SUBS_PER_CONN, WS_URL};
+use toss_ticker::{declaration, is_kr, normalize_code, with_commas, load_credentials, TokenCache, MAX_SUBS_PER_CONN, WS_URL};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::time::{interval, sleep};
@@ -161,6 +166,41 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
     print!("{out}");
 }
 
+/// 웹소켓 체결은 장중에만 오므로, 시작할 때 REST로 마지막 가격을 채워 둔다
+/// (휴장·장 마감이면 현재가 API → 그것도 없으면 최근 일봉 종가). 실패해도 실시간 수신은 계속.
+async fn seed_quotes(auth: &mut TokenCache, codes: &[String], quotes: &mut BTreeMap<String, Quote>) {
+    let Ok(http) = reqwest::Client::builder().timeout(Duration::from_secs(10)).build() else { return };
+    let joined = codes.join(",");
+    if let Ok(list) = rank::api_get(&http, auth, "/api/v1/prices", &[("symbols", &joined)]).await {
+        for item in list.as_array().into_iter().flatten() {
+            let (Some(sym), Some(price)) = (item["symbol"].as_str(), item["lastPrice"].as_str()) else { continue };
+            let q = quotes.entry(normalize_code(sym)).or_default();
+            if q.price.is_empty() {
+                q.price = price.to_string();
+                q.prev = price.parse().ok();
+                q.currency = item["currency"].as_str().unwrap_or("").to_string();
+                q.ts = item["timestamp"].as_str().unwrap_or("").to_string();
+            }
+        }
+    }
+    for code in codes {
+        if quotes.get(code).is_some_and(|q| !q.price.is_empty()) {
+            continue;
+        }
+        let q = [("symbol", code.as_str()), ("interval", "1d"), ("count", "1")];
+        if let Ok(r) = rank::api_get(&http, auth, "/api/v1/candles", &q).await {
+            let c = &r["candles"][0];
+            if let Some(p) = c["closePrice"].as_str() {
+                let q = quotes.entry(code.clone()).or_default();
+                q.price = p.to_string();
+                q.prev = p.parse().ok();
+                q.currency = c["currency"].as_str().unwrap_or("").to_string();
+                q.ts = format!("{} 종가", c["timestamp"].as_str().unwrap_or("").get(..10).unwrap_or(""));
+            }
+        }
+    }
+}
+
 // ───────────────────────── 웹소켓 세션 ─────────────────────────
 
 async fn run_session(
@@ -260,12 +300,33 @@ async fn main() -> Result<()> {
         };
     }
 
+    if matches!(args.first().map(String::as_str), Some("watch" | "--watch" | "watchlist")) {
+        let cmd = watch::parse_args(&args[1..])?;
+        if watch::run_local(&cmd)? {
+            return Ok(());
+        }
+        let (client_id, client_secret) = load_credentials()?;
+        let auth = TokenCache::new(client_id, client_secret);
+        return tokio::select! {
+            r = watch::run(cmd, auth) => { print!("\x1b[?25h"); r }
+            _ = tokio::signal::ctrl_c() => { println!("\x1b[?25h\n종료합니다."); Ok(()) }
+        };
+    }
+
     let (client_id, client_secret) = load_credentials()?;
 
     let mut codes: Vec<String> = args
         .into_iter()
         .map(|c| if is_kr(&c) { c } else { c.to_uppercase() })
         .collect();
+    if codes.is_empty() {
+        codes = watch::load().unwrap_or_default();
+        let max = MAX_SUBS_PER_CONN / 2;
+        if codes.len() > max {
+            eprintln!("관심종목 {}개 중 앞의 {max}개만 실시간 구독합니다 (연결당 구독 한도)", codes.len());
+            codes.truncate(max);
+        }
+    }
     if codes.is_empty() {
         codes.push("005930".into());
     }
@@ -276,6 +337,7 @@ async fn main() -> Result<()> {
     let mut auth = TokenCache::new(client_id, client_secret);
     let mut quotes: BTreeMap<String, Quote> = BTreeMap::new();
     let mut backoff = 1u64;
+    seed_quotes(&mut auth, &codes, &mut quotes).await;
 
     let work = async {
         loop {
