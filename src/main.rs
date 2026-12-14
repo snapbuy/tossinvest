@@ -240,39 +240,63 @@ fn change_color(q: &Quote) -> &'static str {
     }
 }
 
-/// 호가 제목 줄: 종목명(코드)는 기본색, 옆에 등락률을 굵게 (상승 빨강 +1.23% / 하락 파랑 -0.85%)
-fn orderbook_header(code: &str, q: &Quote) -> String {
+/// 호가 제목 앞부분: `[종목명(종목코드) 등락률 호가]`. 등락률은 7칸 고정이라 값이 바뀌어도 폭이 그대로.
+/// (색 포함 문자열, 화면 폭)
+fn orderbook_head(code: &str, q: &Quote) -> (String, usize) {
     const RST: &str = "\x1b[0m";
     let title = orderbook_title(code, q);
-    let c = change_color(q);
-    let head = match change_rate(q) {
-        Some(r) if r > 0.0 => format!("[{title} {c}+{r:.2}%{RST} 호가]"),
-        Some(r) if r < 0.0 => format!("[{title} {c}{r:.2}%{RST} 호가]"),
-        Some(_) => format!("[{title} 0.00% 호가]"),
-        None => format!("[{title} 호가]"),
+    let (head, plain) = match change_rate(q) {
+        Some(_) => {
+            let r = format!("{:>7}", rate_text(q));
+            let c = change_color(q);
+            let rst = if c.is_empty() { "" } else { RST };
+            (format!("[{title} {c}{r}{rst} 호가]"), format!("[{title} {r} 호가]"))
+        }
+        None => {
+            let h = format!("[{title} 호가]");
+            (h.clone(), h)
+        }
     };
-    // 현재가·체결량 (실시간 체결이 올 때마다 갱신. 현재가는 체결 전이면 REST로 받은 값, 체결량은 체결 전이면 생략)
-    let mut out = head;
-    if !q.price.trim().is_empty() {
-        // 시세 표 현재가와 같이: 직전 체결보다 오르면 빨강 ▲, 내리면 파랑 ▼
+    (head, watch::width(&plain))
+}
+
+/// 호가 제목 뒷부분 `현재가 … ▲  체결량 7`. "체결량" 글자까지는 칸 폭이 고정(HEADER_TAIL_COLS)이라 가격이 바뀌어도
+/// "체결량" 위치가 그대로이고, 실제 체결 수량은 그 뒤에 붙는다(자릿수에 따라 오른쪽으로 늘어남).
+/// 현재가는 체결 전이면 REST로 받은 값, 체결량은 체결 전이면 "-".
+/// 색: 직전 체결보다 오르면 빨강(현재가 ▲), 내리면 파랑(▼) — 시세 표와 같은 규칙
+fn orderbook_tail(code: &str, q: &Quote) -> String {
+    const RST: &str = "\x1b[0m";
+    let (color, arrow) = tick_style(q);
+    let rst = if color.is_empty() { "" } else { RST };
+    let price = if q.price.trim().is_empty() {
+        "-".to_string()
+    } else {
         let (int, frac) = price_parts(code, q);
-        let (color, arrow) = tick_style(q);
-        out += &format!("  현재가 {color}{int}{frac}");
-        if !arrow.is_empty() {
-            out += &format!(" {arrow}");
-        }
-        if !color.is_empty() {
-            out += RST;
-        }
-    }
+        format!("{int}{frac}")
+    };
+    let arrow = if arrow.is_empty() { " " } else { arrow };
     let v = q.volume.trim();
-    if !v.is_empty() {
-        // 체결량도 현재가와 같은 색 (직전 체결보다 오르면 빨강, 내리면 파랑)
-        let (color, _) = tick_style(q);
-        let rst = if color.is_empty() { "" } else { RST };
-        out += &format!("  체결량 {color}{}{rst}", with_commas(v).unwrap_or_else(|| v.to_string()));
-    }
-    out
+    let vol = if v.is_empty() { "-".to_string() } else { with_commas(v).unwrap_or_else(|| v.to_string()) };
+    format!("현재가 {color}{price:>w_p$} {arrow}{rst}  체결량 {color}{vol}{rst}", w_p = HEADER_PRICE_COLS,)
+}
+
+const HEADER_PRICE_COLS: usize = 12;
+/// "현재가 "(7) + 가격 + " " + 화살표(1) + "  체결량"(8): "체결량" 글자 끝까지의 폭
+const HEADER_TAIL_COLS: usize = 7 + HEADER_PRICE_COLS + 2 + 8;
+/// 호가 오른쪽 OHLC 가격 칸의 오른쪽 끝: 호가 줄 + "   │ " + "시가" + " " + 가격 12
+const OHLC_PRICE_COLS: usize = 12;
+const OHLC_END_COL: usize = ORDERBOOK_ROW_COLS + 5 + 4 + 1 + OHLC_PRICE_COLS;
+
+/// 호가 제목 한 줄. "체결량" 글자의 오른쪽 끝이 end_col(= OHLC 가격 칸의 오른쪽 끝)에 오도록 채운다
+fn orderbook_header(code: &str, q: &Quote, end_col: usize) -> String {
+    let (head, head_w) = orderbook_head(code, q);
+    let gap = end_col.saturating_sub(head_w + HEADER_TAIL_COLS).max(2);
+    format!("{head}{}{}", " ".repeat(gap), orderbook_tail(code, q))
+}
+
+/// 모든 종목의 호가 제목·OHLC를 맞출 오른쪽 끝 칸. 기본은 OHLC 가격 끝, 종목명이 길면 그만큼 넓힌다
+fn orderbook_end_col<'a>(items: impl Iterator<Item = (&'a String, &'a Quote)>) -> usize {
+    items.map(|(code, q)| orderbook_head(code, q).1 + 2 + HEADER_TAIL_COLS).max().unwrap_or(0).max(OHLC_END_COL)
 }
 
 /// 직전 체결 대비 색·화살표 (시세 표 현재가와 호가 제목 현재가가 같이 씀)
@@ -328,12 +352,12 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
         );
     }
 
-    // 호가 (매도 5호가 → 매수 5호가)
-    for (code, q) in quotes {
-        if q.asks.is_empty() && q.bids.is_empty() {
-            continue;
-        }
-        out += &format!("\n{}\n", orderbook_header(code, q));
+    // 호가 (매도 5호가 → 매수 5호가). 제목 줄 체결량 끝과 OHLC 가격 끝을 같은 칸(end_col)에 맞춘다
+    let shown = || quotes.iter().filter(|(_, q)| !(q.asks.is_empty() && q.bids.is_empty()));
+    let end_col = orderbook_end_col(shown());
+    let ohlc_pad = " ".repeat(end_col - OHLC_END_COL);
+    for (code, q) in shown() {
+        out += &format!("\n{}\n", orderbook_header(code, q, end_col));
         // 호가 오른쪽에 당일 시가·고가·저가·종가
         let side: Vec<String> = q
             .ohlc
@@ -346,7 +370,9 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
                     ("저가", &o.low, ""),
                     ("종가", &o.close, change_color(q)),
                 ]
-                .map(|(label, p, c)| format!("   {DIM}│{RST} {label} {c}{:>12}{RST}", won(code, q, p)))
+                .map(|(label, p, c)| {
+                    format!("   {ohlc_pad}{DIM}│{RST} {label} {c}{:>w$}{RST}", won(code, q, p), w = OHLC_PRICE_COLS)
+                })
             })
             .collect();
         let rows: Vec<String> = q
@@ -673,6 +699,43 @@ mod tests {
         assert_eq!(side_by_side(&rows, &[]).lines().count(), 2);
     }
 
+    /// ANSI 색 코드를 빼고 연속 공백을 하나로 (내용만 비교)
+    fn plain(s: &str) -> String {
+        let mut out = String::new();
+        let mut chars = s.chars();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                for c in chars.by_ref() {
+                    if c == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// ANSI 색 코드를 뺀 화면 폭
+    fn cols(s: &str) -> usize {
+        let mut t = String::new();
+        let mut chars = s.chars();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                for c in chars.by_ref() {
+                    if c == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                t.push(c);
+            }
+        }
+        // 화살표(▲▼)·세로줄(│)은 터미널에서 1칸
+        t.chars().map(|c| if c.is_ascii() || matches!(c, '▲' | '▼' | '│') { 1 } else { 2 }).sum()
+    }
+
     #[test]
     fn header_colors_and_rate_follow_prev_close() {
         let q = |price: &str| Quote {
@@ -681,18 +744,50 @@ mod tests {
             base: Some(70000.0),
             ..Default::default()
         };
+        let up = orderbook_header("005930", &q("71400"), OHLC_END_COL);
+        assert!(up.starts_with("[삼성전자(005930) \x1b[1;31m +2.00%\x1b[0m 호가]"), "{up}");
+        assert_eq!(plain(&up), "[삼성전자(005930) +2.00% 호가] 현재가 71,400 체결량 -");
+        let down = orderbook_header("005930", &q("69300"), OHLC_END_COL);
+        assert!(down.starts_with("[삼성전자(005930) \x1b[1;34m -1.00%\x1b[0m 호가]"), "{down}");
         assert_eq!(
-            orderbook_header("005930", &q("71400")),
-            "[삼성전자(005930) \x1b[1;31m+2.00%\x1b[0m 호가]  현재가 71,400"
+            plain(&orderbook_header("005930", &q("70000"), OHLC_END_COL)),
+            "[삼성전자(005930) 0.00% 호가] 현재가 70,000 체결량 -"
         );
-        assert_eq!(
-            orderbook_header("005930", &q("69300")),
-            "[삼성전자(005930) \x1b[1;34m-1.00%\x1b[0m 호가]  현재가 69,300"
-        );
-        assert_eq!(orderbook_header("005930", &q("70000")), "[삼성전자(005930) 0.00% 호가]  현재가 70,000");
-        // 전일종가를 모르면 지금처럼 제목만
+        // 전일종가를 모르면 등락률 없이
         let unknown = Quote { name: "삼성전자".into(), price: "71400".into(), ..Default::default() };
-        assert_eq!(orderbook_header("005930", &unknown), "[삼성전자(005930) 호가]  현재가 71,400");
+        assert_eq!(
+            plain(&orderbook_header("005930", &unknown, OHLC_END_COL)),
+            "[삼성전자(005930) 호가] 현재가 71,400 체결량 -"
+        );
+    }
+
+    #[test]
+    fn header_volume_label_ends_at_ohlc_prices() {
+        // 가격·등락률 자릿수가 바뀌어도 "체결량" 글자 끝 = OHLC 가격 끝 (수량은 그 뒤로 늘어나도 됨)
+        let mk = |price: &str, base: f64, vol: &str, dir: i8| Quote {
+            name: "애플".into(),
+            price: price.into(),
+            base: Some(base),
+            volume: vol.into(),
+            dir,
+            currency: "USD".into(),
+            ..Default::default()
+        };
+        let end = OHLC_END_COL.max(orderbook_head("AAPL", &mk("1", 1.0, "", 0)).1 + 2 + HEADER_TAIL_COLS);
+        let lines = [
+            orderbook_header("AAPL", &mk("339.46", 341.0, "10", -1), end),
+            orderbook_header("AAPL", &mk("1234.5", 1200.0, "123456", 1), end),
+            orderbook_header("AAPL", &mk("9.1", 9.1, "", 0), end),
+        ];
+        let label_end = |l: &str| cols(&l[..l.find("체결량").unwrap() + "체결량".len()]);
+        for l in &lines {
+            assert_eq!(label_end(l), end, "{l:?}");
+        }
+        // 기본 폭: 짧은 이름이면 OHLC 가격 끝에 정확히 맞음
+        let short = Quote { name: "A".into(), price: "1".into(), ..Default::default() };
+        assert_eq!(label_end(&orderbook_header("A", &short, OHLC_END_COL)), OHLC_END_COL);
+        // OHLC 줄: 호가 30칸 + "   │ 시가 " + 가격 12 = OHLC_END_COL
+        assert_eq!(cols(&format!("{}   │ 시가 {:>12}", " ".repeat(ORDERBOOK_ROW_COLS), "71,000")), OHLC_END_COL);
     }
 
     #[test]
@@ -708,17 +803,15 @@ mod tests {
     fn header_shows_last_trade_volume() {
         let mut quotes = BTreeMap::new();
         quotes.insert("005930".to_string(), Quote { name: "삼성전자".into(), ..Default::default() });
-        assert_eq!(orderbook_header("005930", &quotes["005930"]), "[삼성전자(005930) 호가]");
+        let h = |q: &Quote| orderbook_header("005930", q, OHLC_END_COL);
+        assert_eq!(plain(&h(&quotes["005930"])), "[삼성전자(005930) 호가] 현재가 - 체결량 -");
         apply_message(&mut quotes, "trade:kr:005930", &serde_json::json!({"price": "71400", "volume": "1234"}));
-        assert_eq!(
-            orderbook_header("005930", &quotes["005930"]),
-            "[삼성전자(005930) 호가]  현재가 71,400  체결량 1,234"
-        );
+        assert_eq!(plain(&h(&quotes["005930"])), "[삼성전자(005930) 호가] 현재가 71,400 체결량 1,234");
         apply_message(&mut quotes, "trade:kr:005930", &serde_json::json!({"price": "71500", "volume": "7"}));
-        assert_eq!(
-            orderbook_header("005930", &quotes["005930"]),
-            "[삼성전자(005930) 호가]  현재가 \x1b[31m71,500 ▲\x1b[0m  체결량 \x1b[31m7\x1b[0m"
-        );
+        let up = h(&quotes["005930"]);
+        assert_eq!(plain(&up), "[삼성전자(005930) 호가] 현재가 71,500 ▲ 체결량 7");
+        assert!(up.contains("\x1b[31m      71,500 ▲\x1b[0m"), "{up:?}");
+        assert!(up.contains("체결량 \x1b[31m7\x1b[0m"), "{up:?}");
     }
 
     #[test]
@@ -776,14 +869,15 @@ mod tests {
             "AAPL".to_string(),
             Quote { name: "Apple".into(), price: "339".into(), currency: "USD".into(), ..Default::default() },
         );
-        // 실시간 체결 전에는 REST로 채운 현재가만 (체결량은 생략)
-        assert_eq!(orderbook_header("AAPL", &quotes["AAPL"]), "[Apple(AAPL) 호가]  현재가 339.00");
+        let h = |q: &Quote| plain(&orderbook_header("AAPL", q, OHLC_END_COL));
+        // 실시간 체결 전에는 REST로 채운 현재가, 체결량은 "-"
+        assert_eq!(h(&quotes["AAPL"]), "[Apple(AAPL) 호가] 현재가 339.00 체결량 -");
         apply_message(
             &mut quotes,
             "trade:us:AAPL",
             &serde_json::json!({"price": "339.5", "volume": "3", "currency": "USD"}),
         );
-        assert_eq!(orderbook_header("AAPL", &quotes["AAPL"]), "[Apple(AAPL) 호가]  현재가 339.50  체결량 3");
+        assert_eq!(h(&quotes["AAPL"]), "[Apple(AAPL) 호가] 현재가 339.50 체결량 3");
     }
 
     #[test]
