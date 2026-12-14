@@ -167,15 +167,23 @@ fn change_rate(q: &Quote) -> Option<f64> {
     (b != 0.0).then(|| (p - b) / b * 100.0)
 }
 
+/// 전일종가 대비 색: 상승 굵은 빨강, 하락 굵은 파랑, 보합·모름은 기본색
+fn change_color(q: &Quote) -> &'static str {
+    match change_rate(q) {
+        Some(r) if r > 0.0 => "\x1b[1;31m",
+        Some(r) if r < 0.0 => "\x1b[1;34m",
+        _ => "",
+    }
+}
+
 /// 호가 제목 줄: 종목명(코드)는 기본색, 옆에 등락률을 굵게 (상승 빨강 +1.23% / 하락 파랑 -0.85%)
 fn orderbook_header(code: &str, q: &Quote) -> String {
-    const UP: &str = "\x1b[1;31m"; // 굵은 빨강
-    const DOWN: &str = "\x1b[1;34m"; // 굵은 파랑
     const RST: &str = "\x1b[0m";
     let title = orderbook_title(code, q);
+    let c = change_color(q);
     match change_rate(q) {
-        Some(r) if r > 0.0 => format!("[{title} {UP}+{r:.2}%{RST} 호가]"),
-        Some(r) if r < 0.0 => format!("[{title} {DOWN}{r:.2}%{RST} 호가]"),
+        Some(r) if r > 0.0 => format!("[{title} {c}+{r:.2}%{RST} 호가]"),
+        Some(r) if r < 0.0 => format!("[{title} {c}{r:.2}%{RST} 호가]"),
         Some(_) => format!("[{title} 0.00% 호가]"),
         None => format!("[{title} 호가]"),
     }
@@ -225,8 +233,9 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
             .ohlc
             .iter()
             .flat_map(|o| {
-                [("시가", &o.open), ("고가", &o.high), ("저가", &o.low), ("종가", &o.close)]
-                    .map(|(label, p)| format!("   {DIM}│{RST} {label} {:>12}", won(code, q, p)))
+                // 종가(현재가)만 전일종가 대비 색 (상승 굵은 빨강 / 하락 굵은 파랑)
+                [("시가", &o.open, ""), ("고가", &o.high, ""), ("저가", &o.low, ""), ("종가", &o.close, change_color(q))]
+                    .map(|(label, p, c)| format!("   {DIM}│{RST} {label} {c}{:>12}{RST}", won(code, q, p)))
             })
             .collect();
         let rows: Vec<String> = q
@@ -548,6 +557,15 @@ mod tests {
         // 전일종가를 모르면 지금처럼 제목만
         let unknown = Quote { name: "삼성전자".into(), price: "71400".into(), ..Default::default() };
         assert_eq!(orderbook_header("005930", &unknown), "[삼성전자(005930) 호가]");
+    }
+
+    #[test]
+    fn close_color_follows_prev_close() {
+        let q = |price: &str| Quote { price: price.into(), base: Some(70000.0), ..Default::default() };
+        assert_eq!(change_color(&q("71400")), "\x1b[1;31m");
+        assert_eq!(change_color(&q("69300")), "\x1b[1;34m");
+        assert_eq!(change_color(&q("70000")), "");
+        assert_eq!(change_color(&Quote { price: "1".into(), ..Default::default() }), "");
     }
 
     #[test]
