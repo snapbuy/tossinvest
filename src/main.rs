@@ -211,8 +211,22 @@ fn rate_text(q: &Quote) -> String {
     }
 }
 
+/// 체결시각 칸 폭: "2026-12-15T01:13:23"(19) + 여백
+const TS_COLS: usize = 21;
+
+/// 체결시각에서 소수 초와 시간대(".000+09:00")를 뺀다: "2026-12-15T01:13:23.000+09:00" → "2026-12-15T01:13:23".
+/// ISO 형식이 아니면(예: "2026-12-11 종가") 그대로
+fn short_ts(ts: &str) -> &str {
+    let b = ts.as_bytes();
+    if b.len() >= 19 && b[10] == b'T' && b[13] == b':' && b[16] == b':' {
+        &ts[..19]
+    } else {
+        ts
+    }
+}
+
 /// 시세 표 제목줄. 한글은 2칸이라 `{:>14}` 같은 문자 수 기준 정렬을 쓰면 본문과 어긋나므로
-/// 본문과 같은 칸 폭(종목 name_cols, 현재가 12+1+화살표 1, 등락률 10, 체결량 10, 2칸, 체결시각 30, 틱수 8 = name_cols + 74)을 화면 폭으로 맞춘다
+/// 본문과 같은 칸 폭(종목 name_cols, 현재가 12+1+화살표 1, 등락률 10, 체결량 10, 2칸, 체결시각 TS_COLS, 틱수 8 = name_cols + 44 + TS_COLS)을 화면 폭으로 맞춘다
 fn table_header(name_cols: usize) -> String {
     format!(
         "{}{}{}{}  {}{}\n",
@@ -220,7 +234,7 @@ fn table_header(name_cols: usize) -> String {
         watch::right("현재가", 14),
         watch::right("등락률", 10),
         watch::right("체결량", 10),
-        watch::left("체결시각", 30),
+        watch::left("체결시각", TS_COLS),
         watch::right("틱수", 8),
     )
 }
@@ -320,7 +334,7 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
     let labels: Vec<String> = quotes.iter().map(|(code, q)| table_label(code, q)).collect();
     let name_cols = labels.iter().map(|l| watch::width(l)).max().unwrap_or(0).max(8) + 2;
     out += &table_header(name_cols);
-    out += &"-".repeat(name_cols + 74);
+    out += &"-".repeat(name_cols + 44 + TS_COLS);
     out += "\n";
 
     // 현재가: 외화는 소수점(.) 위치를 종목끼리 맞추고, 원화는 예전처럼 오른쪽 정렬
@@ -342,13 +356,14 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
             _ => "",
         };
         out += &format!(
-            "{name_color}{}{RST}{color}{:>12} {arrow}{RST}{name_color}{:>10}{RST}{color}{:>10}{RST}  {:<30}{:>8}\n",
+            "{name_color}{}{RST}{color}{:>12} {arrow}{RST}{name_color}{:>10}{RST}{color}{:>10}{RST}  {:<ts_w$}{:>8}\n",
             watch::left(label, name_cols),
             price,
             rate_text(q),
             q.volume,
-            q.ts,
-            q.ticks
+            short_ts(&q.ts),
+            q.ticks,
+            ts_w = TS_COLS
         );
     }
 
@@ -837,8 +852,8 @@ mod tests {
         assert_eq!(end_of("등락률"), 18 + 14 + 10);
         assert_eq!(end_of("체결량"), 18 + 14 + 10 + 10);
         assert_eq!(start_of("체결시각"), 18 + 14 + 10 + 10 + 2);
-        assert_eq!(end_of("틱수"), 18 + 14 + 10 + 10 + 2 + 30 + 8);
-        assert_eq!(watch::width(h), 18 + 74);
+        assert_eq!(end_of("틱수"), 18 + 14 + 10 + 10 + 2 + TS_COLS + 8);
+        assert_eq!(watch::width(h), 18 + 44 + TS_COLS);
     }
 
     #[test]
@@ -878,6 +893,14 @@ mod tests {
             &serde_json::json!({"price": "339.5", "volume": "3", "currency": "USD"}),
         );
         assert_eq!(h(&quotes["AAPL"]), "[Apple(AAPL) 호가] 현재가 339.50 체결량 3");
+    }
+
+    #[test]
+    fn short_ts_drops_millis_and_zone() {
+        assert_eq!(short_ts("2026-12-15T01:13:23.000+09:00"), "2026-12-15T01:13:23");
+        assert_eq!(short_ts("2026-12-15T01:13:23+09:00"), "2026-12-15T01:13:23");
+        assert_eq!(short_ts("2026-12-11 종가"), "2026-12-11 종가");
+        assert_eq!(short_ts(""), "");
     }
 
     #[test]
