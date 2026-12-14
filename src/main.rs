@@ -172,6 +172,19 @@ fn table_label(code: &str, q: &Quote) -> String {
     }
 }
 
+/// 시세 표 제목줄. 한글은 2칸이라 `{:>14}` 같은 문자 수 기준 정렬을 쓰면 본문과 어긋나므로
+/// 본문과 같은 칸 폭(종목 name_cols, 현재가 12+1+화살표 1, 체결량 10, 2칸, 체결시각 30, 틱수 8)을 화면 폭으로 맞춘다
+fn table_header(name_cols: usize) -> String {
+    format!(
+        "{}{}{}  {}{}\n",
+        watch::left("종목", name_cols),
+        watch::right("현재가", 14),
+        watch::right("체결량", 10),
+        watch::left("체결시각", 30),
+        watch::right("틱수", 8),
+    )
+}
+
 /// 전일종가 대비 등락률(%). 현재가나 전일종가를 모르면 None
 fn change_rate(q: &Quote) -> Option<f64> {
     let (p, b) = (q.price.parse::<f64>().ok()?, q.base?);
@@ -216,11 +229,8 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
     // 종목 칸: 종목명(종목코드). 한글은 2칸이라 화면 폭 기준으로 맞춘다
     let labels: Vec<String> = quotes.iter().map(|(code, q)| table_label(code, q)).collect();
     let name_cols = labels.iter().map(|l| watch::width(l)).max().unwrap_or(0).max(8) + 2;
-    out += &format!(
-        "{}{:>14}{:>10}  {:<30}{:>8}\n",
-        watch::left("종목", name_cols), "현재가", "체결량", "체결시각", "틱수"
-    );
-    out += &"-".repeat(name_cols + 66);
+    out += &table_header(name_cols);
+    out += &"-".repeat(name_cols + 64);
     out += "\n";
 
     for ((code, q), label) in quotes.iter().zip(&labels) {
@@ -614,6 +624,20 @@ mod tests {
         let long = table_label("ABCD", &q("Very Long Company Name Holdings Inc"));
         assert!(long.ends_with("…(ABCD)"), "{long}");
         assert!(watch::width(&long) <= TABLE_NAME_COLS + 1 + "(ABCD)".len()); // …는 2칸으로 셈
+    }
+
+    #[test]
+    fn table_header_matches_row_columns() {
+        // 각 제목의 끝(오른쪽 정렬)·시작(왼쪽 정렬) 화면 위치가 본문 칸과 같아야 한다
+        let h = table_header(18);
+        let h = h.trim_end_matches('\n');
+        let end_of = |label: &str| watch::width(&h[..h.find(label).unwrap() + label.len()]);
+        let start_of = |label: &str| watch::width(&h[..h.find(label).unwrap()]);
+        assert_eq!(end_of("현재가"), 18 + 14);
+        assert_eq!(end_of("체결량"), 18 + 14 + 10);
+        assert_eq!(start_of("체결시각"), 18 + 14 + 10 + 2);
+        assert_eq!(end_of("틱수"), 18 + 14 + 10 + 2 + 30 + 8);
+        assert_eq!(watch::width(h), 18 + 64);
     }
 
     #[test]

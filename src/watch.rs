@@ -321,7 +321,7 @@ pub fn sort_rows(rows: &mut [Row], sort: &Sort) {
 pub(crate) fn width(s: &str) -> usize {
     s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
 }
-fn right(s: &str, n: usize) -> String {
+pub(crate) fn right(s: &str, n: usize) -> String {
     format!("{}{s}", " ".repeat(n.saturating_sub(width(s))))
 }
 pub(crate) fn left(s: &str, n: usize) -> String {
