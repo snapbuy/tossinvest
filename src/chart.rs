@@ -506,10 +506,10 @@ fn candle_grid(cs: &[Candle], pw: usize, h: usize, color: bool) -> (Canvas, Vec<
             }
         };
         let col = candle_color(c, color);
-        for row in 0..h {
+        for (row, cells) in g.cells.iter_mut().enumerate().take(h) {
             let rb = h - 1 - row; // 아래에서 몇 번째 줄
             let ch = glyph(part(2 * rb + 1), part(2 * rb));
-            g.cells[row][x] = (ch, col);
+            cells[x] = (ch, col);
         }
     }
     (g, xs, cs, k)
