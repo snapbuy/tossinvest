@@ -257,14 +257,34 @@ fn orderbook_header(code: &str, q: &Quote) -> String {
     // 현재가·체결량 (실시간 체결이 올 때마다 갱신. 현재가는 체결 전이면 REST로 받은 값, 체결량은 체결 전이면 생략)
     let mut out = head;
     if !q.price.trim().is_empty() {
+        // 시세 표 현재가와 같이: 직전 체결보다 오르면 빨강 ▲, 내리면 파랑 ▼
         let (int, frac) = price_parts(code, q);
-        out += &format!("  현재가 {int}{frac}");
+        let (color, arrow) = tick_style(q);
+        out += &format!("  현재가 {color}{int}{frac}");
+        if !arrow.is_empty() {
+            out += &format!(" {arrow}");
+        }
+        if !color.is_empty() {
+            out += RST;
+        }
     }
     let v = q.volume.trim();
     if !v.is_empty() {
-        out += &format!("  체결량 {}", with_commas(v).unwrap_or_else(|| v.to_string()));
+        // 체결량도 현재가와 같은 색 (직전 체결보다 오르면 빨강, 내리면 파랑)
+        let (color, _) = tick_style(q);
+        let rst = if color.is_empty() { "" } else { RST };
+        out += &format!("  체결량 {color}{}{rst}", with_commas(v).unwrap_or_else(|| v.to_string()));
     }
     out
+}
+
+/// 직전 체결 대비 색·화살표 (시세 표 현재가와 호가 제목 현재가가 같이 씀)
+fn tick_style(q: &Quote) -> (&'static str, &'static str) {
+    match q.dir {
+        1 => ("\x1b[31m", "▲"),
+        -1 => ("\x1b[34m", "▼"),
+        _ => ("", ""),
+    }
 }
 
 fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
@@ -286,16 +306,8 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
     let prices: Vec<(String, String)> = quotes.iter().map(|(code, q)| price_parts(code, q)).collect();
     let frac_cols = prices.iter().map(|(_, f)| f.len()).max().unwrap_or(0);
     for (((_, q), label), (int, frac)) in quotes.iter().zip(&labels).zip(&prices) {
-        let color = match q.dir {
-            1 => RED,
-            -1 => BLUE,
-            _ => "",
-        };
-        let arrow = match q.dir {
-            1 => "▲",
-            -1 => "▼",
-            _ => " ",
-        };
+        let (color, arrow) = tick_style(q);
+        let arrow = if arrow.is_empty() { " " } else { arrow };
         // 원화(소수 없음)는 예전처럼 칸 끝에 오른쪽 정렬, 외화는 소수점 위치를 서로 맞춤
         let price = if frac.is_empty() {
             format!("{int:>12}")
@@ -309,7 +321,7 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
             _ => "",
         };
         out += &format!(
-            "{name_color}{}{RST}{color}{:>12} {arrow}{RST}{name_color}{:>10}{RST}{:>10}  {:<30}{:>8}\n",
+            "{name_color}{}{RST}{color}{:>12} {arrow}{RST}{name_color}{:>10}{RST}{color}{:>10}{RST}  {:<30}{:>8}\n",
             watch::left(label, name_cols),
             price,
             rate_text(q),
@@ -709,7 +721,10 @@ mod tests {
             "[삼성전자(005930) 호가]  현재가 71,400  체결량 1,234"
         );
         apply_message(&mut quotes, "trade:kr:005930", &serde_json::json!({"price": "71500", "volume": "7"}));
-        assert_eq!(orderbook_header("005930", &quotes["005930"]), "[삼성전자(005930) 호가]  현재가 71,500  체결량 7");
+        assert_eq!(
+            orderbook_header("005930", &quotes["005930"]),
+            "[삼성전자(005930) 호가]  현재가 \x1b[31m71,500 ▲\x1b[0m  체결량 \x1b[31m7\x1b[0m"
+        );
     }
 
     #[test]
