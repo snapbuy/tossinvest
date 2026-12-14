@@ -72,9 +72,7 @@ pub fn watchlist_path() -> Option<PathBuf> {
             return Some(p.into());
         }
     }
-    std::env::var("HOME")
-        .ok()
-        .map(|h| std::path::Path::new(&h).join(".config/toss/watchlist"))
+    std::env::var("HOME").ok().map(|h| std::path::Path::new(&h).join(".config/toss/watchlist"))
 }
 
 /// 파일 내용 → 종목 목록 (빈 줄·# 주석 무시, 정규화, 중복 제거, 순서 유지)
@@ -93,16 +91,11 @@ pub fn parse_list(text: &str) -> Vec<String> {
 
 /// "005930,aapl  NVDA" → ["005930", "AAPL", "NVDA"]
 pub fn split_codes(s: &str) -> Vec<String> {
-    s.split(|c: char| c == ',' || c.is_whitespace())
-        .filter(|c| !c.is_empty())
-        .map(normalize_code)
-        .collect()
+    s.split(|c: char| c == ',' || c.is_whitespace()).filter(|c| !c.is_empty()).map(normalize_code).collect()
 }
 
 pub fn valid_code(c: &str) -> bool {
-    !c.is_empty()
-        && c.len() <= 20
-        && c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '.' || ch == '-')
+    !c.is_empty() && c.len() <= 20 && c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '.' || ch == '-')
 }
 
 /// 저장된 관심종목 (파일이 없으면 빈 목록)
@@ -173,9 +166,7 @@ pub enum Cmd {
 
 pub fn parse_args(args: &[String]) -> Result<Cmd> {
     let (sub, rest) = match args.first().map(String::as_str) {
-        Some(s @ ("show" | "add" | "rm" | "remove" | "del" | "delete" | "list" | "ls" | "clear")) => {
-            (s, &args[1..])
-        }
+        Some(s @ ("show" | "add" | "rm" | "remove" | "del" | "delete" | "list" | "ls" | "clear")) => (s, &args[1..]),
         _ => ("show", args),
     };
     let mut sort = Sort::Saved;
@@ -184,11 +175,7 @@ pub fn parse_args(args: &[String]) -> Result<Cmd> {
     let mut codes: Vec<String> = Vec::new();
     let mut it = rest.iter();
     while let Some(a) = it.next() {
-        let mut value = |name: &str| {
-            it.next()
-                .cloned()
-                .ok_or_else(|| anyhow!("{name} 값이 필요합니다\n\n{USAGE}"))
-        };
+        let mut value = |name: &str| it.next().cloned().ok_or_else(|| anyhow!("{name} 값이 필요합니다\n\n{USAGE}"));
         match a.as_str() {
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -300,8 +287,7 @@ pub struct Daily {
 pub fn parse_daily(candles_result: &Value) -> Daily {
     let c = &candles_result["candles"];
     Daily {
-        last: num(&c[0]["closePrice"])
-            .map(|p| (p, c[0]["timestamp"].as_str().unwrap_or("").to_string())),
+        last: num(&c[0]["closePrice"]).map(|p| (p, c[0]["timestamp"].as_str().unwrap_or("").to_string())),
         prev: num(&c[1]["closePrice"]),
     }
 }
@@ -365,8 +351,20 @@ pub fn render_table(rows: &[Row], color: bool) -> String {
         let price = r.price.map(|p| fmt_price(p, krw)).unwrap_or_else(|| "-".into());
         let (chg, rate, c) = match r.change() {
             Some((d, rt)) => {
-                let c = if d > 0.0 { red } else if d < 0.0 { blue } else { "" };
-                let arrow = if d > 0.0 { "▲" } else if d < 0.0 { "▼" } else { " " };
+                let c = if d > 0.0 {
+                    red
+                } else if d < 0.0 {
+                    blue
+                } else {
+                    ""
+                };
+                let arrow = if d > 0.0 {
+                    "▲"
+                } else if d < 0.0 {
+                    "▼"
+                } else {
+                    " "
+                };
                 (format!("{arrow}{}", fmt_price(d.abs(), krw)), format!("{:+.2}%", rt * 100.0), c)
             }
             None => ("-".into(), "-".into(), ""),
@@ -399,8 +397,7 @@ struct Fetcher {
 
 impl Fetcher {
     async fn fill_names(&mut self, codes: &[String]) {
-        let missing: Vec<&str> =
-            codes.iter().filter(|c| !self.names.contains_key(*c)).map(String::as_str).collect();
+        let missing: Vec<&str> = codes.iter().filter(|c| !self.names.contains_key(*c)).map(String::as_str).collect();
         if missing.is_empty() {
             return;
         }
@@ -427,7 +424,9 @@ impl Fetcher {
             self.bases_at = Some(Instant::now());
         }
         let missing: Vec<String> = codes.iter().filter(|c| !self.bases.contains_key(*c)).cloned().collect();
-        if missing.is_empty() { return; }
+        if missing.is_empty() {
+            return;
+        }
         let http = &self.http;
         let results = fetch_all(&mut self.auth, missing, CANDLE_FETCH_CONCURRENCY, |code, token| async move {
             let q = [("symbol", code.as_str()), ("interval", "1d"), ("count", "2"), ("adjusted", "true")];
@@ -463,12 +462,8 @@ impl Fetcher {
         }
         self.fill_names(codes).await;
         self.fill_bases(codes).await;
-        let rows: Vec<Row> = codes
-            .iter()
-            .map(|c| {
-                build_row(c, self.names.get(c), prices.get(c), self.bases.get(c))
-            })
-            .collect();
+        let rows: Vec<Row> =
+            codes.iter().map(|c| build_row(c, self.names.get(c), prices.get(c), self.bases.get(c))).collect();
         if rows.iter().all(|r| r.price.is_none()) {
             if let Some(e) = price_err {
                 bail!("{e}");
@@ -853,10 +848,7 @@ mod tests {
 
     #[test]
     fn args_default_to_show_and_split_commas() {
-        assert_eq!(
-            args("").unwrap(),
-            Cmd::Show { codes: vec![], sort: Sort::Saved, every: 60, once: false }
-        );
+        assert_eq!(args("").unwrap(), Cmd::Show { codes: vec![], sort: Sort::Saved, every: 60, once: false });
         assert_eq!(
             args("show aapl,005930 -s rate -e 1 --once").unwrap(),
             Cmd::Show { codes: s(&["AAPL", "005930"]), sort: Sort::Rate, every: 5, once: true }

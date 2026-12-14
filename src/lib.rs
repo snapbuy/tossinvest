@@ -17,9 +17,7 @@ pub const MAX_SUBS_PER_CONN: usize = 100; // 연결당 구독 100건 (trade + or
 /// reqwest가 Content-Encoding(gzip/br/deflate/zstd)은 자동으로 풀지만, 헤더 없이 gzip으로 온
 /// 본문도 풀어 주고, 그래도 텍스트가 아니면 바이트를 그대로 터미널에 찍지 않고 요약만 돌려준다.
 pub async fn read_body(resp: reqwest::Response) -> String {
-    let header = |k: reqwest::header::HeaderName| {
-        resp.headers().get(k).and_then(|v| v.to_str().ok()).map(String::from)
-    };
+    let header = |k: reqwest::header::HeaderName| resp.headers().get(k).and_then(|v| v.to_str().ok()).map(String::from);
     let ctype = header(reqwest::header::CONTENT_TYPE);
     let cenc = header(reqwest::header::CONTENT_ENCODING);
     match resp.bytes().await {
@@ -58,9 +56,7 @@ pub fn credentials_path() -> Option<std::path::PathBuf> {
     if let Ok(p) = std::env::var("TOSS_CREDENTIALS_FILE") {
         return Some(p.into());
     }
-    std::env::var("HOME")
-        .ok()
-        .map(|h| std::path::Path::new(&h).join(".config/toss/credentials"))
+    std::env::var("HOME").ok().map(|h| std::path::Path::new(&h).join(".config/toss/credentials"))
 }
 
 /// (client_id, client_secret) 로드. 우선순위: 환경변수 → 자격증명 파일.
@@ -75,10 +71,7 @@ pub fn load_credentials() -> Result<(String, String)> {
     if id.is_none() || secret.is_none() {
         let path = credentials_path().context("HOME을 알 수 없어 자격증명 파일 경로를 정할 수 없습니다")?;
         let text = std::fs::read_to_string(&path).with_context(|| {
-            format!(
-                "TOSS_CLIENT_ID / TOSS_CLIENT_SECRET 환경변수도, 자격증명 파일({})도 없습니다",
-                path.display()
-            )
+            format!("TOSS_CLIENT_ID / TOSS_CLIENT_SECRET 환경변수도, 자격증명 파일({})도 없습니다", path.display())
         })?;
 
         #[cfg(unix)]
@@ -86,11 +79,7 @@ pub fn load_credentials() -> Result<(String, String)> {
             use std::os::unix::fs::PermissionsExt;
             if let Ok(m) = std::fs::metadata(&path) {
                 if m.permissions().mode() & 0o077 != 0 {
-                    eprintln!(
-                        "경고: {} 권한이 너무 넓습니다. `chmod 600 {}` 권장",
-                        path.display(),
-                        path.display()
-                    );
+                    eprintln!("경고: {} 권한이 너무 넓습니다. `chmod 600 {}` 권장", path.display(), path.display());
                 }
             }
         }
@@ -135,12 +124,7 @@ pub struct TokenCache {
 
 impl TokenCache {
     pub fn new(client_id: String, client_secret: String) -> Self {
-        Self {
-            http: reqwest::Client::new(),
-            client_id,
-            client_secret,
-            token: None,
-        }
+        Self { http: reqwest::Client::new(), client_id, client_secret, token: None }
     }
 
     /// 웹소켓 인증은 handshake 때 1회뿐 → 재연결할 때마다 호출. 유효하면 캐시 재사용.
@@ -162,18 +146,11 @@ impl TokenCache {
             .await
             .context("토큰 요청 실패")?;
         if !resp.status().is_success() {
-            bail!(
-                "토큰 발급 실패: {} {}",
-                resp.status(),
-                read_body(resp).await
-            );
+            bail!("토큰 발급 실패: {} {}", resp.status(), read_body(resp).await);
         }
         let t: TokenResp = resp.json().await.context("토큰 응답 파싱 실패")?;
         let ttl = t.expires_in.unwrap_or(3600).saturating_sub(60); // 여유 60초
-        self.token = Some((
-            t.access_token.clone(),
-            Instant::now() + Duration::from_secs(ttl),
-        ));
+        self.token = Some((t.access_token.clone(), Instant::now() + Duration::from_secs(ttl)));
         Ok(t.access_token)
     }
 
@@ -249,7 +226,12 @@ pub async fn api_get_token(http: &reqwest::Client, token: &str, path: &str, quer
 }
 
 /// GET 한 번. 401이면 토큰을 새로 받아 한 번 더 시도한다.
-pub async fn api_get(http: &reqwest::Client, auth: &mut TokenCache, path: &str, query: &[(&str, &str)]) -> Result<Value> {
+pub async fn api_get(
+    http: &reqwest::Client,
+    auth: &mut TokenCache,
+    path: &str,
+    query: &[(&str, &str)],
+) -> Result<Value> {
     let tok = auth.get().await?;
     match api_get_token(http, &tok, path, query).await {
         Err(e) if is_unauthorized(&e) => {
@@ -306,11 +288,7 @@ where
 
 /// 401로 실패한 키들
 fn unauthorized_keys<T>(results: &[(String, Result<T>)]) -> Vec<String> {
-    results
-        .iter()
-        .filter(|(_, r)| r.as_ref().err().is_some_and(is_unauthorized))
-        .map(|(k, _)| k.clone())
-        .collect()
+    results.iter().filter(|(_, r)| r.as_ref().err().is_some_and(is_unauthorized)).map(|(k, _)| k.clone()).collect()
 }
 
 /// 다시 조회한 결과로 원래 자리를 바꾼다 (순서 유지)

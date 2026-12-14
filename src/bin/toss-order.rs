@@ -85,11 +85,7 @@ impl Api {
     ) -> Result<Value> {
         for attempt in 0..2 {
             let tok = self.auth.get().await?;
-            let mut req = self
-                .http
-                .request(method.clone(), format!("{API_BASE}{path}"))
-                .query(query)
-                .bearer_auth(&tok);
+            let mut req = self.http.request(method.clone(), format!("{API_BASE}{path}")).query(query).bearer_auth(&tok);
             if let Some(seq) = account {
                 req = req.header("X-Tossinvest-Account", seq.to_string());
             }
@@ -135,7 +131,9 @@ impl Api {
                     out += &format!("\n  requestId: {r}");
                 }
                 match status.as_u16() {
-                    403 if code.is_empty() => bail!("{out}\n  허용 IP 미등록일 수 있음 (WTS > Open API > 허용 IP 관리)"),
+                    403 if code.is_empty() => {
+                        bail!("{out}\n  허용 IP 미등록일 수 있음 (WTS > Open API > 허용 IP 관리)")
+                    }
                     _ if code == "confirm-high-value-required" => {
                         bail!("{out}\n  1억원 이상 주문입니다. 금액을 확인했다면 --high-value를 붙여 다시 실행하세요.")
                     }
@@ -157,12 +155,7 @@ impl Api {
 
     async fn account(&mut self, wanted: Option<i64>) -> Result<i64> {
         let list = self.get("/api/v1/accounts", &[], None).await?;
-        let seqs: Vec<i64> = list
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|a| a["accountSeq"].as_i64())
-            .collect();
+        let seqs: Vec<i64> = list.as_array().into_iter().flatten().filter_map(|a| a["accountSeq"].as_i64()).collect();
         match wanted {
             Some(w) if seqs.contains(&w) => Ok(w),
             Some(w) => bail!("accountSeq {w} 계좌가 없습니다 (있는 계좌: {seqs:?})"),
@@ -175,9 +168,15 @@ impl Api {
 /// (다시 실행하면 clientOrderId가 새로 만들어져 서버가 중복을 막아 주지 못한다)
 fn unsent_hint(path: &str, body: Option<&Value>, e: &reqwest::Error) -> String {
     let what = if e.is_timeout() { "응답 시간 초과" } else { "응답을 받지 못함" };
-    let mut out = format!("{path} {what}: {e}\n  \x1b[33m서버에 접수됐을 수 있습니다. 다시 실행하기 전에 반드시 확인하세요.\x1b[0m");
+    let mut out = format!(
+        "{path} {what}: {e}\n  \x1b[33m서버에 접수됐을 수 있습니다. 다시 실행하기 전에 반드시 확인하세요.\x1b[0m"
+    );
     let cond = path.starts_with(COND_PATH);
-    out += if cond { "\n  확인: toss-order list --cond" } else { "\n  확인: toss-order list  /  toss-order list --closed" };
+    out += if cond {
+        "\n  확인: toss-order list --cond"
+    } else {
+        "\n  확인: toss-order list  /  toss-order list --closed"
+    };
     if let Some(cid) = body.and_then(|b| b["clientOrderId"].as_str()) {
         out += &format!("\n  clientOrderId: {cid}");
     }
@@ -284,7 +283,11 @@ fn build_order(side: &str, a: &Args, client_order_id: &str) -> Result<(Value, St
         }
         // 금액(매수) / 수량(매도)은 계좌 조회 후 fill_all()이 채운다
         body["orderType"] = json!("MARKET");
-        summary = if side == "BUY" { "시장가 · 매수가능 금액 전부".to_string() } else { "시장가 · 보유수량 전부".to_string() };
+        summary = if side == "BUY" {
+            "시장가 · 매수가능 금액 전부".to_string()
+        } else {
+            "시장가 · 보유수량 전부".to_string()
+        };
     } else if let Some(amount) = &a.amount {
         if kr {
             bail!("금액 주문(--amount)은 미국 주식 시장가 전용입니다");
@@ -341,7 +344,15 @@ fn held_quantity(holdings: &Value, symbol: &str) -> Option<String> {
 }
 
 /// 확인 화면 경고: 가격 오입력(현재가 대비 ±10% 초과), 매수가능 금액 초과, 보유수량 초과 매도
-fn order_warnings(side: &str, limit: Option<f64>, last: Option<f64>, est: Option<f64>, cash: Option<f64>, qty: Option<f64>, held: f64) -> Vec<String> {
+fn order_warnings(
+    side: &str,
+    limit: Option<f64>,
+    last: Option<f64>,
+    est: Option<f64>,
+    cash: Option<f64>,
+    qty: Option<f64>,
+    held: f64,
+) -> Vec<String> {
     const MAX_GAP: f64 = 0.10;
     let mut w = Vec::new();
     if let (Some(p), Some(l)) = (limit, last.filter(|l| *l > 0.0)) {
@@ -386,12 +397,18 @@ fn is_all(s: &str) -> bool {
 /// 수량(매도: 보유수량 전부)을 채운다. 확인 화면용 설명을 반환.
 fn fill_all(side: &str, body: &mut Value, cash: Option<&str>, held: &str) -> Result<String> {
     if side == "BUY" {
-        let cash = cash.map(|c| c.replace(',', "")).ok_or_else(|| anyhow!("매수가능 금액을 조회하지 못해 --amount all을 쓸 수 없습니다"))?;
+        let cash = cash
+            .map(|c| c.replace(',', ""))
+            .ok_or_else(|| anyhow!("매수가능 금액을 조회하지 못해 --amount all을 쓸 수 없습니다"))?;
         // 센트 단위로 내림 (반올림하면 매수가능 금액을 넘을 수 있음)
         let amount = match cash.split_once('.') {
             Some((int, frac)) => {
                 let frac = &frac[..frac.len().min(2)];
-                if frac.trim_end_matches('0').is_empty() { int.to_string() } else { format!("{int}.{frac}") }
+                if frac.trim_end_matches('0').is_empty() {
+                    int.to_string()
+                } else {
+                    format!("{int}.{frac}")
+                }
             }
             None => cash.clone(),
         };
@@ -399,7 +416,8 @@ fn fill_all(side: &str, body: &mut Value, cash: Option<&str>, held: &str) -> Res
         body["orderAmount"] = json!(amount);
         Ok(format!("${amount}어치"))
     } else {
-        let qty = decimal(&held.replace(',', ""), "보유수량").map_err(|_| anyhow!("보유수량이 없어 매도할 수 없습니다 (보유 {held})"))?;
+        let qty = decimal(&held.replace(',', ""), "보유수량")
+            .map_err(|_| anyhow!("보유수량이 없어 매도할 수 없습니다 (보유 {held})"))?;
         body["quantity"] = json!(qty);
         Ok(format!("{qty}주"))
     }
@@ -460,7 +478,10 @@ async fn place(api: &mut Api, side: &str, a: &Args, mut body: Value, mut summary
     }
     println!("  현재가    {} {currency}", last.as_deref().unwrap_or("-"));
     if let Some(e) = est {
-        println!("  예상금액  약 {e:.2} {currency}{}", if body["orderType"] == "MARKET" { " (시장가라 달라질 수 있음)" } else { "" });
+        println!(
+            "  예상금액  약 {e:.2} {currency}{}",
+            if body["orderType"] == "MARKET" { " (시장가라 달라질 수 있음)" } else { "" }
+        );
     }
     println!("  매수가능  {} {currency}", cash.as_deref().unwrap_or("-"));
     println!("  보유수량  {held}");
@@ -506,9 +527,8 @@ const COND_PATH: &str = "/api/v1/conditional-orders";
 /// "3", "3%", "2.5%" → 3.0
 fn percent(s: &str) -> Result<f64> {
     let t = s.trim().trim_end_matches('%');
-    let r: f64 = decimal(t, "익절 수익률")
-        .map_err(|_| anyhow!("익절 수익률은 0보다 큰 숫자(%)여야 합니다: {s}"))?
-        .parse()?;
+    let r: f64 =
+        decimal(t, "익절 수익률").map_err(|_| anyhow!("익절 수익률은 0보다 큰 숫자(%)여야 합니다: {s}"))?.parse()?;
     if r > 1000.0 {
         bail!("익절 수익률이 너무 큽니다: {s}");
     }
@@ -630,7 +650,9 @@ fn build_oto(a: &Args, client_order_id: &str, expire: &str) -> Result<(Value, St
         bail!("--take-profit 매수는 정수 수량만 가능합니다");
     }
     let price = decimal(
-        a.price.as_deref().ok_or_else(|| anyhow!("--take-profit은 지정가 매수(-p 가격)에서만 쓸 수 있습니다 (토스 OTO는 지정가 전용)"))?,
+        a.price.as_deref().ok_or_else(|| {
+            anyhow!("--take-profit은 지정가 매수(-p 가격)에서만 쓸 수 있습니다 (토스 OTO는 지정가 전용)")
+        })?,
         "가격",
     )?;
     let rate = percent(a.take_profit.as_deref().unwrap_or_default())?;
@@ -831,7 +853,9 @@ async fn take_profit(api: &mut Api, a: &Args) -> Result<()> {
     println!("  만료일    {expire}");
     println!("  계좌      accountSeq {account}");
     if qty.contains('.') {
-        println!("  \x1b[33m주의: 소수점 수량은 조건주문에서 거절될 수 있습니다 (400 invalid-request 사례 있음)\x1b[0m");
+        println!(
+            "  \x1b[33m주의: 소수점 수량은 조건주문에서 거절될 수 있습니다 (400 invalid-request 사례 있음)\x1b[0m"
+        );
     }
     println!("\x1b[35m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\x1b[0m");
 
@@ -859,7 +883,8 @@ fn cond_line(o: &Value) -> String {
     };
     let at = s(&o["createdAt"]);
     let at = at.get(5..16).unwrap_or(&at).replace('T', " ");
-    let legs = [leg(&o["first"]), leg(&o["second"])].into_iter().filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ⇒ ");
+    let legs =
+        [leg(&o["first"]), leg(&o["second"])].into_iter().filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ⇒ ");
     format!(
         "{at}  {:<6} {:<9} {:<8} {}주  {}  ~{}  {}",
         s(&o["type"]),
@@ -894,7 +919,11 @@ async fn list_cond(api: &mut Api, a: &Args) -> Result<()> {
 }
 
 async fn cancel_cond(api: &mut Api, a: &Args) -> Result<()> {
-    let id = check_id(a.positional.first().ok_or_else(|| anyhow!("취소할 조건주문ID가 필요합니다 (toss-order list --cond로 확인)"))?)?;
+    let id = check_id(
+        a.positional
+            .first()
+            .ok_or_else(|| anyhow!("취소할 조건주문ID가 필요합니다 (toss-order list --cond로 확인)"))?,
+    )?;
     let account = api.account(a.account).await?;
     let path = format!("{COND_PATH}/{id}");
     let o = api.get(&path, &[], Some(account)).await?;
@@ -936,14 +965,7 @@ fn order_line(o: &Value) -> String {
     };
     let at = s("orderedAt");
     let at = at.get(5..16).unwrap_or(&at).replace('T', " ");
-    format!(
-        "{at}  {side}  {:<8} {:<22} {:<10} {:<16} {}",
-        s("symbol"),
-        what,
-        s("status"),
-        filled,
-        s("orderId")
-    )
+    format!("{at}  {side}  {:<8} {:<22} {:<10} {:<16} {}", s("symbol"), what, s("status"), filled, s("orderId"))
 }
 
 async fn list(api: &mut Api, a: &Args) -> Result<()> {
@@ -968,7 +990,8 @@ async fn list(api: &mut Api, a: &Args) -> Result<()> {
 }
 
 async fn cancel(api: &mut Api, a: &Args) -> Result<()> {
-    let id = check_id(a.positional.first().ok_or_else(|| anyhow!("취소할 주문ID가 필요합니다 (toss-order list로 확인)"))?)?;
+    let id =
+        check_id(a.positional.first().ok_or_else(|| anyhow!("취소할 주문ID가 필요합니다 (toss-order list로 확인)"))?)?;
     let account = api.account(a.account).await?;
     let path = format!("/api/v1/orders/{id}");
     let o = api.get(&path, &[], Some(account)).await?;
@@ -1006,7 +1029,9 @@ async fn main() -> Result<()> {
         "buy" if args.take_profit.is_some() => {
             Some(build_oto(&args, &client_order_id(), &expire_date(args.expire.as_deref(), today_kst())?)?)
         }
-        "sell" if args.take_profit.is_some() => bail!("--take-profit은 buy에서만 씁니다. 보유분 익절은 `toss-order take-profit <종목> 3%`"),
+        "sell" if args.take_profit.is_some() => {
+            bail!("--take-profit은 buy에서만 씁니다. 보유분 익절은 `toss-order take-profit <종목> 3%`")
+        }
         _ => None,
     };
     let order = match cmd.as_str() {
@@ -1230,10 +1255,10 @@ mod tests {
         assert_eq!(take_profit_price(190.0, 3.0, false), "195.7");
         assert_eq!(take_profit_price(100.0, 3.0, false), "103");
         assert_eq!(take_profit_price(10.01, 3.0, false), "10.32"); // 10.3103 → 10.32
-        // US: $1 미만 0.0001 단위
+                                                                   // US: $1 미만 0.0001 단위
         assert_eq!(take_profit_price(0.5, 3.0, false), "0.515");
         assert_eq!(take_profit_price(0.12345, 3.0, false), "0.1272"); // 0.12715 → 0.1272
-        // KR 호가 단위
+                                                                      // KR 호가 단위
         assert_eq!(take_profit_price(1_000.0, 3.0, true), "1030");
         assert_eq!(take_profit_price(3_000.0, 3.0, true), "3090");
         assert_eq!(take_profit_price(10_000.0, 3.0, true), "10300");
@@ -1376,7 +1401,10 @@ mod tests {
         assert_eq!(held_quantity(&json!({"items": []}), "AAPL"), None);
         assert_eq!(held_quantity(&Value::Null, "AAPL"), None);
         // 소문자로 와도 정규화해서 비교
-        assert_eq!(held_quantity(&json!({"items": [{"symbol": "aapl", "quantity": "1"}]}), "AAPL").as_deref(), Some("1"));
+        assert_eq!(
+            held_quantity(&json!({"items": [{"symbol": "aapl", "quantity": "1"}]}), "AAPL").as_deref(),
+            Some("1")
+        );
     }
 
     #[test]
@@ -1424,5 +1452,4 @@ mod tests {
             }
         }
     }
-
 }

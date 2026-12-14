@@ -3,10 +3,7 @@
 //! 랭킹은 웹소켓으로 오지 않으므로 REST(GET /api/v1/rankings)를 폴링한다.
 //! 종목명은 GET /api/v1/stocks로 한 번만 조회해 캐시.
 
-use std::{
-    collections::HashMap,
-    time::Duration,
-};
+use std::{collections::HashMap, time::Duration};
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::Value;
@@ -66,11 +63,7 @@ pub fn parse_args(args: &[String]) -> Result<Opts> {
 
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        let mut value = |name: &str| {
-            it.next()
-                .cloned()
-                .ok_or_else(|| anyhow!("{name} 값이 필요합니다\n\n{USAGE}"))
-        };
+        let mut value = |name: &str| it.next().cloned().ok_or_else(|| anyhow!("{name} 값이 필요합니다\n\n{USAGE}"));
         match a.as_str() {
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -80,9 +73,7 @@ pub fn parse_args(args: &[String]) -> Result<Opts> {
             "-n" | "--count" => count = value(a)?.parse().map_err(|_| anyhow!("--count는 숫자"))?,
             "-e" | "--every" => every = value(a)?.parse().map_err(|_| anyhow!("--every는 숫자"))?,
             "-x" | "--exclude-caution" => exclude_caution = true,
-            s if s.eq_ignore_ascii_case("kr") || s.eq_ignore_ascii_case("us") => {
-                market = s.to_uppercase()
-            }
+            s if s.eq_ignore_ascii_case("kr") || s.eq_ignore_ascii_case("us") => market = s.to_uppercase(),
             s => match parse_kind(s) {
                 Some(k) => kind = k,
                 None => bail!("알 수 없는 인자: {s}\n\n{USAGE}"),
@@ -98,14 +89,7 @@ pub fn parse_args(args: &[String]) -> Result<Opts> {
     if movers && duration == "realtime" {
         bail!("급등락 랭킹은 realtime을 지원하지 않습니다 (1d 이상, 1d도 현재가 기준으로 계속 갱신됨)");
     }
-    Ok(Opts {
-        market,
-        kind,
-        duration,
-        count: count.clamp(1, 100),
-        every: every.max(MIN_EVERY_SECS),
-        exclude_caution,
-    })
+    Ok(Opts { market, kind, duration, count: count.clamp(1, 100), every: every.max(MIN_EVERY_SECS), exclude_caution })
 }
 
 // ───────────────────────── REST ─────────────────────────
@@ -117,11 +101,7 @@ async fn fill_names(
     names: &mut HashMap<String, String>,
     symbols: &[String],
 ) {
-    let missing: Vec<&str> = symbols
-        .iter()
-        .filter(|s| !names.contains_key(*s))
-        .map(String::as_str)
-        .collect();
+    let missing: Vec<&str> = symbols.iter().filter(|s| !names.contains_key(*s)).map(String::as_str).collect();
     if missing.is_empty() {
         return;
     }
@@ -189,13 +169,7 @@ fn label(kind: &str) -> &'static str {
     }
 }
 
-fn render(
-    o: &Opts,
-    result: &Value,
-    names: &HashMap<String, String>,
-    prev_rank: &HashMap<String, u64>,
-    status: &str,
-) {
+fn render(o: &Opts, result: &Value, names: &HashMap<String, String>, prev_rank: &HashMap<String, u64>, status: &str) {
     const RED: &str = "\x1b[31m"; // 상승 빨강 (한국식)
     const BLUE: &str = "\x1b[34m";
     const DIM: &str = "\x1b[2m";
@@ -234,7 +208,13 @@ fn render(
         let rank = r["rank"].as_u64().unwrap_or(0);
         let sym = r["symbol"].as_str().unwrap_or("-");
         let rate = num(&r["price"]["changeRate"]).unwrap_or(0.0);
-        let color = if rate > 0.0 { RED } else if rate < 0.0 { BLUE } else { "" };
+        let color = if rate > 0.0 {
+            RED
+        } else if rate < 0.0 {
+            BLUE
+        } else {
+            ""
+        };
         let moved = match prev_rank.get(sym) {
             None if prev_rank.is_empty() => "".to_string(),
             None => format!("{BOLD}NEW{RST} "),
@@ -258,9 +238,7 @@ fn render(
 // ───────────────────────── 루프 ─────────────────────────
 
 pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()?;
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
     let count = o.count.to_string();
     let exclude = o.exclude_caution.to_string();
     let mut names: HashMap<String, String> = HashMap::new();

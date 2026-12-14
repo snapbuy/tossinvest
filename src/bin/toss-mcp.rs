@@ -36,8 +36,7 @@ use tokio_tungstenite::{
     tungstenite::{client::IntoClientRequest, http::HeaderValue, Error as WsError, Message},
 };
 use toss_ticker::{
-    with_commas,
-    declaration, load_credentials, normalize_code, TokenCache, API_BASE, MAX_SUBS_PER_CONN, WS_URL,
+    declaration, load_credentials, normalize_code, with_commas, TokenCache, API_BASE, MAX_SUBS_PER_CONN, WS_URL,
 };
 
 const SERVER_NAME: &str = "toss-invest";
@@ -81,10 +80,7 @@ async fn invalidate(auth: &SharedAuth) {
 fn http() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .expect("reqwest 클라이언트 생성")
+        reqwest::Client::builder().timeout(Duration::from_secs(10)).build().expect("reqwest 클라이언트 생성")
     })
 }
 
@@ -94,25 +90,14 @@ async fn api_get(auth: &SharedAuth, path: &str, query: &[(&str, &str)]) -> Resul
 }
 
 /// 계좌 컨텍스트 API용: `X-Tossinvest-Account: <accountSeq>` 헤더를 붙인다.
-async fn api_get_as(
-    auth: &SharedAuth,
-    path: &str,
-    query: &[(&str, &str)],
-    account: Option<i64>,
-) -> Result<Value> {
+async fn api_get_as(auth: &SharedAuth, path: &str, query: &[(&str, &str)], account: Option<i64>) -> Result<Value> {
     for attempt in 0..2 {
         let tok = token(auth).await?;
-        let mut req = http()
-            .get(format!("{API_BASE}{path}"))
-            .query(query)
-            .bearer_auth(&tok);
+        let mut req = http().get(format!("{API_BASE}{path}")).query(query).bearer_auth(&tok);
         if let Some(seq) = account {
             req = req.header("X-Tossinvest-Account", seq.to_string());
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| anyhow!("{path} 요청 실패: {e}"))?;
+        let resp = req.send().await.map_err(|e| anyhow!("{path} 요청 실패: {e}"))?;
         let status = resp.status();
         if status.as_u16() == 401 && attempt == 0 {
             invalidate(auth).await;
@@ -348,11 +333,7 @@ async fn get_prices(auth: &SharedAuth, args: &Value) -> Result<Value> {
 }
 
 async fn get_candles(auth: &SharedAuth, args: &Value) -> Result<Value> {
-    let code = normalize_code(
-        args["code"]
-            .as_str()
-            .ok_or_else(|| anyhow!("`code`(문자열)가 필요합니다"))?,
-    );
+    let code = normalize_code(args["code"].as_str().ok_or_else(|| anyhow!("`code`(문자열)가 필요합니다"))?);
     if code.is_empty() {
         bail!("`code`가 비어 있습니다");
     }
@@ -379,24 +360,17 @@ async fn get_candles(auth: &SharedAuth, args: &Value) -> Result<Value> {
 }
 
 async fn get_rankings(auth: &SharedAuth, args: &Value) -> Result<Value> {
-    let market = args["market"]
-        .as_str()
-        .map(str::to_uppercase)
-        .ok_or_else(|| anyhow!("`market`(KR 또는 US)이 필요합니다"))?;
+    let market =
+        args["market"].as_str().map(str::to_uppercase).ok_or_else(|| anyhow!("`market`(KR 또는 US)이 필요합니다"))?;
     if !matches!(market.as_str(), "KR" | "US") {
         bail!("`market`은 KR 또는 US만 가능합니다");
     }
-    let kind = args["type"]
-        .as_str()
-        .map(str::to_uppercase)
-        .unwrap_or_else(|| "MARKET_TRADING_VOLUME".into());
+    let kind = args["type"].as_str().map(str::to_uppercase).unwrap_or_else(|| "MARKET_TRADING_VOLUME".into());
     if !RANKING_TYPES.contains(&kind.as_str()) {
         bail!("`type`은 {} 중 하나여야 합니다", RANKING_TYPES.join(", "));
     }
     let movers = matches!(kind.as_str(), "TOP_GAINERS" | "TOP_LOSERS");
-    let duration = args["duration"]
-        .as_str()
-        .unwrap_or(if movers { "1d" } else { "realtime" });
+    let duration = args["duration"].as_str().unwrap_or(if movers { "1d" } else { "realtime" });
     if !RANKING_DURATIONS.contains(&duration) {
         bail!("`duration`은 {} 중 하나여야 합니다", RANKING_DURATIONS.join(", "));
     }
@@ -529,10 +503,7 @@ fn comma_krw(v: &mut Value) {
 
 async fn get_balance(auth: &SharedAuth, args: &Value) -> Result<Value> {
     let wanted = args["account_seq"].as_i64();
-    let symbol = args["symbol"]
-        .as_str()
-        .map(normalize_code)
-        .filter(|s| !s.is_empty());
+    let symbol = args["symbol"].as_str().map(normalize_code).filter(|s| !s.is_empty());
 
     let accounts = api_get(auth, "/api/v1/accounts", &[]).await?;
     let accounts: Vec<Value> = accounts
@@ -587,20 +558,14 @@ async fn get_quotes(auth: &SharedAuth, args: &Value) -> Result<Value> {
     if codes.len() * 2 > MAX_SUBS_PER_CONN {
         bail!("한 번에 최대 {}종목까지 조회할 수 있습니다", MAX_SUBS_PER_CONN / 2);
     }
-    let wait = args["wait_secs"]
-        .as_u64()
-        .unwrap_or(DEFAULT_WAIT_SECS)
-        .clamp(1, MAX_WAIT_SECS);
+    let wait = args["wait_secs"].as_u64().unwrap_or(DEFAULT_WAIT_SECS).clamp(1, MAX_WAIT_SECS);
 
     // 401이면 토큰을 버리고 한 번만 재시도
     let mut ws = None;
     for attempt in 0..2 {
         let token = token(auth).await?;
         let mut req = WS_URL.into_client_request()?;
-        req.headers_mut().insert(
-            "Authorization",
-            HeaderValue::from_str(&format!("Bearer {token}"))?,
-        );
+        req.headers_mut().insert("Authorization", HeaderValue::from_str(&format!("Bearer {token}"))?);
         match connect_async(req).await {
             Ok((s, _)) => {
                 ws = Some(s);
@@ -617,8 +582,7 @@ async fn get_quotes(auth: &SharedAuth, args: &Value) -> Result<Value> {
     let mut ws = ws.ok_or_else(|| anyhow!("인증 실패 (401)"))?;
     ws.send(Message::Text(declaration(&codes).into())).await?;
 
-    let mut snaps: BTreeMap<String, Snapshot> =
-        codes.iter().map(|c| (c.clone(), Snapshot::default())).collect();
+    let mut snaps: BTreeMap<String, Snapshot> = codes.iter().map(|c| (c.clone(), Snapshot::default())).collect();
     let mut rejected: Vec<Value> = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(wait);
 
@@ -636,8 +600,7 @@ async fn get_quotes(auth: &SharedAuth, args: &Value) -> Result<Value> {
                 // topic 예: "trade:kr:005930"
                 let topic = f["topic"].as_str().unwrap_or("");
                 let mut parts = topic.splitn(3, ':');
-                let (Some(kind), Some(_), Some(code)) = (parts.next(), parts.next(), parts.next())
-                else {
+                let (Some(kind), Some(_), Some(code)) = (parts.next(), parts.next(), parts.next()) else {
                     continue;
                 };
                 if let Some(s) = snaps.get_mut(code) {
@@ -665,16 +628,8 @@ async fn get_quotes(auth: &SharedAuth, args: &Value) -> Result<Value> {
     let _ = ws.close(None).await;
 
     // ── REST 보충: 대기 시간 안에 실시간 데이터가 안 온 종목 (장 마감·거래 없음 등)
-    let no_trade: Vec<String> = snaps
-        .iter()
-        .filter(|(_, s)| s.trade.is_none())
-        .map(|(c, _)| c.clone())
-        .collect();
-    let no_book: Vec<String> = snaps
-        .iter()
-        .filter(|(_, s)| s.orderbook.is_none())
-        .map(|(c, _)| c.clone())
-        .collect();
+    let no_trade: Vec<String> = snaps.iter().filter(|(_, s)| s.trade.is_none()).map(|(c, _)| c.clone()).collect();
+    let no_book: Vec<String> = snaps.iter().filter(|(_, s)| s.orderbook.is_none()).map(|(c, _)| c.clone()).collect();
     let mut rest_errors: Vec<String> = Vec::new();
 
     if !no_trade.is_empty() {
@@ -760,11 +715,7 @@ async fn handle_request(auth: SharedAuth, id: Value, method: &str, params: Value
     match method {
         "initialize" => {
             let requested = params["protocolVersion"].as_str().unwrap_or("");
-            let version = if SUPPORTED_VERSIONS.contains(&requested) {
-                requested
-            } else {
-                SUPPORTED_VERSIONS[0]
-            };
+            let version = if SUPPORTED_VERSIONS.contains(&requested) { requested } else { SUPPORTED_VERSIONS[0] };
             ok(
                 &id,
                 json!({
@@ -793,10 +744,7 @@ async fn handle_request(auth: SharedAuth, id: Value, method: &str, params: Value
                 Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_default(), false),
                 Err(e) => (format!("{e:#}"), true),
             };
-            ok(
-                &id,
-                json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }),
-            )
+            ok(&id, json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }))
         }
         _ => err(&id, -32601, format!("Method not found: {method}")),
     }
