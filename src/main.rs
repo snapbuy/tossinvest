@@ -97,6 +97,18 @@ impl Ohlc {
     }
 }
 
+impl Quote {
+    /// 체결가: 실시간 체결이 왔으면 그 가격, 아직 없으면(장 마감·시작 직후) REST로 받은 현재가(마지막 체결가)
+    fn last_trade_price(&self) -> &str {
+        let t = self.trade_price.trim();
+        if t.is_empty() {
+            self.price.trim()
+        } else {
+            t
+        }
+    }
+}
+
 fn parse_levels(v: Option<&Value>) -> Vec<(String, String)> {
     v.and_then(|a| a.as_array())
         .map(|arr| {
@@ -257,10 +269,10 @@ fn orderbook_header(code: &str, q: &Quote) -> String {
         Some(_) => format!("[{title} 0.00% 호가]"),
         None => format!("[{title} 호가]"),
     };
-    // 마지막 체결의 체결가·체결량 (실시간 체결이 올 때마다 갱신, 아직 없으면 생략)
+    // 마지막 체결의 체결가·체결량 (실시간 체결이 올 때마다 갱신. 체결가는 체결 전이면 REST 현재가, 체결량은 체결 전이면 생략)
     let mut out = head;
-    if !q.trade_price.trim().is_empty() {
-        let (int, frac) = price_parts_of(code, q, &q.trade_price);
+    if !q.last_trade_price().is_empty() {
+        let (int, frac) = price_parts_of(code, q, q.last_trade_price());
         out += &format!("  체결가 {int}{frac}");
     }
     let v = q.volume.trim();
@@ -288,14 +300,14 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
     // 현재가: 외화는 소수점(.) 위치를 종목끼리 맞추고, 원화는 예전처럼 오른쪽 정렬
     let prices: Vec<(String, String)> = quotes.iter().map(|(code, q)| price_parts(code, q)).collect();
     let frac_cols = prices.iter().map(|(_, f)| f.len()).max().unwrap_or(0);
-    // 체결가: 현재가와 같은 규칙으로 소수점 맞춤 (아직 체결이 없으면 빈칸)
+    // 체결가: 현재가와 같은 규칙으로 소수점 맞춤 (아직 체결이 없으면 REST로 받은 마지막 체결가)
     let trades: Vec<(String, String)> = quotes
         .iter()
         .map(|(code, q)| {
-            if q.trade_price.trim().is_empty() {
+            if q.last_trade_price().is_empty() {
                 (String::new(), String::new())
             } else {
-                price_parts_of(code, q, &q.trade_price)
+                price_parts_of(code, q, q.last_trade_price())
             }
         })
         .collect();
@@ -696,12 +708,18 @@ mod tests {
             base: Some(70000.0),
             ..Default::default()
         };
-        assert_eq!(orderbook_header("005930", &q("71400")), "[삼성전자(005930) \x1b[1;31m+2.00%\x1b[0m 호가]");
-        assert_eq!(orderbook_header("005930", &q("69300")), "[삼성전자(005930) \x1b[1;34m-1.00%\x1b[0m 호가]");
-        assert_eq!(orderbook_header("005930", &q("70000")), "[삼성전자(005930) 0.00% 호가]");
+        assert_eq!(
+            orderbook_header("005930", &q("71400")),
+            "[삼성전자(005930) \x1b[1;31m+2.00%\x1b[0m 호가]  체결가 71,400"
+        );
+        assert_eq!(
+            orderbook_header("005930", &q("69300")),
+            "[삼성전자(005930) \x1b[1;34m-1.00%\x1b[0m 호가]  체결가 69,300"
+        );
+        assert_eq!(orderbook_header("005930", &q("70000")), "[삼성전자(005930) 0.00% 호가]  체결가 70,000");
         // 전일종가를 모르면 지금처럼 제목만
         let unknown = Quote { name: "삼성전자".into(), price: "71400".into(), ..Default::default() };
-        assert_eq!(orderbook_header("005930", &unknown), "[삼성전자(005930) 호가]");
+        assert_eq!(orderbook_header("005930", &unknown), "[삼성전자(005930) 호가]  체결가 71,400");
     }
 
     #[test]
@@ -777,14 +795,14 @@ mod tests {
     }
 
     #[test]
-    fn trade_price_only_from_live_trades() {
+    fn trade_price_live_with_rest_fallback() {
         let mut quotes = BTreeMap::new();
         quotes.insert(
             "AAPL".to_string(),
             Quote { name: "Apple".into(), price: "339".into(), currency: "USD".into(), ..Default::default() },
         );
-        // REST로 채운 현재가만 있으면 체결가는 없음
-        assert_eq!(orderbook_header("AAPL", &quotes["AAPL"]), "[Apple(AAPL) 호가]");
+        // 실시간 체결 전에는 REST로 채운 현재가를 체결가로 (빈칸으로 두지 않음)
+        assert_eq!(orderbook_header("AAPL", &quotes["AAPL"]), "[Apple(AAPL) 호가]  체결가 339.00");
         apply_message(
             &mut quotes,
             "trade:us:AAPL",
