@@ -56,8 +56,37 @@ struct Quote {
     currency: String,
     ticks: u64,
     name: String, // 종목명 (조회 실패 시 빈 문자열 → 코드만 표시)
+    ohlc: Option<Ohlc>, // 당일(최근 거래일) 시가·고가·저가·종가
     asks: Vec<(String, String)>,
     bids: Vec<(String, String)>,
+}
+
+/// 일봉 하나의 시가·고가·저가·종가 (원문 문자열 그대로 보관해 소수 자릿수 유지)
+#[derive(Clone, Debug, PartialEq)]
+struct Ohlc {
+    open: String,
+    high: String,
+    low: String,
+    close: String,
+}
+
+impl Ohlc {
+    fn from_candle(c: &Value) -> Option<Self> {
+        let f = |k: &str| c[k].as_str().map(String::from);
+        Some(Ohlc { open: f("openPrice")?, high: f("highPrice")?, low: f("lowPrice")?, close: f("closePrice")? })
+    }
+
+    /// 실시간 체결가로 종가(현재가)·고가·저가 갱신
+    fn apply_trade(&mut self, price: &str) {
+        let Ok(p) = price.parse::<f64>() else { return };
+        if self.high.parse::<f64>().map_or(true, |h| p > h) {
+            self.high = price.to_string();
+        }
+        if self.low.parse::<f64>().map_or(true, |l| p < l) {
+            self.low = price.to_string();
+        }
+        self.close = price.to_string();
+    }
 }
 
 fn parse_levels(v: Option<&Value>) -> Vec<(String, String)> {
@@ -97,6 +126,9 @@ fn apply_message(quotes: &mut BTreeMap<String, Quote>, topic: &str, data: &Value
                 };
             }
             q.prev = p.or(q.prev);
+            if let Some(o) = q.ohlc.as_mut() {
+                o.apply_trade(&price);
+            }
             q.price = price;
             q.volume = data["volume"].as_str().unwrap_or("").to_string();
             q.ts = data["timestamp"].as_str().unwrap_or("").to_string();
@@ -167,14 +199,45 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
             continue;
         }
         out += &format!("\n[{} 호가]\n", orderbook_title(code, q));
-        for (p, v) in q.asks.iter().take(5).rev() {
-            out += &format!("  {BLUE}매도 {:>12} {:>10}{RST}\n", won(code, q, p), v);
-        }
-        for (p, v) in q.bids.iter().take(5) {
-            out += &format!("  {RED}매수 {:>12} {:>10}{RST}\n", won(code, q, p), v);
-        }
+        // 호가 오른쪽에 당일 시가·고가·저가·종가
+        let side: Vec<String> = q
+            .ohlc
+            .iter()
+            .flat_map(|o| {
+                [("시가", &o.open), ("고가", &o.high), ("저가", &o.low), ("종가", &o.close)]
+                    .map(|(label, p)| format!("   {DIM}│{RST} {label} {:>12}", won(code, q, p)))
+            })
+            .collect();
+        let rows: Vec<String> = q
+            .asks
+            .iter()
+            .take(5)
+            .rev()
+            .map(|(p, v)| format!("  {BLUE}매도 {:>12} {:>10}{RST}", won(code, q, p), v))
+            .chain(q.bids.iter().take(5).map(|(p, v)| format!("  {RED}매수 {:>12} {:>10}{RST}", won(code, q, p), v)))
+            .collect();
+        out += &side_by_side(&rows, &side);
     }
     print!("{out}");
+}
+
+/// 호가 한 줄의 화면 폭 ("  매도 " + 가격 12 + " " + 잔량 10, 한글 2자는 4칸)
+const ORDERBOOK_ROW_COLS: usize = 30;
+
+/// 호가 줄 오른쪽에 OHLC 줄을 붙인다. 호가가 OHLC보다 적으면 빈칸으로 채워 OHLC를 끝까지 보여 준다
+fn side_by_side(rows: &[String], side: &[String]) -> String {
+    let mut out = String::new();
+    for i in 0..rows.len().max(side.len()) {
+        match rows.get(i) {
+            Some(r) => out += r,
+            None => out += &" ".repeat(ORDERBOOK_ROW_COLS),
+        }
+        if let Some(s) = side.get(i) {
+            out += s;
+        }
+        out += "\n";
+    }
+    out
 }
 
 /// 웹소켓 체결은 장중에만 오므로, 시작할 때 REST로 마지막 가격을 채워 둔다
@@ -201,15 +264,17 @@ async fn seed_quotes(auth: &mut TokenCache, codes: &[String], quotes: &mut BTree
             }
         }
     }
+    // 최근 일봉: 호가 옆 시가·고가·저가·종가 + 현재가가 없을 때 종가로 대체
     for code in codes {
-        if quotes.get(code).is_some_and(|q| !q.price.is_empty()) {
-            continue;
-        }
         let q = [("symbol", code.as_str()), ("interval", "1d"), ("count", "1")];
         if let Ok(r) = rank::api_get(&http, auth, "/api/v1/candles", &q).await {
             let c = &r["candles"][0];
+            let q = quotes.entry(code.clone()).or_default();
+            q.ohlc = Ohlc::from_candle(c);
+            if !q.price.is_empty() {
+                continue;
+            }
             if let Some(p) = c["closePrice"].as_str() {
-                let q = quotes.entry(code.clone()).or_default();
                 q.price = p.to_string();
                 q.prev = p.parse().ok();
                 q.currency = c["currency"].as_str().unwrap_or("").to_string();
@@ -410,6 +475,40 @@ mod tests {
         assert_eq!(orderbook_title("005930", &q), "삼성전자(005930)");
         let q = Quote { name: "Apple".into(), ..Default::default() };
         assert_eq!(orderbook_title("AAPL", &q), "Apple(AAPL)");
+    }
+
+    fn candle() -> Value {
+        serde_json::json!({"openPrice": "71000", "highPrice": "72000", "lowPrice": "70500", "closePrice": "71800"})
+    }
+
+    #[test]
+    fn ohlc_from_candle() {
+        let o = Ohlc::from_candle(&candle()).unwrap();
+        assert_eq!((o.open.as_str(), o.high.as_str(), o.low.as_str(), o.close.as_str()), ("71000", "72000", "70500", "71800"));
+        assert_eq!(Ohlc::from_candle(&serde_json::json!({"closePrice": "1"})), None);
+    }
+
+    #[test]
+    fn trade_updates_high_low_close() {
+        let mut quotes = BTreeMap::new();
+        quotes.insert("005930".to_string(), Quote { ohlc: Ohlc::from_candle(&candle()), ..Default::default() });
+        apply_message(&mut quotes, "trade:kr:005930", &serde_json::json!({"price": "72500"}));
+        apply_message(&mut quotes, "trade:kr:005930", &serde_json::json!({"price": "70000"}));
+        apply_message(&mut quotes, "trade:kr:005930", &serde_json::json!({"price": "71200"}));
+        let o = quotes["005930"].ohlc.clone().unwrap();
+        assert_eq!((o.open.as_str(), o.high.as_str(), o.low.as_str(), o.close.as_str()), ("71000", "72500", "70000", "71200"));
+    }
+
+    #[test]
+    fn ohlc_shows_all_four_even_with_few_levels() {
+        let rows = vec!["  매도 a".to_string(), "  매수 b".to_string()];
+        let side: Vec<String> = ["시가", "고가", "저가", "종가"].iter().map(|s| format!(" {s}")).collect();
+        let lines: Vec<String> = side_by_side(&rows, &side).lines().map(String::from).collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], "  매도 a 시가");
+        assert_eq!(lines[3], format!("{} 종가", " ".repeat(ORDERBOOK_ROW_COLS)));
+        // OHLC가 없으면 호가만
+        assert_eq!(side_by_side(&rows, &[]).lines().count(), 2);
     }
 
     #[test]
