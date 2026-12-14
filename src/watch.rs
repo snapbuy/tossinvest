@@ -26,7 +26,7 @@ use tokio_tungstenite::{
 use toss_ticker::{is_kr, normalize_code, TokenCache, MAX_SUBS_PER_CONN, WS_URL};
 
 use crate::chart::fmt_price;
-use crate::rank::{api_get, api_get_token};
+use toss_ticker::{api_get, api_get_token, fetch_all};
 
 const MAX_PRICE_SYMBOLS: usize = 200; // GET /api/v1/prices 다건 조회 한도
 const MAX_WATCH: usize = 200;
@@ -125,7 +125,10 @@ fn save(codes: &[String]) -> Result<PathBuf> {
         text.push_str(c);
         text.push('\n');
     }
-    std::fs::write(&path, text).with_context(|| format!("{} 저장 실패", path.display()))?;
+    // 임시 파일에 쓰고 rename → 저장 도중 중단돼도 기존 목록이 반쯤 잘린 채 남지 않음
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text).with_context(|| format!("{} 저장 실패", tmp.display()))?;
+    std::fs::rename(&tmp, &path).with_context(|| format!("{} 저장 실패", path.display()))?;
     Ok(path)
 }
 
@@ -418,30 +421,25 @@ impl Fetcher {
 
     /// 최근·직전 종가. 10분마다 다시 받음 (실패한 종목은 등락 없이 표시)
     async fn fill_bases(&mut self, codes: &[String]) {
-        let stale = self.bases_at.map_or(true, |t| t.elapsed() > Duration::from_secs(BASE_REFRESH_SECS));
+        let stale = self.bases_at.is_none_or(|t| t.elapsed() > Duration::from_secs(BASE_REFRESH_SECS));
         if stale {
             self.bases.clear();
             self.bases_at = Some(Instant::now());
         }
         let missing: Vec<String> = codes.iter().filter(|c| !self.bases.contains_key(*c)).cloned().collect();
         if missing.is_empty() { return; }
-        let Ok(token) = self.auth.get().await else { return };
-        let results = futures_util::stream::iter(missing.into_iter().map(|code| {
-            let http = self.http.clone();
-            let token = token.clone();
-            async move {
-                let q = [("symbol", code.as_str()), ("interval", "1d"), ("count", "2"), ("adjusted", "true")];
-                let result = api_get_token(&http, &token, "/api/v1/candles", &q).await;
-                (code, result)
-            }
-        })).buffer_unordered(CANDLE_FETCH_CONCURRENCY).collect::<Vec<_>>().await;
-        if results.iter().any(|(_, r)| r.as_ref().err().is_some_and(|e| format!("{e:#}").contains("HTTP 401"))) {
-            self.auth.invalidate();
-        }
+        let http = &self.http;
+        let results = fetch_all(&mut self.auth, missing, CANDLE_FETCH_CONCURRENCY, |code, token| async move {
+            let q = [("symbol", code.as_str()), ("interval", "1d"), ("count", "2"), ("adjusted", "true")];
+            api_get_token(http, &token, "/api/v1/candles", &q).await
+        })
+        .await;
         for (code, result) in results {
             if let Ok(r) = result {
                 let d = parse_daily(&r);
-                if d.last.is_some() { self.bases.insert(code, d); }
+                if d.last.is_some() {
+                    self.bases.insert(code, d);
+                }
             }
         }
     }
@@ -890,7 +888,7 @@ mod tests {
         assert_eq!(r.price, Some(56500.0));
         assert!(r.from_close);
         assert!(r.krw());
-        let t = render_table(&[r.clone()], false);
+        let t = render_table(std::slice::from_ref(&r), false);
         assert!(t.contains("2026-12-11 종가"), "{t}");
         assert!(t.contains("+1.25%"), "{t}");
         assert!(footnote(&[r], None).contains("종가"));

@@ -18,15 +18,14 @@ use std::{
 };
 
 use anyhow::{anyhow, bail, Result};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::SinkExt;
 use serde_json::Value;
 use tokio::time::interval;
 use tokio_tungstenite::tungstenite::Message;
-use toss_ticker::{is_kr, normalize_code, TokenCache, MAX_SUBS_PER_CONN};
+use toss_ticker::{api_get, api_get_token, fetch_all, is_kr, is_unauthorized, normalize_code, TokenCache, MAX_SUBS_PER_CONN};
 
 use crate::{
     chart::{parse_candles, term_size, Candle},
-    rank::{api_get, api_get_token},
     watch,
 };
 
@@ -403,6 +402,7 @@ pub fn render(s: &Sml, width: usize, height: usize, color: bool) -> String {
     }
 
     // SML: 열마다 기대수익률 위치에 점선
+    #[allow(clippy::needless_range_loop)] // x는 열 위치 계산에도 쓰여서 인덱스 루프가 더 읽기 쉬움
     for x in 0..pw {
         let bv = bmin + (bmax - bmin) * x as f64 / (pw - 1) as f64;
         let y = s.expected(bv);
@@ -528,32 +528,17 @@ pub fn render(s: &Sml, width: usize, height: usize, color: bool) -> String {
 
 // ───────────────────────── 데이터 ─────────────────────────
 
-/// 일봉 count개 (오래된 봉이 먼저)
+/// 일봉 count개 (오래된 봉이 먼저). 401이면 토큰을 새로 받아 한 번 더.
 async fn fetch_daily(http: &reqwest::Client, auth: &mut TokenCache, symbol: &str, count: usize) -> Result<Vec<Candle>> {
-    let mut before: Option<String> = None;
-    let mut out: Vec<Candle> = Vec::new();
-    let mut seen = HashSet::new();
-    while out.len() < count {
-        let n = (count - out.len()).min(PAGE).to_string();
-        let mut q = vec![("symbol", symbol), ("interval", "1d"), ("count", n.as_str()), ("adjusted", "true")];
-        if let Some(b) = &before {
-            q.push(("before", b.as_str()));
+    let token = auth.get().await?;
+    match fetch_daily_token(http, &token, symbol, count).await {
+        Err(e) if is_unauthorized(&e) => {
+            auth.invalidate();
+            let token = auth.get().await?;
+            fetch_daily_token(http, &token, symbol, count).await
         }
-        let result = api_get(http, auth, "/api/v1/candles", &q).await?;
-        let before_len = out.len();
-        for c in parse_candles(&result) {
-            if seen.insert(c.ts.clone()) {
-                out.push(c);
-            }
-        }
-        before = result["nextBefore"].as_str().map(String::from);
-        if before.is_none() || out.len() == before_len {
-            break;
-        }
+        r => r,
     }
-    out.truncate(count);
-    out.reverse();
-    Ok(out)
 }
 
 async fn fetch_names(http: &reqwest::Client, auth: &mut TokenCache, codes: &[String]) -> HashMap<String, String> {
@@ -676,43 +661,41 @@ async fn load_group(
         bail!("시장 대용 {mcode}의 일봉이 부족합니다 ({}개)", market.len());
     }
     let mut g = Group { label, mcode: mcode.to_string(), rf: rf_pct / 100.0, market, stocks: Vec::new(), errors: Vec::new() };
-    let token = auth.get().await?;
-    let results = futures_util::stream::iter(codes.iter().cloned().map(|code| {
-        let http = http.clone();
-        let token = token.clone();
-        async move {
-            let r = fetch_daily_token(&http, &token, &code, days + 1).await;
-            (code, r)
-        }
-    }))
-    .buffered(FETCH_CONCURRENCY)
-    .collect::<Vec<_>>()
+    let results = fetch_all(auth, codes.to_vec(), FETCH_CONCURRENCY, |code, token| async move {
+        fetch_daily_token(http, &token, &code, days + 1).await
+    })
     .await;
     for (code, result) in results {
         match result {
             Ok(cs) => g.stocks.push((code, cs)),
-            Err(e) => {
-                if format!("{e:#}").contains("HTTP 401") { auth.invalidate(); }
-                g.errors.push((code, format!("일봉 조회 실패: {e:#}")));
-            }
+            Err(e) => g.errors.push((code, format!("일봉 조회 실패: {e:#}"))),
         }
     }
     Ok(g)
 }
 
+/// 일봉 count개를 주어진 토큰으로 페이지를 넘기며 받는다 (오래된 봉이 먼저)
 async fn fetch_daily_token(http: &reqwest::Client, token: &str, symbol: &str, count: usize) -> Result<Vec<Candle>> {
     let mut before: Option<String> = None;
-    let mut out = Vec::new();
+    let mut out: Vec<Candle> = Vec::new();
     let mut seen = HashSet::new();
     while out.len() < count {
         let n = (count - out.len()).min(PAGE).to_string();
         let mut q = vec![("symbol", symbol), ("interval", "1d"), ("count", n.as_str()), ("adjusted", "true")];
-        if let Some(b) = &before { q.push(("before", b.as_str())); }
+        if let Some(b) = &before {
+            q.push(("before", b.as_str()));
+        }
         let result = api_get_token(http, token, "/api/v1/candles", &q).await?;
         let before_len = out.len();
-        for c in parse_candles(&result) { if seen.insert(c.ts.clone()) { out.push(c); } }
+        for c in parse_candles(&result) {
+            if seen.insert(c.ts.clone()) {
+                out.push(c);
+            }
+        }
         before = result["nextBefore"].as_str().map(String::from);
-        if before.is_none() || out.len() == before_len { break; }
+        if before.is_none() || out.len() == before_len {
+            break;
+        }
     }
     out.truncate(count);
     out.reverse();

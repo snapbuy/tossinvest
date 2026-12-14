@@ -32,8 +32,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{bail, Result};
-use toss_ticker::{declaration, is_kr, normalize_code, with_commas, load_credentials, TokenCache, MAX_SUBS_PER_CONN, WS_URL};
+use anyhow::{anyhow, bail, Result};
+use toss_ticker::{
+    api_get, api_get_token, declaration, fetch_all, is_kr, load_credentials, normalize_code, with_commas, TokenCache, MAX_SUBS_PER_CONN, WS_URL,
+};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::time::{interval, sleep};
@@ -42,6 +44,9 @@ use tokio_tungstenite::{
     tungstenite::{client::IntoClientRequest, http::HeaderValue, Error as WsError, Message},
 };
 
+const FRAME_MS: u64 = 250; // 체결이 몰려도 화면은 초당 4번까지만
+const CONNECT_TIMEOUT_SECS: u64 = 10;
+const CANDLE_FETCH_CONCURRENCY: usize = 8;
 const PING_SECS: u64 = 60; // 서버는 클라이언트로부터 180초간 수신이 없으면 끊음 (권장 60초)
 
 // ───────────────────────── 시세 상태 ─────────────────────────
@@ -349,13 +354,13 @@ fn side_by_side(rows: &[String], side: &[String]) -> String {
 async fn seed_quotes(http: &reqwest::Client, auth: &mut TokenCache, codes: &[String], quotes: &mut BTreeMap<String, Quote>) {
     let joined = codes.join(",");
     // 종목명 (호가 제목용). 실패하면 코드만 표시
-    if let Ok(list) = rank::api_get(&http, auth, "/api/v1/stocks", &[("symbols", &joined)]).await {
+    if let Ok(list) = api_get(http, auth, "/api/v1/stocks", &[("symbols", &joined)]).await {
         for item in list.as_array().into_iter().flatten() {
             let (Some(sym), Some(name)) = (item["symbol"].as_str(), item["name"].as_str()) else { continue };
             quotes.entry(normalize_code(sym)).or_default().name = name.to_string();
         }
     }
-    if let Ok(list) = rank::api_get(&http, auth, "/api/v1/prices", &[("symbols", &joined)]).await {
+    if let Ok(list) = api_get(http, auth, "/api/v1/prices", &[("symbols", &joined)]).await {
         for item in list.as_array().into_iter().flatten() {
             let (Some(sym), Some(price)) = (item["symbol"].as_str(), item["lastPrice"].as_str()) else { continue };
             let q = quotes.entry(normalize_code(sym)).or_default();
@@ -368,19 +373,11 @@ async fn seed_quotes(http: &reqwest::Client, auth: &mut TokenCache, codes: &[Str
         }
     }
     // 최근 일봉: 호가 옆 시가·고가·저가·종가 + 현재가가 없을 때 종가로 대체
-    let Ok(token) = auth.get().await else { return };
-    let results = futures_util::stream::iter(codes.iter().cloned().map(|code| {
-        let http = http.clone();
-        let token = token.clone();
-        async move {
-            let q = [("symbol", code.as_str()), ("interval", "1d"), ("count", "2")];
-            let result = rank::api_get_token(&http, &token, "/api/v1/candles", &q).await;
-            (code, result)
-        }
-    })).buffer_unordered(8).collect::<Vec<_>>().await;
-    if results.iter().any(|(_, r)| r.as_ref().err().is_some_and(|e| format!("{e:#}").contains("HTTP 401"))) {
-        auth.invalidate();
-    }
+    let results = fetch_all(auth, codes.to_vec(), CANDLE_FETCH_CONCURRENCY, |code, token| async move {
+        let q = [("symbol", code.as_str()), ("interval", "1d"), ("count", "2")];
+        api_get_token(http, &token, "/api/v1/candles", &q).await
+    })
+    .await;
     for (code, result) in results {
         if let Ok(r) = result {
             let c = &r["candles"][0];
@@ -413,15 +410,25 @@ async fn run_session(
         HeaderValue::from_str(&format!("Bearer {token}"))?,
     );
 
-    let (mut ws, _) = connect_async(req).await?; // 401/403/503은 Err(WsError::Http)로 옴
+    // 401/403/503은 Err(WsError::Http)로 옴
+    let (mut ws, _) = tokio::time::timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS), connect_async(req))
+        .await
+        .map_err(|_| anyhow!("연결 시간 초과 ({CONNECT_TIMEOUT_SECS}초)"))??;
     ws.send(Message::Text(declaration(codes).into())).await?;
     render(quotes, "연결됨");
 
     let mut ping = interval(Duration::from_secs(PING_SECS));
     ping.tick().await; // 첫 tick은 즉시 완료되므로 소비
+    let mut frame = interval(Duration::from_millis(FRAME_MS));
+    frame.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut dirty = false; // 마지막으로 그린 뒤 바뀐 게 있는지
 
     loop {
         tokio::select! {
+            _ = frame.tick(), if dirty => {
+                render(quotes, "실시간 수신 중");
+                dirty = false;
+            }
             _ = ping.tick() => {
                 // JSON이 아니라 따옴표 없는 텍스트 PING
                 ws.send(Message::Text("PING".into())).await?;
@@ -435,7 +442,7 @@ async fn run_session(
                             "message" => {
                                 let topic = f["topic"].as_str().unwrap_or("");
                                 apply_message(quotes, topic, &f["data"]);
-                                render(quotes, "실시간 수신 중");
+                                dirty = true;
                             }
                             "subscriptions" => {
                                 // 거부된 항목은 다음 선언에서도 또 거부되므로 목록에서 제거
@@ -524,10 +531,15 @@ async fn main() -> Result<()> {
 
     let (client_id, client_secret) = load_credentials()?;
 
-    let mut codes: Vec<String> = args
-        .into_iter()
-        .map(|c| if is_kr(&c) { c } else { c.to_uppercase() })
-        .collect();
+    let mut codes: Vec<String> = Vec::new();
+    for c in args.iter().flat_map(|a| watch::split_codes(a)) {
+        if !watch::valid_code(&c) || c.starts_with('-') {
+            bail!("알 수 없는 종목코드·옵션: {c}\n\n사용법: toss-ticker [종목...]  (chart, sml, watch, --rank 는 각 --help 참고)");
+        }
+        if !codes.contains(&c) {
+            codes.push(c);
+        }
+    }
     if codes.is_empty() {
         codes = watch::load().unwrap_or_default();
         let max = MAX_SUBS_PER_CONN / 2;
@@ -546,10 +558,7 @@ async fn main() -> Result<()> {
     let mut auth = TokenCache::new(client_id, client_secret);
     let mut quotes: BTreeMap<String, Quote> = BTreeMap::new();
     let mut backoff = 1u64;
-    let http = match reqwest::Client::builder().timeout(Duration::from_secs(10)).build() {
-        Ok(http) => http,
-        Err(_) => return Ok(()),
-    };
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
     seed_quotes(&http, &mut auth, &codes, &mut quotes).await;
 
     let work = async {

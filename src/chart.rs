@@ -20,7 +20,7 @@ use tokio_tungstenite::{
 };
 use toss_ticker::{is_kr, normalize_code, with_commas, TokenCache, WS_URL};
 
-use crate::rank::api_get;
+use toss_ticker::api_get;
 
 const MAX_COUNT: usize = 1000;
 const PAGE: usize = 200;

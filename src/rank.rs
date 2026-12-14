@@ -11,7 +11,7 @@ use std::{
 use anyhow::{anyhow, bail, Result};
 use serde_json::Value;
 use tokio::time::sleep;
-use toss_ticker::{TokenCache, API_BASE};
+use toss_ticker::{api_get, TokenCache};
 
 const RANKING_DURATIONS: &[&str] = &["realtime", "1d", "1w", "1mo", "3mo", "6mo", "1y"];
 const MIN_EVERY_SECS: u64 = 3;
@@ -110,60 +110,6 @@ pub fn parse_args(args: &[String]) -> Result<Opts> {
 
 // ───────────────────────── REST ─────────────────────────
 
-pub(crate) async fn api_get(
-    http: &reqwest::Client,
-    auth: &mut TokenCache,
-    path: &str,
-    query: &[(&str, &str)],
-) -> Result<Value> {
-    for attempt in 0..2 {
-        let tok = auth.get().await?;
-        let resp = http
-            .get(format!("{API_BASE}{path}"))
-            .query(query)
-            .bearer_auth(&tok)
-            .send()
-            .await?;
-        let status = resp.status();
-        if status.as_u16() == 401 && attempt == 0 {
-            auth.invalidate();
-            continue;
-        }
-        let body = toss_ticker::read_body(resp).await;
-        match status.as_u16() {
-            200..=299 => {}
-            403 => bail!("403: 허용 IP 미등록 (WTS > Open API > 허용 IP 관리 확인)"),
-            429 => bail!("429: 요청 한도 초과 (--every를 늘려 보세요)"),
-            _ => bail!("{path}: HTTP {status} {body}"),
-        }
-        let v: Value = serde_json::from_str(&body)?;
-        return Ok(v["result"].clone());
-    }
-    bail!("인증 실패 (401)")
-}
-
-/// Request helper for bounded batches that share one cached bearer token.
-/// Callers invalidate the cache if any parallel request reports 401.
-pub(crate) async fn api_get_token(
-    http: &reqwest::Client,
-    token: &str,
-    path: &str,
-    query: &[(&str, &str)],
-) -> Result<Value> {
-    let resp = http.get(format!("{API_BASE}{path}")).query(query).bearer_auth(token).send().await?;
-    let status = resp.status();
-    let body = toss_ticker::read_body(resp).await;
-    if !status.is_success() {
-        match status.as_u16() {
-            403 => bail!("403: 허용 IP 미등록 (WTS > Open API > 허용 IP 관리 확인)"),
-            429 => bail!("429: 요청 한도 초과 (--every를 늘려 보세요)"),
-            _ => bail!("{path}: HTTP {status} {body}"),
-        }
-    }
-    let v: Value = serde_json::from_str(&body)?;
-    Ok(v["result"].clone())
-}
-
 /// 캐시에 없는 종목명만 조회 (실패해도 랭킹 표시는 계속)
 async fn fill_names(
     http: &reqwest::Client,
@@ -203,7 +149,7 @@ fn commas(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
