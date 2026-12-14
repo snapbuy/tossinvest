@@ -208,22 +208,36 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
                     .map(|(label, p)| format!("   {DIM}│{RST} {label} {:>12}", won(code, q, p)))
             })
             .collect();
-        let rows = q
+        let rows: Vec<String> = q
             .asks
             .iter()
             .take(5)
             .rev()
             .map(|(p, v)| format!("  {BLUE}매도 {:>12} {:>10}{RST}", won(code, q, p), v))
-            .chain(q.bids.iter().take(5).map(|(p, v)| format!("  {RED}매수 {:>12} {:>10}{RST}", won(code, q, p), v)));
-        for (i, row) in rows.enumerate() {
-            out += &row;
-            if let Some(s) = side.get(i) {
-                out += s;
-            }
-            out += "\n";
-        }
+            .chain(q.bids.iter().take(5).map(|(p, v)| format!("  {RED}매수 {:>12} {:>10}{RST}", won(code, q, p), v)))
+            .collect();
+        out += &side_by_side(&rows, &side);
     }
     print!("{out}");
+}
+
+/// 호가 한 줄의 화면 폭 ("  매도 " + 가격 12 + " " + 잔량 10, 한글 2자는 4칸)
+const ORDERBOOK_ROW_COLS: usize = 30;
+
+/// 호가 줄 오른쪽에 OHLC 줄을 붙인다. 호가가 OHLC보다 적으면 빈칸으로 채워 OHLC를 끝까지 보여 준다
+fn side_by_side(rows: &[String], side: &[String]) -> String {
+    let mut out = String::new();
+    for i in 0..rows.len().max(side.len()) {
+        match rows.get(i) {
+            Some(r) => out += r,
+            None => out += &" ".repeat(ORDERBOOK_ROW_COLS),
+        }
+        if let Some(s) = side.get(i) {
+            out += s;
+        }
+        out += "\n";
+    }
+    out
 }
 
 /// 웹소켓 체결은 장중에만 오므로, 시작할 때 REST로 마지막 가격을 채워 둔다
@@ -483,6 +497,18 @@ mod tests {
         apply_message(&mut quotes, "trade:kr:005930", &serde_json::json!({"price": "71200"}));
         let o = quotes["005930"].ohlc.clone().unwrap();
         assert_eq!((o.open.as_str(), o.high.as_str(), o.low.as_str(), o.close.as_str()), ("71000", "72500", "70000", "71200"));
+    }
+
+    #[test]
+    fn ohlc_shows_all_four_even_with_few_levels() {
+        let rows = vec!["  매도 a".to_string(), "  매수 b".to_string()];
+        let side: Vec<String> = ["시가", "고가", "저가", "종가"].iter().map(|s| format!(" {s}")).collect();
+        let lines: Vec<String> = side_by_side(&rows, &side).lines().map(String::from).collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], "  매도 a 시가");
+        assert_eq!(lines[3], format!("{} 종가", " ".repeat(ORDERBOOK_ROW_COLS)));
+        // OHLC가 없으면 호가만
+        assert_eq!(side_by_side(&rows, &[]).lines().count(), 2);
     }
 
     #[test]
