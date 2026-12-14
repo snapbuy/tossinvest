@@ -235,8 +235,14 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
             _ => " ",
         };
         let price = if q.price.is_empty() { "-".to_string() } else { won(code, q, &q.price) };
+        // 종목명(종목코드): 전일종가 대비 상승 빨강 / 하락 파랑
+        let name_color = match change_rate(q) {
+            Some(r) if r > 0.0 => RED,
+            Some(r) if r < 0.0 => BLUE,
+            _ => "",
+        };
         out += &format!(
-            "{}{color}{:>12} {arrow}{RST}{:>10}  {:<30}{:>8}\n",
+            "{name_color}{}{RST}{color}{:>12} {arrow}{RST}{:>10}  {:<30}{:>8}\n",
             watch::left(label, name_cols), price, q.volume, q.ts, q.ticks
         );
     }
