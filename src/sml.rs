@@ -47,6 +47,9 @@ const DEFAULT_EVERY_SECS: u64 = 300;
 const MIN_EVERY_SECS: u64 = 30;
 
 pub const DEFAULT_DAYS: usize = 250; // 약 1년
+pub const DEFAULT_TRAIL: usize = 4; // 궤적 점 개수 (과거 위치)
+pub const DEFAULT_TRAIL_STEP: usize = 20; // 궤적 간격(거래일, 약 한 달)
+const MAX_TRAIL: usize = 12;
 pub const DEFAULT_RF_KR: f64 = 3.6; // 국고채 3년 (2026-12-10 3.63%, 한국은행 ECOS)
 pub const DEFAULT_RF_US: f64 = 4.3; // 미 국채 3개월 (2026-11-30 4.32%)
 pub const DEFAULT_MARKET_KR: &str = "069500"; // KODEX 200
@@ -69,6 +72,9 @@ pub const USAGE: &str = "\
     --market-kr CODE   국내 시장 대용 종목 (기본 069500 KODEX 200)
     --market-us CODE   해외 시장 대용 종목 (기본 SPY)
     -H, --height N     그래프 높이(줄) (기본: 터미널 높이에 맞춤)
+    -t, --trail N      종목마다 과거 위치 N개를 흐린 화살표 궤적으로 표시 (기본 4, 0이면 끔, 최대 12)
+    --trail-step D     궤적 간격(거래일, 기본 20 ≈ 한 달)
+    --no-trail         궤적 끄기
     --once             한 번만 그리고 끝냄 (기본은 실시간 갱신)
     -e, --every S      실시간 모드에서 일봉 전체를 다시 받는 주기(초, 기본 300, 최소 30)
 
@@ -76,6 +82,11 @@ pub const USAGE: &str = "\
           실현수익률·시장수익률(→ SML 기울기)·알파를 바로 다시 그립니다. β는 일봉 기준이라
           체결마다 크게 변하지 않습니다. 장이 닫혀 있으면 체결이 없어 마지막 종가 기준으로 보입니다.
           파이프로 출력하거나 --once면 한 번만 그림.
+
+  궤적: 같은 길이(-n)의 분석 기간을 D거래일씩 과거로 옮겨 가며 β와 알파를 다시 계산하고,
+        그 위치들을 흐린 점선으로 이어 지금 위치를 가리키는 화살표로 그립니다.
+        점의 높이는 '지금 SML + 그때의 알파'라서, 선에서 멀어지는지 다가오는지(알파 변화)와
+        좌우 이동(β 변화)이 보입니다. 실시간 모드에선 화살표 끝(지금 위치)이 체결마다 움직입니다.
 
   계산:
     β = Cov(종목 일간수익률, 시장 일간수익률) / Var(시장 일간수익률)  (같은 날짜끼리 맞춤)
@@ -101,6 +112,29 @@ pub struct Opts {
     height: Option<usize>,
     once: bool,
     every: u64,
+    trail: usize,
+    trail_step: usize,
+}
+
+/// 분석 기간과 궤적 설정
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Window {
+    pub days: usize,       // 분석 기간(거래일)
+    pub trail: usize,      // 궤적 점 개수 (0이면 없음)
+    pub trail_step: usize, // 궤적 간격(거래일)
+}
+
+impl Window {
+    /// 받을 일봉 개수: 분석 기간 + 궤적만큼 더 과거
+    pub fn fetch_count(&self) -> usize {
+        self.days + 1 + self.trail * self.trail_step
+    }
+}
+
+impl Opts {
+    fn window(&self) -> Window {
+        Window { days: self.days, trail: self.trail, trail_step: self.trail_step }
+    }
 }
 
 fn pct(name: &str, s: &str) -> Result<f64> {
@@ -123,6 +157,8 @@ pub fn parse_args(args: &[String]) -> Result<Opts> {
         height: None,
         once: false,
         every: DEFAULT_EVERY_SECS,
+        trail: DEFAULT_TRAIL,
+        trail_step: DEFAULT_TRAIL_STEP,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -151,6 +187,15 @@ pub fn parse_args(args: &[String]) -> Result<Opts> {
                 o.height = Some(h.clamp(8, 80));
             }
             "--once" => o.once = true,
+            "--no-trail" => o.trail = 0,
+            "-t" | "--trail" => {
+                let n: usize = value(a)?.parse().map_err(|_| anyhow!("--trail은 숫자"))?;
+                o.trail = n.min(MAX_TRAIL);
+            }
+            "--trail-step" => {
+                let n: usize = value(a)?.parse().map_err(|_| anyhow!("--trail-step은 숫자(거래일)"))?;
+                o.trail_step = n.clamp(1, 120);
+            }
             "-e" | "--every" => {
                 let v: u64 = value(a)?.parse().map_err(|_| anyhow!("--every는 숫자(초)"))?;
                 o.every = v.max(MIN_EVERY_SECS);
@@ -229,11 +274,12 @@ pub struct Point {
     pub name: String,
     pub beta: f64,
     pub r2: f64,
-    pub ret: f64,       // 실현수익률 (소수). periodic이면 기간 수익률, 아니면 연율화
-    pub mret: f64,      // 같은 기간 시장수익률 (ret과 같은 단위)
-    pub days: usize,    // 쓰인 일간 수익률 개수
-    pub short: bool,    // 시장보다 짧은 기간 (상장 후 기간 등)
-    pub periodic: bool, // 기간이 짧아(MIN_ANNUALIZE_DAYS 미만) 연율화하지 않음
+    pub ret: f64,               // 실현수익률 (소수). periodic이면 기간 수익률, 아니면 연율화
+    pub mret: f64,              // 같은 기간 시장수익률 (ret과 같은 단위)
+    pub days: usize,            // 쓰인 일간 수익률 개수
+    pub short: bool,            // 시장보다 짧은 기간 (상장 후 기간 등)
+    pub periodic: bool,         // 기간이 짧아(MIN_ANNUALIZE_DAYS 미만) 연율화하지 않음
+    pub trail: Vec<(f64, f64)>, // 과거 (β, 알파), 오래된 것이 먼저. 지금 위치는 포함하지 않음
 }
 
 /// 시장 하나의 SML
@@ -305,6 +351,7 @@ pub fn point(code: &str, name: &str, stock: &[Candle], market: &[Candle]) -> std
         days: n,
         short: n + 5 < market.len().saturating_sub(1),
         periodic,
+        trail: Vec::new(),
     })
 }
 
@@ -360,6 +407,44 @@ fn padl(s: &str, w: usize) -> String {
     format!("{}{s}", " ".repeat(w.saturating_sub(disp_w(s))))
 }
 
+/// 두 칸 사이를 잇는 칸들 (브레젠험, 양 끝 포함)
+fn line_cells(a: (usize, usize), b: (usize, usize)) -> Vec<(usize, usize)> {
+    let (mut x, mut y) = (a.0 as isize, a.1 as isize);
+    let (x1, y1) = (b.0 as isize, b.1 as isize);
+    let (dx, dy) = ((x1 - x).abs(), -(y1 - y).abs());
+    let (sx, sy) = (if x < x1 { 1 } else { -1 }, if y < y1 { 1 } else { -1 });
+    let mut err = dx + dy;
+    let mut out = vec![(x as usize, y as usize)];
+    while (x, y) != (x1, y1) {
+        let e2 = 2 * err;
+        if e2 >= dy {
+            err += dy;
+            x += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y += sy;
+        }
+        out.push((x as usize, y as usize));
+    }
+    out
+}
+
+/// 진행 방향 화살표 (dy는 화면 아래가 +)
+fn arrow(dx: isize, dy: isize) -> char {
+    match (dx.signum(), dy.signum()) {
+        (1, 0) => '→',
+        (-1, 0) => '←',
+        (0, -1) => '↑',
+        (0, 1) => '↓',
+        (1, -1) => '↗',
+        (1, 1) => '↘',
+        (-1, -1) => '↖',
+        (-1, 1) => '↙',
+        _ => '∘',
+    }
+}
+
 /// SML 그래프 + 표. width·height는 그래프 영역(축 라벨 포함) 크기
 pub fn render(s: &Sml, width: usize, height: usize, color: bool) -> String {
     let (b, d, r) = if color { (BOLD, DIM, RST) } else { ("", "", "") };
@@ -377,13 +462,19 @@ pub fn render(s: &Sml, width: usize, height: usize, color: bool) -> String {
     );
 
     // 범위
-    let bmax = s.points.iter().map(|p| p.beta).fold(1.5_f64, f64::max) * 1.08;
-    let bmin = s.points.iter().map(|p| p.beta).fold(0.0_f64, f64::min);
+    let betas = || s.points.iter().flat_map(|p| std::iter::once(p.beta).chain(p.trail.iter().map(|t| t.0)));
+    let bmax = betas().fold(1.5_f64, f64::max) * 1.08;
+    let bmin = betas().fold(0.0_f64, f64::min);
     let bmin = if bmin < 0.0 { bmin * 1.08 } else { 0.0 };
     // 짧은 종목은 기간 알파로 놓으므로 극단값이 거의 없지만, 그래도 전체 기간 종목이 있으면 그 범위로 축을 잡고
     // 벗어난 점은 위/아래 끝에 붙여 그린다 (표에는 실제 값)
     let full = s.points.iter().any(|p| !p.short);
-    let mut ys: Vec<f64> = s.points.iter().filter(|p| !full || !p.short).map(|p| s.plot_y(p)).collect();
+    let mut ys: Vec<f64> = s
+        .points
+        .iter()
+        .filter(|p| !full || !p.short)
+        .flat_map(|p| std::iter::once(s.plot_y(p)).chain(p.trail.iter().map(|&(b, a)| s.expected(b) + a)))
+        .collect();
     ys.extend([s.rf, s.rm, s.expected(bmin), s.expected(bmax), 0.0]);
     let (mut ylo, mut yhi) = ys.iter().fold((f64::MAX, f64::MIN), |(a, z), &y| (a.min(y), z.max(y)));
     let pad = ((yhi - ylo) * 0.06).max(0.01);
@@ -439,6 +530,51 @@ pub fn render(s: &Sml, width: usize, height: usize, color: bool) -> String {
         grid[yrow(s.rf)][xcol(0.0)] = ('◆', YELLOW);
     }
     grid[yrow(s.rm)][xcol(1.0)] = ('M', YELLOW);
+
+    // 궤적: 과거 위치를 흐린 점선으로 잇고, 지금 위치 바로 앞 칸에 진행 방향 화살표
+    for p in &s.points {
+        if p.trail.is_empty() {
+            continue;
+        }
+        let mut cells: Vec<(usize, usize)> = p.trail.iter().map(|&(b, a)| (xcol(b), yrow(s.expected(b) + a))).collect();
+        cells.push((xcol(p.beta), yrow(s.plot_y(p))));
+        let free = |ch: char| matches!(ch, ' ' | '┈' | '┊' | '·');
+        let mut path: Vec<(usize, usize)> = Vec::new();
+        for w in cells.windows(2) {
+            for c in line_cells(w[0], w[1]) {
+                if path.last() != Some(&c) {
+                    path.push(c);
+                }
+            }
+        }
+        let cur = *cells.last().expect("지금 위치");
+        for &(x, y) in &path {
+            if (x, y) != cur && free(grid[y][x].0) && grid[y][x].1 != YELLOW {
+                grid[y][x] = ('⋅', DIM);
+            }
+        }
+        for &(x, y) in &cells[..cells.len() - 1] {
+            if (x, y) != cur && (free(grid[y][x].0) || grid[y][x].0 == '⋅') {
+                grid[y][x] = ('∘', DIM);
+            }
+        }
+        // 화살표: 경로에서 지금 위치 바로 앞 칸. 방향은 직전 위치 → 지금 (칸 하나 차이보다 덜 들쭉날쭉)
+        let prev = cells.iter().rev().find(|&&c| c != cur).copied();
+        if let (Some(&(ax, ay)), Some(pv)) = (path.iter().rev().find(|&&c| c != cur), prev) {
+            let (dx, dy) = (cur.0 as isize - pv.0 as isize, cur.1 as isize - pv.1 as isize);
+            // 거의 수평/수직이면 대각선 대신 곧은 화살표
+            let (dx, dy) = if dy.abs() * 3 < dx.abs() {
+                (dx, 0)
+            } else if dx.abs() * 3 < dy.abs() {
+                (0, dy)
+            } else {
+                (dx, dy)
+            };
+            if free(grid[ay][ax].0) || grid[ay][ax].0 == '⋅' || grid[ay][ax].0 == '∘' {
+                grid[ay][ax] = (arrow(dx, dy), DIM);
+            }
+        }
+    }
 
     // 종목 점 (겹치면 옆 칸으로)
     for (i, p) in s.points.iter().enumerate() {
@@ -499,12 +635,17 @@ pub fn render(s: &Sml, width: usize, height: usize, color: bool) -> String {
     out += &format!("{}  {d}{}{r}\n", " ".repeat(lw), axis.into_iter().collect::<String>().trim_end());
     out += &format!("{}  {d}{}β (베타){r}\n", " ".repeat(lw), " ".repeat(pw.saturating_sub(8)));
     out += &format!(
-        "{d}{}·{r} SML   {}◆{r} rf   {}M{r} 시장   {}●{r} 선 위(알파 +)   {}●{r} 선 아래(알파 −)\n\n",
+        "{d}{}·{r} SML   {}◆{r} rf   {}M{r} 시장   {}●{r} 선 위(알파 +)   {}●{r} 선 아래(알파 −){}\n\n",
         col(YELLOW),
         col(YELLOW),
         col(YELLOW),
         col(RED),
-        col(BLUE)
+        col(BLUE),
+        if s.points.iter().any(|p| !p.trail.is_empty()) {
+            format!("   {d}∘⋅⋅↗ 궤적 (과거 위치 → 지금){r}")
+        } else {
+            String::new()
+        },
     );
 
     // 표
@@ -605,6 +746,7 @@ pub struct Group {
     pub market: Vec<Candle>,
     pub stocks: Vec<(String, Vec<Candle>)>,
     pub errors: Vec<(String, String)>, // 조회 실패
+    pub window: Window,
 }
 
 impl Group {
@@ -654,9 +796,31 @@ impl Group {
     }
 }
 
-/// 원자료 → 그릴 SML
+/// 원자료 → 그릴 SML (마지막 분석 기간) + 종목별 궤적
 pub fn build(g: &Group, names: &HashMap<String, String>, rm: Option<f64>) -> Sml {
-    let m = &g.market;
+    let len = g.market.len();
+    let mut s = build_at(g, names, rm, len);
+    let w = g.window;
+    for k in (1..=w.trail).rev() {
+        let Some(end) = len.checked_sub(k * w.trail_step) else { continue };
+        if end < MIN_PAIRS + 1 {
+            continue;
+        }
+        let past = build_at(g, names, rm, end);
+        for p in s.points.iter_mut() {
+            if let Some(q) = past.points.iter().find(|q| q.code == p.code) {
+                p.trail.push((q.beta, past.alpha(q)));
+            }
+        }
+    }
+    s
+}
+
+/// 시장 봉 end개째까지에서 분석 기간(days+1개)만 잘라 계산한 SML
+pub fn build_at(g: &Group, names: &HashMap<String, String>, rm: Option<f64>, end: usize) -> Sml {
+    let end = end.min(g.market.len());
+    let start = end.saturating_sub(g.window.days + 1);
+    let m = &g.market[start..end];
     let n = m.len().saturating_sub(1);
     let mret = if n > 0 { annualize(m[0].c, m[n].c, n) } else { 0.0 };
     let mut s = Sml {
@@ -673,6 +837,7 @@ pub fn build(g: &Group, names: &HashMap<String, String>, rm: Option<f64>) -> Sml
         points: Vec::new(),
         skipped: Vec::new(),
     };
+    // 분석 기간 끝 이후의 종목 봉은 쓰지 않는다 (align은 시장 날짜만 보므로 자동으로 빠짐)
     for (code, cs) in &g.stocks {
         if *code == g.mcode {
             s.skipped.push((code.clone(), "시장 대용 종목 자체 (β=1)".into()));
@@ -692,18 +857,26 @@ async fn load_group(
     http: &reqwest::Client,
     auth: &mut TokenCache,
     spec: &Spec,
-    days: usize,
+    w: Window,
     prev: Option<&Group>,
 ) -> Result<(Group, Vec<String>)> {
     let (label, mcode, rf_pct, codes) = spec;
-    let market = fetch_daily(http, auth, mcode, days + 1).await?;
+    let count = w.fetch_count();
+    let market = fetch_daily(http, auth, mcode, count).await?;
     if market.len() < MIN_PAIRS + 1 {
         bail!("시장 대용 {mcode}의 일봉이 부족합니다 ({}개)", market.len());
     }
-    let mut g =
-        Group { label, mcode: mcode.to_string(), rf: rf_pct / 100.0, market, stocks: Vec::new(), errors: Vec::new() };
+    let mut g = Group {
+        label,
+        mcode: mcode.to_string(),
+        rf: rf_pct / 100.0,
+        market,
+        stocks: Vec::new(),
+        errors: Vec::new(),
+        window: w,
+    };
     let results = fetch_all(auth, codes.to_vec(), FETCH_CONCURRENCY, |code, token| async move {
-        fetch_daily_token(http, &token, &code, days + 1).await
+        fetch_daily_token(http, &token, &code, count).await
     })
     .await;
     let stale = collect_results(&mut g, results, prev);
@@ -785,7 +958,7 @@ async fn load_all(
     http: &reqwest::Client,
     auth: &mut TokenCache,
     specs: &[Spec],
-    days: usize,
+    w: Window,
     progress: bool,
 ) -> Result<Vec<Group>> {
     let mut groups = Vec::new();
@@ -793,7 +966,7 @@ async fn load_all(
         if progress {
             eprint!("{} 일봉 받는 중… ({}종목 + 시장 {})\x1b[K\r", spec.0, spec.3.len(), spec.1);
         }
-        groups.push(load_group(http, auth, spec, days, None).await?.0);
+        groups.push(load_group(http, auth, spec, w, None).await?.0);
     }
     if progress {
         eprint!("\x1b[K");
@@ -807,14 +980,14 @@ async fn resync_groups(
     http: &reqwest::Client,
     auth: &mut TokenCache,
     specs: &[Spec],
-    days: usize,
+    w: Window,
     prev: &[Group],
 ) -> (Vec<Group>, String) {
     let mut groups = Vec::new();
     let mut notes = Vec::new();
     for (i, spec) in specs.iter().enumerate() {
         let old = prev.get(i);
-        match load_group(http, auth, spec, days, old).await {
+        match load_group(http, auth, spec, w, old).await {
             Ok((g, stale)) => {
                 if !stale.is_empty() {
                     notes.push(format!("{} 조회 실패로 이전 일봉 유지", stale.join(", ")));
@@ -857,7 +1030,7 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
     all.extend(specs.iter().map(|g| g.1.clone()));
     let names = fetch_names(&http, &mut auth, &all).await;
 
-    let mut groups = load_all(&http, &mut auth, &specs, o.days, tty).await?;
+    let mut groups = load_all(&http, &mut auth, &specs, o.window(), tty).await?;
     if once {
         print!("{}", screen(&groups, &names, &o, color));
         return Ok(());
@@ -929,7 +1102,7 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
                 }
             }
             _ = resync.tick() => {
-                let (fresh, note) = resync_groups(&http, &mut auth, &specs, o.days, &groups).await;
+                let (fresh, note) = resync_groups(&http, &mut auth, &specs, o.window(), &groups).await;
                 groups = fresh;
                 rest_status = note;
                 dirty = true;
@@ -1134,6 +1307,7 @@ mod tests {
                     days: 250,
                     short: false,
                     periodic: false,
+                    trail: vec![],
                 },
                 Point {
                     code: "035420".into(),
@@ -1145,6 +1319,7 @@ mod tests {
                     days: 250,
                     short: false,
                     periodic: false,
+                    trail: vec![],
                 },
             ],
             skipped: vec![("123456".into(), "겹치는 거래일 부족".into())],
@@ -1191,6 +1366,7 @@ mod tests {
             market: cs(&m, 0),
             stocks: vec![("005930".into(), cs(&levered(&m, 1.5), 0))],
             errors: vec![],
+            window: Window { days: 59, trail: 0, trail_step: 20 },
         };
         let names = HashMap::new();
         let before = build(&g, &names, None);
@@ -1241,6 +1417,7 @@ mod tests {
             days,
             short: days < 245,
             periodic: days < MIN_ANNUALIZE_DAYS,
+            trail: vec![],
         }
     }
 
@@ -1301,10 +1478,15 @@ mod tests {
     #[test]
     fn failed_symbol_keeps_previous_candles_in_order() {
         let m = market_path(30);
-        let empty =
-            |stocks| Group {
-                label: "해외", mcode: "SPY".into(), rf: 0.04, market: cs(&m, 0), stocks, errors: vec![]
-            };
+        let empty = |stocks| Group {
+            label: "해외",
+            mcode: "SPY".into(),
+            rf: 0.04,
+            market: cs(&m, 0),
+            stocks,
+            errors: vec![],
+            window: Window { days: 29, trail: 0, trail_step: 20 },
+        };
         let prev = empty(vec![("AAPL".into(), cs(&m, 0)), ("ANT".into(), cs(&m[20..], 20))]);
         let not_found = || -> anyhow::Error {
             toss_ticker::ApiError { status: 404, path: "/api/v1/candles".into(), body: "{}".into() }.into()
@@ -1324,5 +1506,60 @@ mod tests {
         assert_eq!(g.errors.len(), 1);
         assert_eq!(g.errors[0].0, "NVDA");
         assert!(g.errors[0].1.contains("404"));
+    }
+
+    #[test]
+    fn trail_uses_same_length_windows_shifted_back() {
+        // 기간 60 + 궤적 3 × 20일 → 121개 봉. 앞 절반은 β 0.5, 뒤 절반은 β 2.0
+        let m = market_path(121);
+        let mut st = vec![50.0];
+        for (i, w) in m.windows(2).enumerate() {
+            let k = if i < 60 { 0.5 } else { 2.0 };
+            let last = *st.last().unwrap();
+            st.push(last * (1.0 + k * (w[1] / w[0] - 1.0)));
+        }
+        let g = Group {
+            label: "국내",
+            mcode: "069500".into(),
+            rf: 0.03,
+            market: cs(&m, 0),
+            stocks: vec![("X".into(), cs(&st, 0))],
+            errors: vec![],
+            window: Window { days: 60, trail: 3, trail_step: 20 },
+        };
+        let s = build(&g, &HashMap::new(), None);
+        assert_eq!(s.days, 60);
+        let p = &s.points[0];
+        assert!((p.beta - 2.0).abs() < 1e-9);
+        assert_eq!(p.trail.len(), 3);
+        // 가장 오래된 궤적(60일 전 끝)은 β 0.5 구간 전체, 이후로 β가 커지며 지금 2.0
+        assert!((p.trail[0].0 - 0.5).abs() < 1e-9);
+        assert!(p.trail[0].0 < p.trail[1].0 && p.trail[1].0 < p.trail[2].0 && p.trail[2].0 < p.beta);
+        assert_eq!(Window { days: 60, trail: 3, trail_step: 20 }.fetch_count(), 121);
+    }
+
+    #[test]
+    fn draws_dim_trail_with_arrow_into_point() {
+        let mut p = pt("NVDA", 1.9, 0.55, 0.14, 250);
+        p.trail = vec![(1.0, -0.10), (1.3, 0.0), (1.6, 0.15)];
+        let s = sml_with(vec![p]);
+        let out = render(&s, 80, 16, false);
+        assert!(out.contains('∘') && out.contains('⋅'));
+        assert!(out.contains('↗'), "{out}");
+        assert!(out.contains("궤적 (과거 위치 → 지금)"));
+        // 궤적이 없으면 범례도 없음
+        let out = render(&sml_with(vec![pt("NVDA", 1.9, 0.55, 0.14, 250)]), 80, 16, false);
+        assert!(!out.contains('∘') && !out.contains("궤적"));
+    }
+
+    #[test]
+    fn trail_options() {
+        let o = args("NVDA -t 6 --trail-step 10").unwrap();
+        assert_eq!(o.window(), Window { days: DEFAULT_DAYS, trail: 6, trail_step: 10 });
+        let o = args("NVDA --no-trail").unwrap();
+        assert_eq!(o.window().trail, 0);
+        assert_eq!(args("NVDA -t 99").unwrap().trail, MAX_TRAIL);
+        assert_eq!(line_cells((0, 0), (3, 2)).last(), Some(&(3, 2)));
+        assert_eq!(arrow(1, -1), '↗');
     }
 }
