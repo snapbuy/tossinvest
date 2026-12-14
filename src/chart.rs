@@ -18,7 +18,7 @@ use tokio_tungstenite::{
     tungstenite::{client::IntoClientRequest, http::HeaderValue, Error as WsError, Message},
     MaybeTlsStream, WebSocketStream,
 };
-use toss_ticker::{is_kr, normalize_code, with_commas, TokenCache, WS_URL};
+use toss_ticker::{is_kr, normalize_code, with_commas, ws_error_is_benign, TokenCache, WS_URL};
 
 use toss_ticker::api_get;
 
@@ -890,6 +890,11 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
                             status = format!("실시간 구독 거부: {} — REST {every}초 갱신만 동작", Value::Array(rej.clone()));
                             dirty = true;
                         }
+                    }
+                    "error" if ws_error_is_benign(&f["error"]) => {
+                        // 없는 종목(404) 등 종목 단위 오류: 연결은 그대로 두고 나머지 종목 체결을 계속 받음
+                        status = format!("웹소켓 오류(연결 유지): {}", f["error"]);
+                        dirty = true;
                     }
                     "error" => {
                         ws = None;

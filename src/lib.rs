@@ -186,7 +186,28 @@ pub fn is_unauthorized(e: &anyhow::Error) -> bool {
     e.downcast_ref::<ApiError>().is_some_and(|a| a.status == 401)
 }
 
+/// 없는 자원(404)으로 실패했는지 — 종목·기간 단위 실패이므로 화면 전체를 멈출 이유가 아니다
+pub fn is_not_found(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<ApiError>().is_some_and(|a| a.status == 404)
+}
+
+/// 웹소켓 `"error"` 프레임(`{"type":"error","error":{...}}`의 `error`)이 종목 단위로 끝나는
+/// 오류인지: 404·not-found(없는 종목 등)와 요청 한도 초과. 이런 오류로는 연결을 끊지 않는다.
+/// 그 밖의 오류(server-shutdown 등)는 다시 연결해야 한다.
+pub fn ws_error_is_benign(err: &Value) -> bool {
+    let code = err["code"].as_str().unwrap_or("").to_ascii_lowercase();
+    let status = err["status"].as_u64().or_else(|| err["code"].as_u64());
+    status == Some(404)
+        || status == Some(429)
+        || code == "404"
+        || code.contains("not-found")
+        || code.contains("not_found")
+        || code.contains("rate-limit")
+}
+
 const MAX_429_RETRIES: u32 = 2;
+/// 게이트웨이가 가끔 내는 일시적 404에 대비해 한 번 더 시도하기 전 쉬는 시간
+const NOT_FOUND_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 /// 429면 기다릴 시간: Retry-After(초, 최대 5초) 또는 1초, 2초
 fn retry_after(resp: &reqwest::Response, attempt: u32) -> Duration {
@@ -198,10 +219,12 @@ fn retry_after(resp: &reqwest::Response, attempt: u32) -> Duration {
     Duration::from_secs(hinted.unwrap_or(1 << attempt).clamp(1, 5))
 }
 
-/// 주어진 토큰으로 GET 한 번 (429는 잠깐 쉬고 최대 2번 더 시도). 성공하면 본문의 `result`.
+/// 주어진 토큰으로 GET 한 번 (429는 잠깐 쉬고 최대 2번 더, 404는 장 시작 직후 등에 일시적으로
+/// 나는 경우가 있어 0.5초 뒤 1번 더 시도). 성공하면 본문의 `result`.
 /// 401은 [`ApiError`]로 돌려주므로 토큰 갱신은 호출하는 쪽([`api_get`], [`fetch_all`])이 맡는다.
 pub async fn api_get_token(http: &reqwest::Client, token: &str, path: &str, query: &[(&str, &str)]) -> Result<Value> {
     let mut attempt = 0;
+    let mut retried_404 = false;
     loop {
         let resp = http
             .get(format!("{API_BASE}{path}"))
@@ -214,6 +237,11 @@ pub async fn api_get_token(http: &reqwest::Client, token: &str, path: &str, quer
         if status == 429 && attempt < MAX_429_RETRIES {
             tokio::time::sleep(retry_after(&resp, attempt)).await;
             attempt += 1;
+            continue;
+        }
+        if status == 404 && !retried_404 {
+            retried_404 = true;
+            tokio::time::sleep(NOT_FOUND_RETRY_DELAY).await;
             continue;
         }
         let body = read_body(resp).await;
@@ -405,6 +433,24 @@ mod api_tests {
         assert!(!is_unauthorized(&anyhow::anyhow!("HTTP 401")));
         // context를 덧붙여도 판별됨
         assert!(is_unauthorized(&api_err(401).context("일봉 조회")));
+    }
+
+    #[test]
+    fn not_found_is_detected() {
+        assert!(is_not_found(&api_err(404)));
+        assert!(!is_not_found(&api_err(401)));
+        assert!(is_not_found(&api_err(404).context("일봉 조회")));
+    }
+
+    #[test]
+    fn benign_ws_errors_keep_connection() {
+        assert!(ws_error_is_benign(&json!({"code": "not-found", "message": "ANT"})));
+        assert!(ws_error_is_benign(&json!({"code": 404})));
+        assert!(ws_error_is_benign(&json!({"status": 404, "code": "x"})));
+        assert!(ws_error_is_benign(&json!({"code": "rate-limit-exceeded"})));
+        assert!(!ws_error_is_benign(&json!({"code": "server-shutdown"})));
+        assert!(!ws_error_is_benign(&json!({"code": "unauthorized"})));
+        assert!(!ws_error_is_benign(&Value::Null));
     }
 
     #[test]
