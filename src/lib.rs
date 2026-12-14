@@ -1,5 +1,7 @@
 //! 토스증권 Open API 공용 코드 (터미널 뷰어 `toss-ticker`와 MCP 서버 `toss-mcp`가 공유)
 
+pub mod hub;
+
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -160,6 +162,10 @@ impl TokenStore {
         }
     }
 
+    pub fn dir(&self) -> &std::path::Path {
+        &self.dir
+    }
+
     fn path(&self, name: &str) -> std::path::PathBuf {
         self.dir.join(name)
     }
@@ -256,6 +262,11 @@ impl TokenCache {
             revoked: None,
             store_warned: false,
         }
+    }
+
+    /// 같은 자격증명·같은 공유 파일을 쓰는 새 캐시 (웹소켓 허브 등 다른 작업용)
+    pub fn fork(&self) -> Self {
+        Self::with_store(self.client_id.clone(), self.client_secret.clone(), self.store.clone())
     }
 
     /// 웹소켓 인증은 handshake 때 1회뿐 → 재연결할 때마다 호출. 유효하면 캐시 재사용.
