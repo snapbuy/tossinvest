@@ -43,6 +43,7 @@ const SERVER_NAME: &str = "toss-invest";
 const SUPPORTED_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_WAIT_SECS: u64 = 5;
 const MAX_WAIT_SECS: u64 = 30;
+const CONNECT_TIMEOUT_SECS: u64 = 10; // 웹소켓 연결 단계 제한 (수신 대기 wait_secs와 별도)
 const MAX_PRICE_SYMBOLS: usize = 200; // GET /api/v1/prices 다건 조회 한도
 const DEFAULT_CANDLES: u64 = 30;
 const DEFAULT_RANKINGS: u64 = 20;
@@ -316,6 +317,36 @@ fn tool_list() -> Value {
 struct Snapshot {
     trade: Option<Value>,
     orderbook: Option<Value>,
+    /// 서버가 거부한 구독 (기다리지 않고 REST로 보충)
+    trade_rejected: bool,
+    orderbook_rejected: bool,
+}
+
+impl Snapshot {
+    /// 웹소켓으로 더 기다릴 데이터가 남았는지
+    fn waiting(&self) -> bool {
+        (self.trade.is_none() && !self.trade_rejected) || (self.orderbook.is_none() && !self.orderbook_rejected)
+    }
+}
+
+/// 거부된 구독 하나를 반영한다. target 예: "trade:kr:005930" → 그 종목의 체결만 거부로 표시.
+/// 종류를 알 수 없으면 체결·호가 둘 다 거부로 본다. 종목은 응답에서 빼지 않는다 (REST로 보충).
+fn apply_rejection(snaps: &mut BTreeMap<String, Snapshot>, target: &str) {
+    let parts: Vec<&str> = target.split(':').collect();
+    let (kind, code) = match parts.as_slice() {
+        [kind, _, code] => (Some(*kind), *code),
+        [.., code] => (None, *code),
+        [] => return,
+    };
+    let Some(s) = snaps.get_mut(&normalize_code(code)) else { return };
+    match kind {
+        Some("trade") => s.trade_rejected = true,
+        Some("orderbook") => s.orderbook_rejected = true,
+        _ => {
+            s.trade_rejected = true;
+            s.orderbook_rejected = true;
+        }
+    }
 }
 
 async fn get_prices(auth: &SharedAuth, args: &Value) -> Result<Value> {
@@ -566,7 +597,10 @@ async fn get_quotes(auth: &SharedAuth, args: &Value) -> Result<Value> {
         let token = token(auth).await?;
         let mut req = WS_URL.into_client_request()?;
         req.headers_mut().insert("Authorization", HeaderValue::from_str(&format!("Bearer {token}"))?);
-        match connect_async(req).await {
+        let conn = tokio::time::timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS), connect_async(req))
+            .await
+            .map_err(|_| anyhow!("웹소켓 연결 시간 초과 ({CONNECT_TIMEOUT_SECS}초)"))?;
+        match conn {
             Ok((s, _)) => {
                 ws = Some(s);
                 break;
@@ -587,7 +621,7 @@ async fn get_quotes(auth: &SharedAuth, args: &Value) -> Result<Value> {
     let deadline = Instant::now() + Duration::from_secs(wait);
 
     // 모든 종목이 체결+호가를 받거나, 거부되거나, 시간이 다 될 때까지 수신
-    while snaps.values().any(|s| s.trade.is_none() || s.orderbook.is_none()) {
+    while snaps.values().any(Snapshot::waiting) {
         let msg = match timeout_at(deadline, ws.next()).await {
             Err(_) => break, // 시간 초과 → 받은 만큼만 반환
             Ok(None) => break,
@@ -614,8 +648,8 @@ async fn get_quotes(auth: &SharedAuth, args: &Value) -> Result<Value> {
             "subscriptions" => {
                 if let Some(rej) = f["rejected"].as_array() {
                     for r in rej {
-                        if let Some(code) = r["target"].as_str().and_then(|t| t.rsplit(':').next()) {
-                            snaps.remove(code);
+                        if let Some(target) = r["target"].as_str() {
+                            apply_rejection(&mut snaps, target);
                         }
                         rejected.push(r.clone());
                     }
@@ -627,7 +661,7 @@ async fn get_quotes(auth: &SharedAuth, args: &Value) -> Result<Value> {
     }
     let _ = ws.close(None).await;
 
-    // ── REST 보충: 대기 시간 안에 실시간 데이터가 안 온 종목 (장 마감·거래 없음 등)
+    // ── REST 보충: 대기 시간 안에 실시간 데이터가 안 왔거나 구독이 거부된 항목만 (장 마감·거래 없음 등)
     let no_trade: Vec<String> = snaps.iter().filter(|(_, s)| s.trade.is_none()).map(|(c, _)| c.clone()).collect();
     let no_book: Vec<String> = snaps.iter().filter(|(_, s)| s.orderbook.is_none()).map(|(c, _)| c.clone()).collect();
     let mut rest_errors: Vec<String> = Vec::new();
@@ -683,7 +717,7 @@ async fn get_quotes(auth: &SharedAuth, args: &Value) -> Result<Value> {
     let mut notes = Vec::new();
     if !no_trade.is_empty() || !no_book.is_empty() {
         notes.push(format!(
-            "{wait}초 안에 실시간 데이터가 오지 않아 REST 스냅샷(source: \"rest\")으로 대체: 체결 [{}], 호가 [{}]. \
+            "실시간 데이터가 {wait}초 안에 오지 않았거나 구독이 거부되어 REST 스냅샷(source: \"rest\")으로 대체: 체결 [{}], 호가 [{}]. \
              장 마감 후면 trade.price는 마지막 가격(종가)",
             no_trade.join(", "),
             no_book.join(", ")
@@ -887,5 +921,37 @@ mod tests {
         assert_eq!(k["profitLoss"]["amount"], "1,200,000");
         assert_eq!(k["profitLoss"]["rate"], "1234.5");
         assert_eq!(h["items"][1]["lastPrice"], "1320.5");
+    }
+
+    fn snaps(codes: &[&str]) -> BTreeMap<String, Snapshot> {
+        codes.iter().map(|c| (c.to_string(), Snapshot::default())).collect()
+    }
+
+    #[test]
+    fn rejection_marks_only_that_kind_and_keeps_the_symbol() {
+        let mut m = snaps(&["005930", "AAPL"]);
+        apply_rejection(&mut m, "orderbook:us:AAPL");
+        let a = &m["AAPL"];
+        assert!(a.orderbook_rejected && !a.trade_rejected);
+        assert!(a.waiting(), "체결은 아직 기다려야 함");
+        // 체결이 오면 호가는 거부됐으니 더 기다리지 않음
+        m.get_mut("AAPL").unwrap().trade = Some(json!({"price": "1"}));
+        assert!(!m["AAPL"].waiting());
+        // 다른 종목은 그대로
+        assert!(!m["005930"].trade_rejected && !m["005930"].orderbook_rejected);
+        assert_eq!(m.len(), 2);
+    }
+
+    #[test]
+    fn rejection_without_kind_marks_both_and_unknown_codes_are_ignored() {
+        let mut m = snaps(&["005930", "TSLA"]);
+        apply_rejection(&mut m, "005930");
+        assert!(m["005930"].trade_rejected && m["005930"].orderbook_rejected);
+        assert!(!m["005930"].waiting());
+        apply_rejection(&mut m, "trade:us:tsla"); // 소문자도 정규화
+        assert!(m["TSLA"].trade_rejected);
+        apply_rejection(&mut m, "trade:us:NVDA"); // 요청하지 않은 종목
+        apply_rejection(&mut m, "");
+        assert_eq!(m.len(), 2);
     }
 }
