@@ -167,16 +167,15 @@ fn change_rate(q: &Quote) -> Option<f64> {
     (b != 0.0).then(|| (p - b) / b * 100.0)
 }
 
-/// 호가 제목 줄: 상승이면 종목명(코드)를 굵은 빨강, 하락이면 파랑, 옆에 등락률(+1.23% / -0.85%)
+/// 호가 제목 줄: 종목명(코드)는 기본색, 옆에 등락률을 굵게 (상승 빨강 +1.23% / 하락 파랑 -0.85%)
 fn orderbook_header(code: &str, q: &Quote) -> String {
     const UP: &str = "\x1b[1;31m"; // 굵은 빨강
-    const RED: &str = "\x1b[31m";
-    const BLUE: &str = "\x1b[34m";
+    const DOWN: &str = "\x1b[1;34m"; // 굵은 파랑
     const RST: &str = "\x1b[0m";
     let title = orderbook_title(code, q);
     match change_rate(q) {
-        Some(r) if r > 0.0 => format!("[{UP}{title}{RST} {RED}+{r:.2}%{RST} 호가]"),
-        Some(r) if r < 0.0 => format!("[{BLUE}{title}{RST} {BLUE}{r:.2}%{RST} 호가]"),
+        Some(r) if r > 0.0 => format!("[{title} {UP}+{r:.2}%{RST} 호가]"),
+        Some(r) if r < 0.0 => format!("[{title} {DOWN}{r:.2}%{RST} 호가]"),
         Some(_) => format!("[{title} 0.00% 호가]"),
         None => format!("[{title} 호가]"),
     }
@@ -539,11 +538,11 @@ mod tests {
         let q = |price: &str| Quote { name: "삼성전자".into(), price: price.into(), base: Some(70000.0), ..Default::default() };
         assert_eq!(
             orderbook_header("005930", &q("71400")),
-            "[\x1b[1;31m삼성전자(005930)\x1b[0m \x1b[31m+2.00%\x1b[0m 호가]"
+            "[삼성전자(005930) \x1b[1;31m+2.00%\x1b[0m 호가]"
         );
         assert_eq!(
             orderbook_header("005930", &q("69300")),
-            "[\x1b[34m삼성전자(005930)\x1b[0m \x1b[34m-1.00%\x1b[0m 호가]"
+            "[삼성전자(005930) \x1b[1;34m-1.00%\x1b[0m 호가]"
         );
         assert_eq!(orderbook_header("005930", &q("70000")), "[삼성전자(005930) 0.00% 호가]");
         // 전일종가를 모르면 지금처럼 제목만
