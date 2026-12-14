@@ -55,6 +55,7 @@ struct Quote {
     ts: String,
     currency: String,
     ticks: u64,
+    name: String, // 종목명 (조회 실패 시 빈 문자열 → 코드만 표시)
     asks: Vec<(String, String)>,
     bids: Vec<(String, String)>,
 }
@@ -121,6 +122,12 @@ fn won(code: &str, q: &Quote, price: &str) -> String {
     }
 }
 
+/// 호가 제목: "삼성전자(005930)", 종목명을 모르면 코드만
+fn orderbook_title(code: &str, q: &Quote) -> String {
+    let name = q.name.trim();
+    if name.is_empty() { code.to_string() } else { format!("{name}({code})") }
+}
+
 fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
     const RED: &str = "\x1b[31m"; // 한국식: 상승 빨강
     const BLUE: &str = "\x1b[34m"; // 하락 파랑
@@ -159,7 +166,7 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
         if q.asks.is_empty() && q.bids.is_empty() {
             continue;
         }
-        out += &format!("\n[{code} 호가]\n");
+        out += &format!("\n[{} 호가]\n", orderbook_title(code, q));
         for (p, v) in q.asks.iter().take(5).rev() {
             out += &format!("  {BLUE}매도 {:>12} {:>10}{RST}\n", won(code, q, p), v);
         }
@@ -175,6 +182,13 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
 async fn seed_quotes(auth: &mut TokenCache, codes: &[String], quotes: &mut BTreeMap<String, Quote>) {
     let Ok(http) = reqwest::Client::builder().timeout(Duration::from_secs(10)).build() else { return };
     let joined = codes.join(",");
+    // 종목명 (호가 제목용). 실패하면 코드만 표시
+    if let Ok(list) = rank::api_get(&http, auth, "/api/v1/stocks", &[("symbols", &joined)]).await {
+        for item in list.as_array().into_iter().flatten() {
+            let (Some(sym), Some(name)) = (item["symbol"].as_str(), item["name"].as_str()) else { continue };
+            quotes.entry(normalize_code(sym)).or_default().name = name.to_string();
+        }
+    }
     if let Ok(list) = rank::api_get(&http, auth, "/api/v1/prices", &[("symbols", &joined)]).await {
         for item in list.as_array().into_iter().flatten() {
             let (Some(sym), Some(price)) = (item["symbol"].as_str(), item["lastPrice"].as_str()) else { continue };
@@ -383,5 +397,23 @@ async fn main() -> Result<()> {
     tokio::select! {
         r = work => r,
         _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orderbook_title_uses_name_when_known() {
+        let q = Quote { name: "삼성전자".into(), ..Default::default() };
+        assert_eq!(orderbook_title("005930", &q), "삼성전자(005930)");
+        let q = Quote { name: "Apple".into(), ..Default::default() };
+        assert_eq!(orderbook_title("AAPL", &q), "Apple(AAPL)");
+    }
+
+    #[test]
+    fn orderbook_title_falls_back_to_code() {
+        assert_eq!(orderbook_title("005930", &Quote::default()), "005930");
     }
 }
