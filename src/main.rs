@@ -161,6 +161,61 @@ fn orderbook_title(code: &str, q: &Quote) -> String {
     if name.is_empty() { code.to_string() } else { format!("{name}({code})") }
 }
 
+/// 시세 표의 종목 칸: 호가 제목과 같은 종목명(종목코드). 긴 종목명은 잘라서 표가 너무 넓어지지 않게
+const TABLE_NAME_COLS: usize = 20;
+fn table_label(code: &str, q: &Quote) -> String {
+    let name = q.name.trim();
+    if name.is_empty() {
+        code.to_string()
+    } else {
+        format!("{}({code})", watch::clip(name, TABLE_NAME_COLS))
+    }
+}
+
+/// 시세 표 현재가를 (정수부, 소수부) 로 나눈다. 정수부는 천 단위 쉼표, 소수부는 "."부터.
+/// 원화는 소수 없음(소수부 빈 문자열), 외화는 최소 소수 둘째 자리까지 ("128" → "128" + ".00")
+fn price_parts(code: &str, q: &Quote) -> (String, String) {
+    let p = q.price.trim();
+    if p.is_empty() {
+        return ("-".to_string(), String::new());
+    }
+    let krw = if q.currency.is_empty() { is_kr(code) } else { q.currency == "KRW" };
+    let (int, frac) = p.split_once('.').unwrap_or((p, ""));
+    let int = with_commas(int).unwrap_or_else(|| int.to_string());
+    let frac = if krw && frac.trim_end_matches('0').is_empty() {
+        String::new()
+    } else if frac.len() < 2 && !krw {
+        format!(".{frac:0<2}")
+    } else {
+        format!(".{frac}")
+    };
+    (int, frac)
+}
+
+/// 시세 표 등락률 칸: +2.00% / -1.00% / 0.00%, 전일종가를 모르면 "-"
+fn rate_text(q: &Quote) -> String {
+    match change_rate(q) {
+        Some(r) if r > 0.0 => format!("+{r:.2}%"),
+        Some(r) if r < 0.0 => format!("{r:.2}%"),
+        Some(_) => "0.00%".to_string(),
+        None => "-".to_string(),
+    }
+}
+
+/// 시세 표 제목줄. 한글은 2칸이라 `{:>14}` 같은 문자 수 기준 정렬을 쓰면 본문과 어긋나므로
+/// 본문과 같은 칸 폭(종목 name_cols, 현재가 12+1+화살표 1, 등락률 10, 체결량 10, 2칸, 체결시각 30, 틱수 8 = name_cols + 74)을 화면 폭으로 맞춘다
+fn table_header(name_cols: usize) -> String {
+    format!(
+        "{}{}{}{}  {}{}\n",
+        watch::left("종목", name_cols),
+        watch::right("현재가", 14),
+        watch::right("등락률", 10),
+        watch::right("체결량", 10),
+        watch::left("체결시각", 30),
+        watch::right("틱수", 8),
+    )
+}
+
 /// 전일종가 대비 등락률(%). 현재가나 전일종가를 모르면 None
 fn change_rate(q: &Quote) -> Option<f64> {
     let (p, b) = (q.price.parse::<f64>().ok()?, q.base?);
@@ -181,11 +236,16 @@ fn orderbook_header(code: &str, q: &Quote) -> String {
     const RST: &str = "\x1b[0m";
     let title = orderbook_title(code, q);
     let c = change_color(q);
-    match change_rate(q) {
+    let head = match change_rate(q) {
         Some(r) if r > 0.0 => format!("[{title} {c}+{r:.2}%{RST} 호가]"),
         Some(r) if r < 0.0 => format!("[{title} {c}{r:.2}%{RST} 호가]"),
         Some(_) => format!("[{title} 0.00% 호가]"),
         None => format!("[{title} 호가]"),
+    };
+    // 마지막 체결의 체결량 (실시간 체결이 올 때마다 갱신, 아직 없으면 생략)
+    match q.volume.trim() {
+        "" => head,
+        v => format!("{head}  체결량 {}", with_commas(v).unwrap_or_else(|| v.to_string())),
     }
 }
 
@@ -197,14 +257,17 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
 
     let mut out = String::from("\x1b[2J\x1b[H");
     out += &format!("토스증권 실시간 시세  {DIM}[{status}]  Ctrl+C 종료{RST}\n\n");
-    out += &format!(
-        "{:<10}{:>14}{:>10}  {:<30}{:>8}\n",
-        "종목", "현재가", "체결량", "체결시각", "틱수"
-    );
-    out += &"-".repeat(76);
+    // 종목 칸: 종목명(종목코드). 한글은 2칸이라 화면 폭 기준으로 맞춘다
+    let labels: Vec<String> = quotes.iter().map(|(code, q)| table_label(code, q)).collect();
+    let name_cols = labels.iter().map(|l| watch::width(l)).max().unwrap_or(0).max(8) + 2;
+    out += &table_header(name_cols);
+    out += &"-".repeat(name_cols + 74);
     out += "\n";
 
-    for (code, q) in quotes {
+    // 현재가: 외화는 소수점(.) 위치를 종목끼리 맞추고, 원화는 예전처럼 오른쪽 정렬
+    let prices: Vec<(String, String)> = quotes.iter().map(|(code, q)| price_parts(code, q)).collect();
+    let frac_cols = prices.iter().map(|(_, f)| f.len()).max().unwrap_or(0);
+    for (((_, q), label), (int, frac)) in quotes.iter().zip(&labels).zip(&prices) {
         let color = match q.dir {
             1 => RED,
             -1 => BLUE,
@@ -215,10 +278,21 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
             -1 => "▼",
             _ => " ",
         };
-        let price = if q.price.is_empty() { "-".to_string() } else { won(code, q, &q.price) };
+        // 원화(소수 없음)는 예전처럼 칸 끝에 오른쪽 정렬, 외화는 소수점 위치를 서로 맞춤
+        let price = if frac.is_empty() {
+            format!("{int:>12}")
+        } else {
+            format!("{int:>w$}{frac:<frac_cols$}", w = 12usize.saturating_sub(frac_cols))
+        };
+        // 종목명(종목코드): 전일종가 대비 상승 빨강 / 하락 파랑
+        let name_color = match change_rate(q) {
+            Some(r) if r > 0.0 => RED,
+            Some(r) if r < 0.0 => BLUE,
+            _ => "",
+        };
         out += &format!(
-            "{:<10}{color}{:>12} {arrow}{RST}{:>10}  {:<30}{:>8}\n",
-            code, price, q.volume, q.ts, q.ticks
+            "{name_color}{}{RST}{color}{:>12} {arrow}{RST}{name_color}{:>10}{RST}{:>10}  {:<30}{:>8}\n",
+            watch::left(label, name_cols), price, rate_text(q), q.volume, q.ts, q.ticks
         );
     }
 
@@ -566,6 +640,65 @@ mod tests {
         assert_eq!(change_color(&q("69300")), "\x1b[1;34m");
         assert_eq!(change_color(&q("70000")), "");
         assert_eq!(change_color(&Quote { price: "1".into(), ..Default::default() }), "");
+    }
+
+    #[test]
+    fn header_shows_last_trade_volume() {
+        let mut quotes = BTreeMap::new();
+        quotes.insert("005930".to_string(), Quote { name: "삼성전자".into(), ..Default::default() });
+        assert_eq!(orderbook_header("005930", &quotes["005930"]), "[삼성전자(005930) 호가]");
+        apply_message(&mut quotes, "trade:kr:005930", &serde_json::json!({"price": "71400", "volume": "1234"}));
+        assert_eq!(orderbook_header("005930", &quotes["005930"]), "[삼성전자(005930) 호가]  체결량 1,234");
+        apply_message(&mut quotes, "trade:kr:005930", &serde_json::json!({"price": "71500", "volume": "7"}));
+        assert_eq!(orderbook_header("005930", &quotes["005930"]), "[삼성전자(005930) 호가]  체결량 7");
+    }
+
+    #[test]
+    fn table_label_shows_name_and_code() {
+        let q = |n: &str| Quote { name: n.into(), ..Default::default() };
+        assert_eq!(table_label("005930", &q("삼성전자")), "삼성전자(005930)");
+        assert_eq!(table_label("AAPL", &q("Apple")), "Apple(AAPL)");
+        assert_eq!(table_label("005930", &Quote::default()), "005930");
+        // 아주 긴 이름은 잘림
+        let long = table_label("ABCD", &q("Very Long Company Name Holdings Inc"));
+        assert!(long.ends_with("…(ABCD)"), "{long}");
+        assert!(watch::width(&long) <= TABLE_NAME_COLS + 1 + "(ABCD)".len()); // …는 2칸으로 셈
+    }
+
+    #[test]
+    fn table_header_matches_row_columns() {
+        // 각 제목의 끝(오른쪽 정렬)·시작(왼쪽 정렬) 화면 위치가 본문 칸과 같아야 한다
+        let h = table_header(18);
+        let h = h.trim_end_matches('\n');
+        let end_of = |label: &str| watch::width(&h[..h.find(label).unwrap() + label.len()]);
+        let start_of = |label: &str| watch::width(&h[..h.find(label).unwrap()]);
+        assert_eq!(end_of("현재가"), 18 + 14);
+        assert_eq!(end_of("등락률"), 18 + 14 + 10);
+        assert_eq!(end_of("체결량"), 18 + 14 + 10 + 10);
+        assert_eq!(start_of("체결시각"), 18 + 14 + 10 + 10 + 2);
+        assert_eq!(end_of("틱수"), 18 + 14 + 10 + 10 + 2 + 30 + 8);
+        assert_eq!(watch::width(h), 18 + 74);
+    }
+
+    #[test]
+    fn price_parts_align_decimal_point() {
+        let q = |p: &str, cur: &str| Quote { price: p.into(), currency: cur.into(), ..Default::default() };
+        assert_eq!(price_parts("AAPL", &q("339.46", "USD")), ("339".into(), ".46".into()));
+        assert_eq!(price_parts("NVDA", &q("128", "USD")), ("128".into(), ".00".into()));
+        assert_eq!(price_parts("NVDA", &q("128.5", "")), ("128".into(), ".50".into()));
+        assert_eq!(price_parts("BRK.A", &q("712345.12", "USD")), ("712,345".into(), ".12".into()));
+        assert_eq!(price_parts("005930", &q("175200", "")), ("175,200".into(), "".into()));
+        assert_eq!(price_parts("005930", &q("175200.00", "KRW")), ("175,200".into(), "".into()));
+        assert_eq!(price_parts("005930", &Quote::default()), ("-".into(), "".into()));
+    }
+
+    #[test]
+    fn rate_text_signs() {
+        let q = |price: &str| Quote { price: price.into(), base: Some(70000.0), ..Default::default() };
+        assert_eq!(rate_text(&q("71400")), "+2.00%");
+        assert_eq!(rate_text(&q("69300")), "-1.00%");
+        assert_eq!(rate_text(&q("70000")), "0.00%");
+        assert_eq!(rate_text(&Quote { price: "1".into(), ..Default::default() }), "-");
     }
 
     #[test]
