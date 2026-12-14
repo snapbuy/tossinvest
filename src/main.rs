@@ -211,17 +211,20 @@ fn rate_text(q: &Quote) -> String {
     }
 }
 
-/// 체결시각 칸 폭: "2026-12-15T01:13:23"(19) + 여백
-const TS_COLS: usize = 21;
+/// 체결시각 칸 폭: "12-15 01:13:23"(14) + 여백
+const TS_COLS: usize = 16;
 
-/// 체결시각에서 소수 초와 시간대(".000+09:00")를 뺀다: "2026-12-15T01:13:23.000+09:00" → "2026-12-15T01:13:23".
-/// ISO 형식이 아니면(예: "2026-12-11 종가") 그대로
-fn short_ts(ts: &str) -> &str {
+/// 체결시각을 짧게: 연도·소수 초·시간대를 빼고 T는 공백으로.
+/// "2026-12-15T01:13:23.000+09:00" → "12-15 01:13:23", "2026-12-11 종가" → "12-11 종가". 그 밖의 형식은 그대로
+fn short_ts(ts: &str) -> String {
     let b = ts.as_bytes();
-    if b.len() >= 19 && b[10] == b'T' && b[13] == b':' && b[16] == b':' {
-        &ts[..19]
+    let has_date = b.len() >= 10 && b[4] == b'-' && b[7] == b'-';
+    if has_date && b.len() >= 19 && b[10] == b'T' && b[13] == b':' && b[16] == b':' {
+        format!("{} {}", &ts[5..10], &ts[11..19])
+    } else if has_date && ts[..4].bytes().all(|c| c.is_ascii_digit()) {
+        ts[5..].to_string()
     } else {
-        ts
+        ts.to_string()
     }
 }
 
@@ -356,14 +359,13 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
             _ => "",
         };
         out += &format!(
-            "{name_color}{}{RST}{color}{:>12} {arrow}{RST}{name_color}{:>10}{RST}{color}{:>10}{RST}  {:<ts_w$}{:>8}\n",
+            "{name_color}{}{RST}{color}{:>12} {arrow}{RST}{name_color}{:>10}{RST}{color}{:>10}{RST}  {}{:>8}\n",
             watch::left(label, name_cols),
             price,
             rate_text(q),
             q.volume,
-            short_ts(&q.ts),
+            watch::left(&short_ts(&q.ts), TS_COLS), // "12-11 종가"처럼 한글이 섞여도 화면 폭으로 맞춤
             q.ticks,
-            ts_w = TS_COLS
         );
     }
 
@@ -897,9 +899,9 @@ mod tests {
 
     #[test]
     fn short_ts_drops_millis_and_zone() {
-        assert_eq!(short_ts("2026-12-15T01:13:23.000+09:00"), "2026-12-15T01:13:23");
-        assert_eq!(short_ts("2026-12-15T01:13:23+09:00"), "2026-12-15T01:13:23");
-        assert_eq!(short_ts("2026-12-11 종가"), "2026-12-11 종가");
+        assert_eq!(short_ts("2026-12-15T01:13:23.000+09:00"), "12-15 01:13:23");
+        assert_eq!(short_ts("2026-12-15T01:13:23+09:00"), "12-15 01:13:23");
+        assert_eq!(short_ts("2026-12-11 종가"), "12-11 종가");
         assert_eq!(short_ts(""), "");
     }
 
