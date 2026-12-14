@@ -35,7 +35,7 @@ const PAGE: usize = 200;
 const FETCH_CONCURRENCY: usize = 8;
 const MAX_DAYS: usize = 1000;
 const MIN_DAYS: usize = 30;
-const MIN_PAIRS: usize = 20; // 수익률 쌍이 이보다 적으면 베타를 믿기 어려워 제외
+const MIN_PAIRS: usize = 10; // 수익률 쌍이 이보다 적으면 베타를 믿기 어려워 제외 (갓 상장한 종목도 2주쯤이면 표시)
 const TRADING_DAYS: f64 = 252.0;
 const FRAME_MS: u64 = 250; // 체결이 몰려도 화면은 초당 4번까지만
 const PING_SECS: u64 = 60;
@@ -340,7 +340,10 @@ pub fn render(s: &Sml, width: usize, height: usize, color: bool) -> String {
     let bmax = s.points.iter().map(|p| p.beta).fold(1.5_f64, f64::max) * 1.08;
     let bmin = s.points.iter().map(|p| p.beta).fold(0.0_f64, f64::min);
     let bmin = if bmin < 0.0 { bmin * 1.08 } else { 0.0 };
-    let mut ys: Vec<f64> = s.points.iter().map(|p| p.ret).collect();
+    // 상장 직후 종목은 짧은 기간을 연율화해 값이 극단적일 수 있어, 전체 기간 종목이 있으면 그 범위로 축을 잡고
+    // 벗어난 점은 위/아래 끝에 붙여 그린다 (표에는 실제 값)
+    let full = s.points.iter().any(|p| !p.short);
+    let mut ys: Vec<f64> = s.points.iter().filter(|p| !full || !p.short).map(|p| p.ret).collect();
     ys.extend([s.rf, s.rm, s.expected(bmin), s.expected(bmax), 0.0]);
     let (mut ylo, mut yhi) = ys.iter().fold((f64::MAX, f64::MIN), |(a, z), &y| (a.min(y), z.max(y)));
     let pad = ((yhi - ylo) * 0.06).max(0.01);
@@ -491,14 +494,27 @@ pub fn render(s: &Sml, width: usize, height: usize, color: bool) -> String {
             pctf(p.ret),
             pctf(exp),
             pctf(alpha),
-            if p.short { format!(" {d}*{}거래일{r}", p.days) } else { String::new() },
+            if p.short {
+                let off = if p.ret > yhi {
+                    " · 그래프 위쪽 밖"
+                } else if p.ret < ylo {
+                    " · 그래프 아래쪽 밖"
+                } else {
+                    ""
+                };
+                format!(" {d}*{}거래일{off}{r}", p.days)
+            } else {
+                String::new()
+            },
         );
     }
     for (code, why) in &s.skipped {
         out += &format!("{d}   {code:<10}제외: {why}{r}\n");
     }
     if s.points.iter().any(|p| p.short) {
-        out += &format!("{d}* 시장보다 짧은 기간(상장 후 등)으로 계산 — 같은 SML과 비교 시 주의{r}\n");
+        out += &format!(
+            "{d}* 시장보다 짧은 기간(상장 후 등)으로 계산 — 짧은 기간을 연율화해 값이 과장되고 β도 불안정하니 비교 시 주의{r}\n"
+        );
     }
     out
 }
@@ -1088,5 +1104,43 @@ mod tests {
         );
         assert_eq!(parse_trade("orderbook:kr:005930", &d), None);
         assert_eq!(parse_trade("trade:us:aapl", &d).map(|t| t.0), Some("AAPL".into()));
+    }
+
+    #[test]
+    fn new_listing_outlier_does_not_squash_axis() {
+        let mk = |c: &str, b: f64, r: f64, days: usize, short: bool| Point {
+            code: c.into(),
+            name: String::new(),
+            beta: b,
+            r2: 0.5,
+            ret: r,
+            days,
+            short,
+        };
+        let s = Sml {
+            title: "증권시장선 · 해외".into(),
+            market: "SPY".into(),
+            rf: 0.043,
+            rm: 0.14,
+            rm_given: false,
+            period: ("2025-12-10".into(), "2026-12-12".into()),
+            days: 250,
+            points: vec![mk("NVDA", 1.9, 0.55, 250, false), mk("ANT", 1.4, 25.0, 16, true)],
+            skipped: vec![],
+        };
+        let out = render(&s, 80, 14, false);
+        // 축은 NVDA 범위(수십 %)로 잡히고 ANT(+2500%)는 위쪽 끝에 붙어 표에 표시
+        assert!(!out.contains("2500%  ┤") && !out.contains("1000%"));
+        assert!(out.contains("+2500.0%"));
+        assert!(out.contains("*16거래일 · 그래프 위쪽 밖"));
+        assert!(out.contains('2'));
+    }
+
+    #[test]
+    fn ten_overlapping_days_is_enough() {
+        let m = market_path(120);
+        let p = point("ANT", "", &cs(&levered(&m[109..], 1.2), 109), &cs(&m, 0)).unwrap();
+        assert_eq!(p.days, 10);
+        assert!(p.short);
     }
 }
