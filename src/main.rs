@@ -161,6 +161,17 @@ fn orderbook_title(code: &str, q: &Quote) -> String {
     if name.is_empty() { code.to_string() } else { format!("{name}({code})") }
 }
 
+/// 시세 표의 종목 칸: 호가 제목과 같은 종목명(종목코드). 긴 종목명은 잘라서 표가 너무 넓어지지 않게
+const TABLE_NAME_COLS: usize = 20;
+fn table_label(code: &str, q: &Quote) -> String {
+    let name = q.name.trim();
+    if name.is_empty() {
+        code.to_string()
+    } else {
+        format!("{}({code})", watch::clip(name, TABLE_NAME_COLS))
+    }
+}
+
 /// 전일종가 대비 등락률(%). 현재가나 전일종가를 모르면 None
 fn change_rate(q: &Quote) -> Option<f64> {
     let (p, b) = (q.price.parse::<f64>().ok()?, q.base?);
@@ -202,14 +213,17 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
 
     let mut out = String::from("\x1b[2J\x1b[H");
     out += &format!("토스증권 실시간 시세  {DIM}[{status}]  Ctrl+C 종료{RST}\n\n");
+    // 종목 칸: 종목명(종목코드). 한글은 2칸이라 화면 폭 기준으로 맞춘다
+    let labels: Vec<String> = quotes.iter().map(|(code, q)| table_label(code, q)).collect();
+    let name_cols = labels.iter().map(|l| watch::width(l)).max().unwrap_or(0).max(8) + 2;
     out += &format!(
-        "{:<10}{:>14}{:>10}  {:<30}{:>8}\n",
-        "종목", "현재가", "체결량", "체결시각", "틱수"
+        "{}{:>14}{:>10}  {:<30}{:>8}\n",
+        watch::left("종목", name_cols), "현재가", "체결량", "체결시각", "틱수"
     );
-    out += &"-".repeat(76);
+    out += &"-".repeat(name_cols + 66);
     out += "\n";
 
-    for (code, q) in quotes {
+    for ((code, q), label) in quotes.iter().zip(&labels) {
         let color = match q.dir {
             1 => RED,
             -1 => BLUE,
@@ -222,8 +236,8 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
         };
         let price = if q.price.is_empty() { "-".to_string() } else { won(code, q, &q.price) };
         out += &format!(
-            "{:<10}{color}{:>12} {arrow}{RST}{:>10}  {:<30}{:>8}\n",
-            code, price, q.volume, q.ts, q.ticks
+            "{}{color}{:>12} {arrow}{RST}{:>10}  {:<30}{:>8}\n",
+            watch::left(label, name_cols), price, q.volume, q.ts, q.ticks
         );
     }
 
@@ -582,6 +596,18 @@ mod tests {
         assert_eq!(orderbook_header("005930", &quotes["005930"]), "[삼성전자(005930) 호가]  체결량 1,234");
         apply_message(&mut quotes, "trade:kr:005930", &serde_json::json!({"price": "71500", "volume": "7"}));
         assert_eq!(orderbook_header("005930", &quotes["005930"]), "[삼성전자(005930) 호가]  체결량 7");
+    }
+
+    #[test]
+    fn table_label_shows_name_and_code() {
+        let q = |n: &str| Quote { name: n.into(), ..Default::default() };
+        assert_eq!(table_label("005930", &q("삼성전자")), "삼성전자(005930)");
+        assert_eq!(table_label("AAPL", &q("Apple")), "Apple(AAPL)");
+        assert_eq!(table_label("005930", &Quote::default()), "005930");
+        // 아주 긴 이름은 잘림
+        let long = table_label("ABCD", &q("Very Long Company Name Holdings Inc"));
+        assert!(long.ends_with("…(ABCD)"), "{long}");
+        assert!(watch::width(&long) <= TABLE_NAME_COLS + 1 + "(ABCD)".len()); // …는 2칸으로 셈
     }
 
     #[test]

@@ -318,17 +318,17 @@ pub fn sort_rows(rows: &mut [Row], sort: &Sort) {
 }
 
 /// 한글은 터미널에서 2칸
-fn width(s: &str) -> usize {
+pub(crate) fn width(s: &str) -> usize {
     s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
 }
 fn right(s: &str, n: usize) -> String {
     format!("{}{s}", " ".repeat(n.saturating_sub(width(s))))
 }
-fn left(s: &str, n: usize) -> String {
+pub(crate) fn left(s: &str, n: usize) -> String {
     format!("{s}{}", " ".repeat(n.saturating_sub(width(s))))
 }
 /// 폭을 넘는 이름은 자름
-fn clip(s: &str, n: usize) -> String {
+pub(crate) fn clip(s: &str, n: usize) -> String {
     if width(s) <= n {
         return s.to_string();
     }
