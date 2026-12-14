@@ -23,8 +23,8 @@ use serde_json::Value;
 use tokio::time::interval;
 use tokio_tungstenite::tungstenite::Message;
 use toss_ticker::{
-    api_get, api_get_token, fetch_all, is_kr, is_not_found, is_unauthorized, normalize_code, ws_error_is_benign,
-    TokenCache, MAX_SUBS_PER_CONN,
+    api_get, api_get_token, fetch_all, is_kr, is_not_found, is_unauthorized, normalize_code, ws_error_is_auth,
+    ws_error_is_benign, TokenCache, MAX_SUBS_PER_CONN,
 };
 
 use crate::{
@@ -936,6 +936,14 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
                     "error" if ws_error_is_benign(&v["error"]) => {
                         // 없는 종목(404) 등 종목 단위 오류: 연결은 그대로 두고 나머지 종목 체결을 계속 받음
                         status = format!("웹소켓 오류(연결 유지): {}", v["error"]);
+                        dirty = true;
+                    }
+                    "error" if ws_error_is_auth(&v["error"]) => {
+                        // 다른 프로그램이 토큰을 새로 받아 이 토큰이 끊김 → 공유 토큰 파일을 다시 읽어 곧바로 재연결
+                        auth.invalidate();
+                        ws = None;
+                        status = "토큰이 무효가 됨 (다른 프로그램이 재발급) — 공유 토큰으로 재연결".to_string();
+                        retry_at = Instant::now() + Duration::from_secs(1);
                         dirty = true;
                     }
                     "error" => {

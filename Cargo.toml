@@ -2,6 +2,7 @@
 name = "toss-ticker"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.89" # std::fs::File::lock (토큰 공유 파일 잠금)
 default-run = "toss-ticker"
 
 [dependencies]

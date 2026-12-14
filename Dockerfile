@@ -37,7 +37,8 @@ COPY --from=builder /out/ /usr/local/bin/
 
 ENV LANG=C.UTF-8 \
     TERM=xterm-256color \
-    TOSS_WATCHLIST_FILE=/data/watchlist
+    TOSS_WATCHLIST_FILE=/data/watchlist \
+    TOSS_TOKEN_DIR=/data/token
 
 USER toss
 WORKDIR /home/toss

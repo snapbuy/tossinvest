@@ -655,6 +655,14 @@ async fn get_quotes(auth: &SharedAuth, args: &Value) -> Result<Value> {
                     }
                 }
             }
+            "error" if toss_ticker::ws_error_is_auth(&f["error"]) => {
+                // 다른 프로그램이 토큰을 새로 받아 끊김 → 다음 호출은 공유 토큰 파일을 다시 읽음
+                invalidate(auth).await;
+                bail!(
+                    "토큰이 무효가 됨 (다른 프로그램이 재발급). 다시 호출하면 공유 토큰으로 연결합니다: {}",
+                    f["error"]
+                );
+            }
             "error" => bail!("서버 에러: {}", f["error"]),
             _ => {} // pong 등
         }
