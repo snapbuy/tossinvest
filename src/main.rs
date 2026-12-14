@@ -192,13 +192,24 @@ fn price_parts(code: &str, q: &Quote) -> (String, String) {
     (int, frac)
 }
 
+/// 시세 표 등락률 칸: +2.00% / -1.00% / 0.00%, 전일종가를 모르면 "-"
+fn rate_text(q: &Quote) -> String {
+    match change_rate(q) {
+        Some(r) if r > 0.0 => format!("+{r:.2}%"),
+        Some(r) if r < 0.0 => format!("{r:.2}%"),
+        Some(_) => "0.00%".to_string(),
+        None => "-".to_string(),
+    }
+}
+
 /// 시세 표 제목줄. 한글은 2칸이라 `{:>14}` 같은 문자 수 기준 정렬을 쓰면 본문과 어긋나므로
-/// 본문과 같은 칸 폭(종목 name_cols, 현재가 12+1+화살표 1, 체결량 10, 2칸, 체결시각 30, 틱수 8)을 화면 폭으로 맞춘다
+/// 본문과 같은 칸 폭(종목 name_cols, 현재가 12+1+화살표 1, 등락률 10, 체결량 10, 2칸, 체결시각 30, 틱수 8 = name_cols + 74)을 화면 폭으로 맞춘다
 fn table_header(name_cols: usize) -> String {
     format!(
-        "{}{}{}  {}{}\n",
+        "{}{}{}{}  {}{}\n",
         watch::left("종목", name_cols),
         watch::right("현재가", 14),
+        watch::right("등락률", 10),
         watch::right("체결량", 10),
         watch::left("체결시각", 30),
         watch::right("틱수", 8),
@@ -250,7 +261,7 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
     let labels: Vec<String> = quotes.iter().map(|(code, q)| table_label(code, q)).collect();
     let name_cols = labels.iter().map(|l| watch::width(l)).max().unwrap_or(0).max(8) + 2;
     out += &table_header(name_cols);
-    out += &"-".repeat(name_cols + 64);
+    out += &"-".repeat(name_cols + 74);
     out += "\n";
 
     // 현재가: 외화는 소수점(.) 위치를 종목끼리 맞추고, 원화는 예전처럼 오른쪽 정렬
@@ -280,8 +291,8 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
             _ => "",
         };
         out += &format!(
-            "{name_color}{}{RST}{color}{:>12} {arrow}{RST}{:>10}  {:<30}{:>8}\n",
-            watch::left(label, name_cols), price, q.volume, q.ts, q.ticks
+            "{name_color}{}{RST}{color}{:>12} {arrow}{RST}{name_color}{:>10}{RST}{:>10}  {:<30}{:>8}\n",
+            watch::left(label, name_cols), price, rate_text(q), q.volume, q.ts, q.ticks
         );
     }
 
@@ -662,10 +673,11 @@ mod tests {
         let end_of = |label: &str| watch::width(&h[..h.find(label).unwrap() + label.len()]);
         let start_of = |label: &str| watch::width(&h[..h.find(label).unwrap()]);
         assert_eq!(end_of("현재가"), 18 + 14);
-        assert_eq!(end_of("체결량"), 18 + 14 + 10);
-        assert_eq!(start_of("체결시각"), 18 + 14 + 10 + 2);
-        assert_eq!(end_of("틱수"), 18 + 14 + 10 + 2 + 30 + 8);
-        assert_eq!(watch::width(h), 18 + 64);
+        assert_eq!(end_of("등락률"), 18 + 14 + 10);
+        assert_eq!(end_of("체결량"), 18 + 14 + 10 + 10);
+        assert_eq!(start_of("체결시각"), 18 + 14 + 10 + 10 + 2);
+        assert_eq!(end_of("틱수"), 18 + 14 + 10 + 10 + 2 + 30 + 8);
+        assert_eq!(watch::width(h), 18 + 74);
     }
 
     #[test]
@@ -678,6 +690,15 @@ mod tests {
         assert_eq!(price_parts("005930", &q("175200", "")), ("175,200".into(), "".into()));
         assert_eq!(price_parts("005930", &q("175200.00", "KRW")), ("175,200".into(), "".into()));
         assert_eq!(price_parts("005930", &Quote::default()), ("-".into(), "".into()));
+    }
+
+    #[test]
+    fn rate_text_signs() {
+        let q = |price: &str| Quote { price: price.into(), base: Some(70000.0), ..Default::default() };
+        assert_eq!(rate_text(&q("71400")), "+2.00%");
+        assert_eq!(rate_text(&q("69300")), "-1.00%");
+        assert_eq!(rate_text(&q("70000")), "0.00%");
+        assert_eq!(rate_text(&Quote { price: "1".into(), ..Default::default() }), "-");
     }
 
     #[test]
