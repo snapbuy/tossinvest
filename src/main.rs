@@ -57,6 +57,7 @@ struct Quote {
     ticks: u64,
     name: String, // 종목명 (조회 실패 시 빈 문자열 → 코드만 표시)
     ohlc: Option<Ohlc>, // 당일(최근 거래일) 시가·고가·저가·종가
+    base: Option<f64>,  // 전일종가 (최근 일봉 직전 거래일 종가, 관심종목 화면과 같은 기준)
     asks: Vec<(String, String)>,
     bids: Vec<(String, String)>,
 }
@@ -160,6 +161,34 @@ fn orderbook_title(code: &str, q: &Quote) -> String {
     if name.is_empty() { code.to_string() } else { format!("{name}({code})") }
 }
 
+/// 전일종가 대비 등락률(%). 현재가나 전일종가를 모르면 None
+fn change_rate(q: &Quote) -> Option<f64> {
+    let (p, b) = (q.price.parse::<f64>().ok()?, q.base?);
+    (b != 0.0).then(|| (p - b) / b * 100.0)
+}
+
+/// 전일종가 대비 색: 상승 굵은 빨강, 하락 굵은 파랑, 보합·모름은 기본색
+fn change_color(q: &Quote) -> &'static str {
+    match change_rate(q) {
+        Some(r) if r > 0.0 => "\x1b[1;31m",
+        Some(r) if r < 0.0 => "\x1b[1;34m",
+        _ => "",
+    }
+}
+
+/// 호가 제목 줄: 종목명(코드)는 기본색, 옆에 등락률을 굵게 (상승 빨강 +1.23% / 하락 파랑 -0.85%)
+fn orderbook_header(code: &str, q: &Quote) -> String {
+    const RST: &str = "\x1b[0m";
+    let title = orderbook_title(code, q);
+    let c = change_color(q);
+    match change_rate(q) {
+        Some(r) if r > 0.0 => format!("[{title} {c}+{r:.2}%{RST} 호가]"),
+        Some(r) if r < 0.0 => format!("[{title} {c}{r:.2}%{RST} 호가]"),
+        Some(_) => format!("[{title} 0.00% 호가]"),
+        None => format!("[{title} 호가]"),
+    }
+}
+
 fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
     const RED: &str = "\x1b[31m"; // 한국식: 상승 빨강
     const BLUE: &str = "\x1b[34m"; // 하락 파랑
@@ -198,14 +227,15 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
         if q.asks.is_empty() && q.bids.is_empty() {
             continue;
         }
-        out += &format!("\n[{} 호가]\n", orderbook_title(code, q));
+        out += &format!("\n{}\n", orderbook_header(code, q));
         // 호가 오른쪽에 당일 시가·고가·저가·종가
         let side: Vec<String> = q
             .ohlc
             .iter()
             .flat_map(|o| {
-                [("시가", &o.open), ("고가", &o.high), ("저가", &o.low), ("종가", &o.close)]
-                    .map(|(label, p)| format!("   {DIM}│{RST} {label} {:>12}", won(code, q, p)))
+                // 종가(현재가)만 전일종가 대비 색 (상승 굵은 빨강 / 하락 굵은 파랑)
+                [("시가", &o.open, ""), ("고가", &o.high, ""), ("저가", &o.low, ""), ("종가", &o.close, change_color(q))]
+                    .map(|(label, p, c)| format!("   {DIM}│{RST} {label} {c}{:>12}{RST}", won(code, q, p)))
             })
             .collect();
         let rows: Vec<String> = q
@@ -266,11 +296,12 @@ async fn seed_quotes(auth: &mut TokenCache, codes: &[String], quotes: &mut BTree
     }
     // 최근 일봉: 호가 옆 시가·고가·저가·종가 + 현재가가 없을 때 종가로 대체
     for code in codes {
-        let q = [("symbol", code.as_str()), ("interval", "1d"), ("count", "1")];
+        let q = [("symbol", code.as_str()), ("interval", "1d"), ("count", "2")];
         if let Ok(r) = rank::api_get(&http, auth, "/api/v1/candles", &q).await {
             let c = &r["candles"][0];
             let q = quotes.entry(code.clone()).or_default();
             q.ohlc = Ohlc::from_candle(c);
+            q.base = r["candles"][1]["closePrice"].as_str().and_then(|p| p.parse().ok());
             if !q.price.is_empty() {
                 continue;
             }
@@ -509,6 +540,32 @@ mod tests {
         assert_eq!(lines[3], format!("{} 종가", " ".repeat(ORDERBOOK_ROW_COLS)));
         // OHLC가 없으면 호가만
         assert_eq!(side_by_side(&rows, &[]).lines().count(), 2);
+    }
+
+    #[test]
+    fn header_colors_and_rate_follow_prev_close() {
+        let q = |price: &str| Quote { name: "삼성전자".into(), price: price.into(), base: Some(70000.0), ..Default::default() };
+        assert_eq!(
+            orderbook_header("005930", &q("71400")),
+            "[삼성전자(005930) \x1b[1;31m+2.00%\x1b[0m 호가]"
+        );
+        assert_eq!(
+            orderbook_header("005930", &q("69300")),
+            "[삼성전자(005930) \x1b[1;34m-1.00%\x1b[0m 호가]"
+        );
+        assert_eq!(orderbook_header("005930", &q("70000")), "[삼성전자(005930) 0.00% 호가]");
+        // 전일종가를 모르면 지금처럼 제목만
+        let unknown = Quote { name: "삼성전자".into(), price: "71400".into(), ..Default::default() };
+        assert_eq!(orderbook_header("005930", &unknown), "[삼성전자(005930) 호가]");
+    }
+
+    #[test]
+    fn close_color_follows_prev_close() {
+        let q = |price: &str| Quote { price: price.into(), base: Some(70000.0), ..Default::default() };
+        assert_eq!(change_color(&q("71400")), "\x1b[1;31m");
+        assert_eq!(change_color(&q("69300")), "\x1b[1;34m");
+        assert_eq!(change_color(&q("70000")), "");
+        assert_eq!(change_color(&Quote { price: "1".into(), ..Default::default() }), "");
     }
 
     #[test]
