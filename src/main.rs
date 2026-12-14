@@ -270,7 +270,10 @@ fn orderbook_header(code: &str, q: &Quote) -> String {
     }
     let v = q.volume.trim();
     if !v.is_empty() {
-        out += &format!("  체결량 {}", with_commas(v).unwrap_or_else(|| v.to_string()));
+        // 체결량도 현재가와 같은 색 (직전 체결보다 오르면 빨강, 내리면 파랑)
+        let (color, _) = tick_style(q);
+        let rst = if color.is_empty() { "" } else { RST };
+        out += &format!("  체결량 {color}{}{rst}", with_commas(v).unwrap_or_else(|| v.to_string()));
     }
     out
 }
@@ -318,7 +321,7 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
             _ => "",
         };
         out += &format!(
-            "{name_color}{}{RST}{color}{:>12} {arrow}{RST}{name_color}{:>10}{RST}{:>10}  {:<30}{:>8}\n",
+            "{name_color}{}{RST}{color}{:>12} {arrow}{RST}{name_color}{:>10}{RST}{color}{:>10}{RST}  {:<30}{:>8}\n",
             watch::left(label, name_cols),
             price,
             rate_text(q),
@@ -720,7 +723,7 @@ mod tests {
         apply_message(&mut quotes, "trade:kr:005930", &serde_json::json!({"price": "71500", "volume": "7"}));
         assert_eq!(
             orderbook_header("005930", &quotes["005930"]),
-            "[삼성전자(005930) 호가]  현재가 \x1b[31m71,500 ▲\x1b[0m  체결량 7"
+            "[삼성전자(005930) 호가]  현재가 \x1b[31m71,500 ▲\x1b[0m  체결량 \x1b[31m7\x1b[0m"
         );
     }
 
