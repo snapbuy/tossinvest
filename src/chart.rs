@@ -20,7 +20,7 @@ use tokio_tungstenite::{
 };
 use toss_ticker::{is_kr, normalize_code, with_commas, TokenCache, WS_URL};
 
-use crate::rank::api_get;
+use toss_ticker::api_get;
 
 const MAX_COUNT: usize = 1000;
 const PAGE: usize = 200;
@@ -93,11 +93,7 @@ pub fn parse_args(args: &[String]) -> Result<Opts> {
     let mut interval: Option<String> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        let mut value = |name: &str| {
-            it.next()
-                .cloned()
-                .ok_or_else(|| anyhow!("{name} 값이 필요합니다\n\n{USAGE}"))
-        };
+        let mut value = |name: &str| it.next().cloned().ok_or_else(|| anyhow!("{name} 값이 필요합니다\n\n{USAGE}"));
         match a.as_str() {
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -396,7 +392,13 @@ pub fn render(title: &str, cs: &[Candle], v: &View) -> String {
         time_label(&last.ts, v.minute, true),
         cs.len()
     );
-    let sign = if diff > 0.0 { "+" } else if diff < 0.0 { "-" } else { "" };
+    let sign = if diff > 0.0 {
+        "+"
+    } else if diff < 0.0 {
+        "-"
+    } else {
+        ""
+    };
     out += &format!(
         "{b}{}{r}  {col}{arrow} {sign}{} ({rate:+.2}%){}{r} {d}{base_label}{r}   {d}고가{r} {}  {d}저가{r} {}\n\n",
         fmt_price(last.c, v.krw),
@@ -407,11 +409,7 @@ pub fn render(title: &str, cs: &[Candle], v: &View) -> String {
     );
 
     // 가격 축 라벨 폭을 먼저 정하고 남은 폭이 차트
-    let label_w = [hi, lo]
-        .iter()
-        .map(|p| fmt_price(*p, v.krw).chars().count())
-        .max()
-        .unwrap_or(6);
+    let label_w = [hi, lo].iter().map(|p| fmt_price(*p, v.krw).chars().count()).max().unwrap_or(6);
     let pw = v.width.saturating_sub(label_w + 3).max(10);
     let h = v.height.max(4);
 
@@ -462,15 +460,9 @@ pub fn render(title: &str, cs: &[Candle], v: &View) -> String {
 
 fn range(cs: &[Candle], line: bool) -> (f64, f64) {
     let (mut lo, mut hi) = if line {
-        (
-            cs.iter().map(|c| c.c).fold(f64::MAX, f64::min),
-            cs.iter().map(|c| c.c).fold(f64::MIN, f64::max),
-        )
+        (cs.iter().map(|c| c.c).fold(f64::MAX, f64::min), cs.iter().map(|c| c.c).fold(f64::MIN, f64::max))
     } else {
-        (
-            cs.iter().map(|c| c.l).fold(f64::MAX, f64::min),
-            cs.iter().map(|c| c.h).fold(f64::MIN, f64::max),
-        )
+        (cs.iter().map(|c| c.l).fold(f64::MAX, f64::min), cs.iter().map(|c| c.h).fold(f64::MIN, f64::max))
     };
     if hi - lo <= f64::EPSILON * hi.abs().max(1.0) {
         let pad = if lo.abs() > 0.0 { lo.abs() * 0.01 } else { 1.0 };
@@ -497,7 +489,9 @@ fn candle_grid(cs: &[Candle], pw: usize, h: usize, color: bool) -> (Canvas, Vec<
     let xs: Vec<usize> = (0..cs.len()).map(|i| i * step).collect();
     let (lo, hi) = range(&cs, false);
     let units = 2 * h;
-    let unit = |p: f64| -> usize { ((((p - lo) / (hi - lo)) * (units as f64 - 1.0)).round().max(0.0) as usize).min(units - 1) };
+    let unit = |p: f64| -> usize {
+        ((((p - lo) / (hi - lo)) * (units as f64 - 1.0)).round().max(0.0) as usize).min(units - 1)
+    };
     let mut g = Canvas::new(h, pw);
     for (c, &x) in cs.iter().zip(&xs) {
         let (wl, wh) = (unit(c.l), unit(c.h));
@@ -512,10 +506,10 @@ fn candle_grid(cs: &[Candle], pw: usize, h: usize, color: bool) -> (Canvas, Vec<
             }
         };
         let col = candle_color(c, color);
-        for row in 0..h {
+        for (row, cells) in g.cells.iter_mut().enumerate().take(h) {
             let rb = h - 1 - row; // 아래에서 몇 번째 줄
             let ch = glyph(part(2 * rb + 1), part(2 * rb));
-            g.cells[row][x] = (ch, col);
+            cells[x] = (ch, col);
         }
     }
     (g, xs, cs, k)
@@ -590,7 +584,15 @@ fn volume_rows(cs: &[Candle], xs: &[usize], pw: usize, v: &View) -> String {
         if x < pw {
             vol[x] += c.v;
             hits[x] += 1;
-            col[x] = if v.line { if v.color { DIM } else { "" } } else { candle_color(c, v.color) };
+            col[x] = if v.line {
+                if v.color {
+                    DIM
+                } else {
+                    ""
+                }
+            } else {
+                candle_color(c, v.color)
+            };
         }
     }
     for (v, &n) in vol.iter_mut().zip(&hits) {
@@ -611,7 +613,8 @@ fn volume_rows(cs: &[Candle], xs: &[usize], pw: usize, v: &View) -> String {
         }
         if row == 0 {
             let (d, r) = if v.color { (DIM, RST) } else { ("", "") };
-            out += &format!(" {d}거래량 최대 {}{r}", with_commas(&format!("{}", max.round() as u64)).unwrap_or_default());
+            out +=
+                &format!(" {d}거래량 최대 {}{r}", with_commas(&format!("{}", max.round() as u64)).unwrap_or_default());
         }
         out.push('\n');
     }
@@ -627,7 +630,8 @@ fn time_axis(cs: &[Candle], xs: &[usize], pw: usize, minute: bool) -> String {
     idx.dedup();
     let mut free_from = 0; // 이 칸부터 비어 있음
     for (j, &i) in idx.iter().enumerate() {
-        let long = j == 0 || (!minute && cs[i].ts.get(0..4) != cs[idx[j - 1]].ts.get(0..4))
+        let long = j == 0
+            || (!minute && cs[i].ts.get(0..4) != cs[idx[j - 1]].ts.get(0..4))
             || (minute && cs[i].ts.get(0..10) != cs[idx[j - 1]].ts.get(0..10));
         let text: Vec<char> = time_label(&cs[i].ts, minute, long).chars().collect();
         let x = xs[i].min(pw.saturating_sub(1));
@@ -670,7 +674,14 @@ pub fn apply_trade(cs: &mut Vec<Candle>, price: f64, vol: f64, ts: &str, minute:
             Some(l) if k < l => return false, // 늦게 온 이전 분 체결
             Some(l) if k == l => {}
             _ => {
-                cs.push(Candle { ts: format!("{k}{}", ts.get(16..19).map_or("", |_| ":00")), o: price, h: price, l: price, c: price, v: 0.0 });
+                cs.push(Candle {
+                    ts: format!("{k}{}", ts.get(16..19).map_or("", |_| ":00")),
+                    o: price,
+                    h: price,
+                    l: price,
+                    c: price,
+                    v: 0.0,
+                });
                 if cs.len() > keep.max(1) {
                     cs.remove(0);
                 }
@@ -790,7 +801,8 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
                     backoff = 1;
                 }
                 Err(e) => {
-                    status = format!("웹소켓 연결 실패: {e:#} — {backoff}초 후 재시도 (차트는 {every}초마다 REST로 갱신)");
+                    status =
+                        format!("웹소켓 연결 실패: {e:#} — {backoff}초 후 재시도 (차트는 {every}초마다 REST로 갱신)");
                     retry_at = Instant::now() + Duration::from_secs(backoff);
                     backoff = (backoff * 2).min(60);
                 }
@@ -912,7 +924,14 @@ mod tests {
         (0..n)
             .map(|i| {
                 let base = 100.0 + (i as f64 * 0.7).sin() * 10.0;
-                c(&format!("2026-{:02}-{:02}T00:00:00+09:00", 1 + i / 28 % 12, 1 + i % 28), base, base + 3.0, base - 3.0, base + if i % 2 == 0 { 1.5 } else { -1.5 }, 1000.0 + i as f64)
+                c(
+                    &format!("2026-{:02}-{:02}T00:00:00+09:00", 1 + i / 28 % 12, 1 + i % 28),
+                    base,
+                    base + 3.0,
+                    base - 3.0,
+                    base + if i % 2 == 0 { 1.5 } else { -1.5 },
+                    1000.0 + i as f64,
+                )
             })
             .collect()
     }

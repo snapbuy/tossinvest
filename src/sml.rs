@@ -18,15 +18,16 @@ use std::{
 };
 
 use anyhow::{anyhow, bail, Result};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::SinkExt;
 use serde_json::Value;
 use tokio::time::interval;
 use tokio_tungstenite::tungstenite::Message;
-use toss_ticker::{is_kr, normalize_code, TokenCache, MAX_SUBS_PER_CONN};
+use toss_ticker::{
+    api_get, api_get_token, fetch_all, is_kr, is_unauthorized, normalize_code, TokenCache, MAX_SUBS_PER_CONN,
+};
 
 use crate::{
     chart::{parse_candles, term_size, Candle},
-    rank::{api_get, api_get_token},
     watch,
 };
 
@@ -98,10 +99,7 @@ pub struct Opts {
 }
 
 fn pct(name: &str, s: &str) -> Result<f64> {
-    let v: f64 = s
-        .trim_end_matches('%')
-        .parse()
-        .map_err(|_| anyhow!("{name}는 연 % 숫자입니다 (예: 3.5): {s}"))?;
+    let v: f64 = s.trim_end_matches('%').parse().map_err(|_| anyhow!("{name}는 연 % 숫자입니다 (예: 3.5): {s}"))?;
     if !v.is_finite() || v.abs() > 100.0 {
         bail!("{name} 값이 이상합니다: {s}");
     }
@@ -123,11 +121,7 @@ pub fn parse_args(args: &[String]) -> Result<Opts> {
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        let mut value = |name: &str| {
-            it.next()
-                .cloned()
-                .ok_or_else(|| anyhow!("{name} 값이 필요합니다\n\n{USAGE}"))
-        };
+        let mut value = |name: &str| it.next().cloned().ok_or_else(|| anyhow!("{name} 값이 필요합니다\n\n{USAGE}"));
         match a.as_str() {
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -186,19 +180,12 @@ fn day(ts: &str) -> &str {
 /// 두 종목 모두 거래한 날짜만 남겨 (종목 종가, 시장 종가) 쌍을 오래된 순으로. 입력은 오래된 봉이 먼저.
 pub fn align(stock: &[Candle], market: &[Candle]) -> Vec<(f64, f64)> {
     let s: HashMap<&str, f64> = stock.iter().map(|c| (day(&c.ts), c.c)).collect();
-    market
-        .iter()
-        .filter_map(|m| s.get(day(&m.ts)).map(|&p| (p, m.c)))
-        .filter(|(p, m)| *p > 0.0 && *m > 0.0)
-        .collect()
+    market.iter().filter_map(|m| s.get(day(&m.ts)).map(|&p| (p, m.c))).filter(|(p, m)| *p > 0.0 && *m > 0.0).collect()
 }
 
 /// 종가 쌍 → 일간 수익률 쌍
 pub fn returns(closes: &[(f64, f64)]) -> Vec<(f64, f64)> {
-    closes
-        .windows(2)
-        .map(|w| (w[1].0 / w[0].0 - 1.0, w[1].1 / w[0].1 - 1.0))
-        .collect()
+    closes.windows(2).map(|w| (w[1].0 / w[0].0 - 1.0, w[1].1 / w[0].1 - 1.0)).collect()
 }
 
 /// (β, R²). 시장 분산이 0이면 None
@@ -237,9 +224,9 @@ pub struct Point {
     pub name: String,
     pub beta: f64,
     pub r2: f64,
-    pub ret: f64,      // 연율화 실현수익률 (소수)
-    pub days: usize,   // 쓰인 일간 수익률 개수
-    pub short: bool,   // 시장보다 짧은 기간 (상장 후 기간 등)
+    pub ret: f64,    // 연율화 실현수익률 (소수)
+    pub days: usize, // 쓰인 일간 수익률 개수
+    pub short: bool, // 시장보다 짧은 기간 (상장 후 기간 등)
 }
 
 /// 시장 하나의 SML
@@ -339,10 +326,8 @@ pub fn render(s: &Sml, width: usize, height: usize, color: bool) -> String {
     let col = |c: &'static str| if color { c } else { "" };
     let mut out = String::new();
 
-    out += &format!(
-        "{b}{}{r}  {d}{} ~ {} · {}거래일 · 시장 {}{r}\n",
-        s.title, s.period.0, s.period.1, s.days, s.market
-    );
+    out +=
+        &format!("{b}{}{r}  {d}{} ~ {} · {}거래일 · 시장 {}{r}\n", s.title, s.period.0, s.period.1, s.days, s.market);
     out += &format!(
         "SML: E(R) = {:.2}% + β × ({:.2}% − {:.2}%)   {d}rf 무위험수익률, Rm 시장수익률{}{r}\n\n",
         s.rf * 100.0,
@@ -372,12 +357,7 @@ pub fn render(s: &Sml, width: usize, height: usize, color: bool) -> String {
         }
         v
     };
-    let lw = ylabels
-        .iter()
-        .map(|y| format!("{:.0}%", y * 100.0 + 0.0).chars().count())
-        .max()
-        .unwrap_or(4)
-        .max(4);
+    let lw = ylabels.iter().map(|y| format!("{:.0}%", y * 100.0 + 0.0).chars().count()).max().unwrap_or(4).max(4);
     let pw = width.saturating_sub(lw + 2).max(20);
     let ph = height.max(8);
 
@@ -403,6 +383,7 @@ pub fn render(s: &Sml, width: usize, height: usize, color: bool) -> String {
     }
 
     // SML: 열마다 기대수익률 위치에 점선
+    #[allow(clippy::needless_range_loop)] // x는 열 위치 계산에도 쓰여서 인덱스 루프가 더 읽기 쉬움
     for x in 0..pw {
         let bv = bmin + (bmax - bmin) * x as f64 / (pw - 1) as f64;
         let y = s.expected(bv);
@@ -472,11 +453,7 @@ pub fn render(s: &Sml, width: usize, height: usize, color: bool) -> String {
         }
         t += xstep;
     }
-    out += &format!(
-        "{}  {d}{}{r}\n",
-        " ".repeat(lw),
-        axis.into_iter().collect::<String>().trim_end()
-    );
+    out += &format!("{}  {d}{}{r}\n", " ".repeat(lw), axis.into_iter().collect::<String>().trim_end());
     out += &format!("{}  {d}{}β (베타){r}\n", " ".repeat(lw), " ".repeat(pw.saturating_sub(8)));
     out += &format!(
         "{d}{}·{r} SML   {}◆{r} rf   {}M{r} 시장   {}●{r} 선 위(알파 +)   {}●{r} 선 아래(알파 −)\n\n",
@@ -528,32 +505,17 @@ pub fn render(s: &Sml, width: usize, height: usize, color: bool) -> String {
 
 // ───────────────────────── 데이터 ─────────────────────────
 
-/// 일봉 count개 (오래된 봉이 먼저)
+/// 일봉 count개 (오래된 봉이 먼저). 401이면 토큰을 새로 받아 한 번 더.
 async fn fetch_daily(http: &reqwest::Client, auth: &mut TokenCache, symbol: &str, count: usize) -> Result<Vec<Candle>> {
-    let mut before: Option<String> = None;
-    let mut out: Vec<Candle> = Vec::new();
-    let mut seen = HashSet::new();
-    while out.len() < count {
-        let n = (count - out.len()).min(PAGE).to_string();
-        let mut q = vec![("symbol", symbol), ("interval", "1d"), ("count", n.as_str()), ("adjusted", "true")];
-        if let Some(b) = &before {
-            q.push(("before", b.as_str()));
+    let token = auth.get().await?;
+    match fetch_daily_token(http, &token, symbol, count).await {
+        Err(e) if is_unauthorized(&e) => {
+            auth.invalidate();
+            let token = auth.get().await?;
+            fetch_daily_token(http, &token, symbol, count).await
         }
-        let result = api_get(http, auth, "/api/v1/candles", &q).await?;
-        let before_len = out.len();
-        for c in parse_candles(&result) {
-            if seen.insert(c.ts.clone()) {
-                out.push(c);
-            }
-        }
-        before = result["nextBefore"].as_str().map(String::from);
-        if before.is_none() || out.len() == before_len {
-            break;
-        }
+        r => r,
     }
-    out.truncate(count);
-    out.reverse();
-    Ok(out)
 }
 
 async fn fetch_names(http: &reqwest::Client, auth: &mut TokenCache, codes: &[String]) -> HashMap<String, String> {
@@ -675,44 +637,43 @@ async fn load_group(
     if market.len() < MIN_PAIRS + 1 {
         bail!("시장 대용 {mcode}의 일봉이 부족합니다 ({}개)", market.len());
     }
-    let mut g = Group { label, mcode: mcode.to_string(), rf: rf_pct / 100.0, market, stocks: Vec::new(), errors: Vec::new() };
-    let token = auth.get().await?;
-    let results = futures_util::stream::iter(codes.iter().cloned().map(|code| {
-        let http = http.clone();
-        let token = token.clone();
-        async move {
-            let r = fetch_daily_token(&http, &token, &code, days + 1).await;
-            (code, r)
-        }
-    }))
-    .buffered(FETCH_CONCURRENCY)
-    .collect::<Vec<_>>()
+    let mut g =
+        Group { label, mcode: mcode.to_string(), rf: rf_pct / 100.0, market, stocks: Vec::new(), errors: Vec::new() };
+    let results = fetch_all(auth, codes.to_vec(), FETCH_CONCURRENCY, |code, token| async move {
+        fetch_daily_token(http, &token, &code, days + 1).await
+    })
     .await;
     for (code, result) in results {
         match result {
             Ok(cs) => g.stocks.push((code, cs)),
-            Err(e) => {
-                if format!("{e:#}").contains("HTTP 401") { auth.invalidate(); }
-                g.errors.push((code, format!("일봉 조회 실패: {e:#}")));
-            }
+            Err(e) => g.errors.push((code, format!("일봉 조회 실패: {e:#}"))),
         }
     }
     Ok(g)
 }
 
+/// 일봉 count개를 주어진 토큰으로 페이지를 넘기며 받는다 (오래된 봉이 먼저)
 async fn fetch_daily_token(http: &reqwest::Client, token: &str, symbol: &str, count: usize) -> Result<Vec<Candle>> {
     let mut before: Option<String> = None;
-    let mut out = Vec::new();
+    let mut out: Vec<Candle> = Vec::new();
     let mut seen = HashSet::new();
     while out.len() < count {
         let n = (count - out.len()).min(PAGE).to_string();
         let mut q = vec![("symbol", symbol), ("interval", "1d"), ("count", n.as_str()), ("adjusted", "true")];
-        if let Some(b) = &before { q.push(("before", b.as_str())); }
+        if let Some(b) = &before {
+            q.push(("before", b.as_str()));
+        }
         let result = api_get_token(http, token, "/api/v1/candles", &q).await?;
         let before_len = out.len();
-        for c in parse_candles(&result) { if seen.insert(c.ts.clone()) { out.push(c); } }
+        for c in parse_candles(&result) {
+            if seen.insert(c.ts.clone()) {
+                out.push(c);
+            }
+        }
         before = result["nextBefore"].as_str().map(String::from);
-        if before.is_none() || out.len() == before_len { break; }
+        if before.is_none() || out.len() == before_len {
+            break;
+        }
     }
     out.truncate(count);
     out.reverse();
@@ -738,7 +699,13 @@ fn screen(groups: &[Group], names: &HashMap<String, String>, o: &Opts, color: bo
 
 type Spec = (&'static str, String, f64, Vec<String>);
 
-async fn load_all(http: &reqwest::Client, auth: &mut TokenCache, specs: &[Spec], days: usize, progress: bool) -> Result<Vec<Group>> {
+async fn load_all(
+    http: &reqwest::Client,
+    auth: &mut TokenCache,
+    specs: &[Spec],
+    days: usize,
+    progress: bool,
+) -> Result<Vec<Group>> {
     let mut groups = Vec::new();
     for (label, mcode, rf, codes) in specs {
         if progress {
@@ -1035,8 +1002,24 @@ mod tests {
             period: ("2025-12-10".into(), "2026-12-10".into()),
             days: 250,
             points: vec![
-                Point { code: "005930".into(), name: "삼성전자".into(), beta: 1.2, r2: 0.6, ret: 0.30, days: 250, short: false },
-                Point { code: "035420".into(), name: "NAVER".into(), beta: 0.8, r2: 0.4, ret: -0.05, days: 250, short: false },
+                Point {
+                    code: "005930".into(),
+                    name: "삼성전자".into(),
+                    beta: 1.2,
+                    r2: 0.6,
+                    ret: 0.30,
+                    days: 250,
+                    short: false,
+                },
+                Point {
+                    code: "035420".into(),
+                    name: "NAVER".into(),
+                    beta: 0.8,
+                    r2: 0.4,
+                    ret: -0.05,
+                    days: 250,
+                    short: false,
+                },
             ],
             skipped: vec![("123456".into(), "겹치는 거래일 부족".into())],
         };
@@ -1057,7 +1040,7 @@ mod tests {
     #[test]
     fn live_trade_updates_last_close_or_appends_today() {
         let mut k = cs(&[100.0, 101.0, 102.0], 0); // 2026-01-01..03
-        // 같은 날: 종가·고가만 고침
+                                                   // 같은 날: 종가·고가만 고침
         assert!(apply_live(&mut k, 105.0, "2026-01-03T10:00:00+09:00", true));
         assert_eq!((k.len(), k[2].c, k[2].h), (3, 105.0, 105.0));
         // 국내, 새 날: 오늘 봉을 붙이고 가장 오래된 봉을 버려 기간 유지
@@ -1099,7 +1082,10 @@ mod tests {
     #[test]
     fn parses_trade_messages() {
         let d = serde_json::json!({"price": "71200", "timestamp": "2026-12-11T10:00:00+09:00"});
-        assert_eq!(parse_trade("trade:kr:005930", &d), Some(("005930".into(), 71200.0, "2026-12-11T10:00:00+09:00".into())));
+        assert_eq!(
+            parse_trade("trade:kr:005930", &d),
+            Some(("005930".into(), 71200.0, "2026-12-11T10:00:00+09:00".into()))
+        );
         assert_eq!(parse_trade("orderbook:kr:005930", &d), None);
         assert_eq!(parse_trade("trade:us:aapl", &d).map(|t| t.0), Some("AAPL".into()));
     }

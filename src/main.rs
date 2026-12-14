@@ -32,8 +32,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{bail, Result};
-use toss_ticker::{declaration, is_kr, normalize_code, with_commas, load_credentials, TokenCache, MAX_SUBS_PER_CONN, WS_URL};
+use anyhow::{anyhow, bail, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::time::{interval, sleep};
@@ -41,7 +40,14 @@ use tokio_tungstenite::{
     connect_async,
     tungstenite::{client::IntoClientRequest, http::HeaderValue, Error as WsError, Message},
 };
+use toss_ticker::{
+    api_get, api_get_token, declaration, fetch_all, is_kr, load_credentials, normalize_code, with_commas, TokenCache,
+    MAX_SUBS_PER_CONN, WS_URL,
+};
 
+const FRAME_MS: u64 = 250; // 체결이 몰려도 화면은 초당 4번까지만
+const CONNECT_TIMEOUT_SECS: u64 = 10;
+const CANDLE_FETCH_CONCURRENCY: usize = 8;
 const PING_SECS: u64 = 60; // 서버는 클라이언트로부터 180초간 수신이 없으면 끊음 (권장 60초)
 
 // ───────────────────────── 시세 상태 ─────────────────────────
@@ -55,7 +61,7 @@ struct Quote {
     ts: String,
     currency: String,
     ticks: u64,
-    name: String, // 종목명 (조회 실패 시 빈 문자열 → 코드만 표시)
+    name: String,       // 종목명 (조회 실패 시 빈 문자열 → 코드만 표시)
     ohlc: Option<Ohlc>, // 당일(최근 거래일) 시가·고가·저가·종가
     base: Option<f64>,  // 전일종가 (최근 일봉 직전 거래일 종가, 관심종목 화면과 같은 기준)
     asks: Vec<(String, String)>,
@@ -95,10 +101,7 @@ fn parse_levels(v: Option<&Value>) -> Vec<(String, String)> {
         .map(|arr| {
             arr.iter()
                 .map(|x| {
-                    (
-                        x["price"].as_str().unwrap_or("-").to_string(),
-                        x["volume"].as_str().unwrap_or("-").to_string(),
-                    )
+                    (x["price"].as_str().unwrap_or("-").to_string(), x["volume"].as_str().unwrap_or("-").to_string())
                 })
                 .collect()
         })
@@ -158,7 +161,11 @@ fn won(code: &str, q: &Quote, price: &str) -> String {
 /// 호가 제목: "삼성전자(005930)", 종목명을 모르면 코드만
 fn orderbook_title(code: &str, q: &Quote) -> String {
     let name = q.name.trim();
-    if name.is_empty() { code.to_string() } else { format!("{name}({code})") }
+    if name.is_empty() {
+        code.to_string()
+    } else {
+        format!("{name}({code})")
+    }
 }
 
 /// 시세 표의 종목 칸: 호가 제목과 같은 종목명(종목코드). 긴 종목명은 잘라서 표가 너무 넓어지지 않게
@@ -292,7 +299,12 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
         };
         out += &format!(
             "{name_color}{}{RST}{color}{:>12} {arrow}{RST}{name_color}{:>10}{RST}{:>10}  {:<30}{:>8}\n",
-            watch::left(label, name_cols), price, rate_text(q), q.volume, q.ts, q.ticks
+            watch::left(label, name_cols),
+            price,
+            rate_text(q),
+            q.volume,
+            q.ts,
+            q.ticks
         );
     }
 
@@ -308,8 +320,13 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
             .iter()
             .flat_map(|o| {
                 // 종가(현재가)만 전일종가 대비 색 (상승 굵은 빨강 / 하락 굵은 파랑)
-                [("시가", &o.open, ""), ("고가", &o.high, ""), ("저가", &o.low, ""), ("종가", &o.close, change_color(q))]
-                    .map(|(label, p, c)| format!("   {DIM}│{RST} {label} {c}{:>12}{RST}", won(code, q, p)))
+                [
+                    ("시가", &o.open, ""),
+                    ("고가", &o.high, ""),
+                    ("저가", &o.low, ""),
+                    ("종가", &o.close, change_color(q)),
+                ]
+                .map(|(label, p, c)| format!("   {DIM}│{RST} {label} {c}{:>12}{RST}", won(code, q, p)))
             })
             .collect();
         let rows: Vec<String> = q
@@ -346,16 +363,21 @@ fn side_by_side(rows: &[String], side: &[String]) -> String {
 
 /// 웹소켓 체결은 장중에만 오므로, 시작할 때 REST로 마지막 가격을 채워 둔다
 /// (휴장·장 마감이면 현재가 API → 그것도 없으면 최근 일봉 종가). 실패해도 실시간 수신은 계속.
-async fn seed_quotes(http: &reqwest::Client, auth: &mut TokenCache, codes: &[String], quotes: &mut BTreeMap<String, Quote>) {
+async fn seed_quotes(
+    http: &reqwest::Client,
+    auth: &mut TokenCache,
+    codes: &[String],
+    quotes: &mut BTreeMap<String, Quote>,
+) {
     let joined = codes.join(",");
     // 종목명 (호가 제목용). 실패하면 코드만 표시
-    if let Ok(list) = rank::api_get(&http, auth, "/api/v1/stocks", &[("symbols", &joined)]).await {
+    if let Ok(list) = api_get(http, auth, "/api/v1/stocks", &[("symbols", &joined)]).await {
         for item in list.as_array().into_iter().flatten() {
             let (Some(sym), Some(name)) = (item["symbol"].as_str(), item["name"].as_str()) else { continue };
             quotes.entry(normalize_code(sym)).or_default().name = name.to_string();
         }
     }
-    if let Ok(list) = rank::api_get(&http, auth, "/api/v1/prices", &[("symbols", &joined)]).await {
+    if let Ok(list) = api_get(http, auth, "/api/v1/prices", &[("symbols", &joined)]).await {
         for item in list.as_array().into_iter().flatten() {
             let (Some(sym), Some(price)) = (item["symbol"].as_str(), item["lastPrice"].as_str()) else { continue };
             let q = quotes.entry(normalize_code(sym)).or_default();
@@ -368,19 +390,11 @@ async fn seed_quotes(http: &reqwest::Client, auth: &mut TokenCache, codes: &[Str
         }
     }
     // 최근 일봉: 호가 옆 시가·고가·저가·종가 + 현재가가 없을 때 종가로 대체
-    let Ok(token) = auth.get().await else { return };
-    let results = futures_util::stream::iter(codes.iter().cloned().map(|code| {
-        let http = http.clone();
-        let token = token.clone();
-        async move {
-            let q = [("symbol", code.as_str()), ("interval", "1d"), ("count", "2")];
-            let result = rank::api_get_token(&http, &token, "/api/v1/candles", &q).await;
-            (code, result)
-        }
-    })).buffer_unordered(8).collect::<Vec<_>>().await;
-    if results.iter().any(|(_, r)| r.as_ref().err().is_some_and(|e| format!("{e:#}").contains("HTTP 401"))) {
-        auth.invalidate();
-    }
+    let results = fetch_all(auth, codes.to_vec(), CANDLE_FETCH_CONCURRENCY, |code, token| async move {
+        let q = [("symbol", code.as_str()), ("interval", "1d"), ("count", "2")];
+        api_get_token(http, &token, "/api/v1/candles", &q).await
+    })
+    .await;
     for (code, result) in results {
         if let Ok(r) = result {
             let c = &r["candles"][0];
@@ -402,26 +416,29 @@ async fn seed_quotes(http: &reqwest::Client, auth: &mut TokenCache, codes: &[Str
 
 // ───────────────────────── 웹소켓 세션 ─────────────────────────
 
-async fn run_session(
-    token: &str,
-    codes: &mut Vec<String>,
-    quotes: &mut BTreeMap<String, Quote>,
-) -> Result<()> {
+async fn run_session(token: &str, codes: &mut Vec<String>, quotes: &mut BTreeMap<String, Quote>) -> Result<()> {
     let mut req = WS_URL.into_client_request()?;
-    req.headers_mut().insert(
-        "Authorization",
-        HeaderValue::from_str(&format!("Bearer {token}"))?,
-    );
+    req.headers_mut().insert("Authorization", HeaderValue::from_str(&format!("Bearer {token}"))?);
 
-    let (mut ws, _) = connect_async(req).await?; // 401/403/503은 Err(WsError::Http)로 옴
+    // 401/403/503은 Err(WsError::Http)로 옴
+    let (mut ws, _) = tokio::time::timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS), connect_async(req))
+        .await
+        .map_err(|_| anyhow!("연결 시간 초과 ({CONNECT_TIMEOUT_SECS}초)"))??;
     ws.send(Message::Text(declaration(codes).into())).await?;
     render(quotes, "연결됨");
 
     let mut ping = interval(Duration::from_secs(PING_SECS));
     ping.tick().await; // 첫 tick은 즉시 완료되므로 소비
+    let mut frame = interval(Duration::from_millis(FRAME_MS));
+    frame.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut dirty = false; // 마지막으로 그린 뒤 바뀐 게 있는지
 
     loop {
         tokio::select! {
+            _ = frame.tick(), if dirty => {
+                render(quotes, "실시간 수신 중");
+                dirty = false;
+            }
             _ = ping.tick() => {
                 // JSON이 아니라 따옴표 없는 텍스트 PING
                 ws.send(Message::Text("PING".into())).await?;
@@ -435,7 +452,7 @@ async fn run_session(
                             "message" => {
                                 let topic = f["topic"].as_str().unwrap_or("");
                                 apply_message(quotes, topic, &f["data"]);
-                                render(quotes, "실시간 수신 중");
+                                dirty = true;
                             }
                             "subscriptions" => {
                                 // 거부된 항목은 다음 선언에서도 또 거부되므로 목록에서 제거
@@ -524,10 +541,15 @@ async fn main() -> Result<()> {
 
     let (client_id, client_secret) = load_credentials()?;
 
-    let mut codes: Vec<String> = args
-        .into_iter()
-        .map(|c| if is_kr(&c) { c } else { c.to_uppercase() })
-        .collect();
+    let mut codes: Vec<String> = Vec::new();
+    for c in args.iter().flat_map(|a| watch::split_codes(a)) {
+        if !watch::valid_code(&c) || c.starts_with('-') {
+            bail!("알 수 없는 종목코드·옵션: {c}\n\n사용법: toss-ticker [종목...]  (chart, sml, watch, --rank 는 각 --help 참고)");
+        }
+        if !codes.contains(&c) {
+            codes.push(c);
+        }
+    }
     if codes.is_empty() {
         codes = watch::load().unwrap_or_default();
         let max = MAX_SUBS_PER_CONN / 2;
@@ -546,10 +568,7 @@ async fn main() -> Result<()> {
     let mut auth = TokenCache::new(client_id, client_secret);
     let mut quotes: BTreeMap<String, Quote> = BTreeMap::new();
     let mut backoff = 1u64;
-    let http = match reqwest::Client::builder().timeout(Duration::from_secs(10)).build() {
-        Ok(http) => http,
-        Err(_) => return Ok(()),
-    };
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
     seed_quotes(&http, &mut auth, &codes, &mut quotes).await;
 
     let work = async {
@@ -604,7 +623,10 @@ mod tests {
     #[test]
     fn ohlc_from_candle() {
         let o = Ohlc::from_candle(&candle()).unwrap();
-        assert_eq!((o.open.as_str(), o.high.as_str(), o.low.as_str(), o.close.as_str()), ("71000", "72000", "70500", "71800"));
+        assert_eq!(
+            (o.open.as_str(), o.high.as_str(), o.low.as_str(), o.close.as_str()),
+            ("71000", "72000", "70500", "71800")
+        );
         assert_eq!(Ohlc::from_candle(&serde_json::json!({"closePrice": "1"})), None);
     }
 
@@ -616,7 +638,10 @@ mod tests {
         apply_message(&mut quotes, "trade:kr:005930", &serde_json::json!({"price": "70000"}));
         apply_message(&mut quotes, "trade:kr:005930", &serde_json::json!({"price": "71200"}));
         let o = quotes["005930"].ohlc.clone().unwrap();
-        assert_eq!((o.open.as_str(), o.high.as_str(), o.low.as_str(), o.close.as_str()), ("71000", "72500", "70000", "71200"));
+        assert_eq!(
+            (o.open.as_str(), o.high.as_str(), o.low.as_str(), o.close.as_str()),
+            ("71000", "72500", "70000", "71200")
+        );
     }
 
     #[test]
@@ -633,15 +658,14 @@ mod tests {
 
     #[test]
     fn header_colors_and_rate_follow_prev_close() {
-        let q = |price: &str| Quote { name: "삼성전자".into(), price: price.into(), base: Some(70000.0), ..Default::default() };
-        assert_eq!(
-            orderbook_header("005930", &q("71400")),
-            "[삼성전자(005930) \x1b[1;31m+2.00%\x1b[0m 호가]"
-        );
-        assert_eq!(
-            orderbook_header("005930", &q("69300")),
-            "[삼성전자(005930) \x1b[1;34m-1.00%\x1b[0m 호가]"
-        );
+        let q = |price: &str| Quote {
+            name: "삼성전자".into(),
+            price: price.into(),
+            base: Some(70000.0),
+            ..Default::default()
+        };
+        assert_eq!(orderbook_header("005930", &q("71400")), "[삼성전자(005930) \x1b[1;31m+2.00%\x1b[0m 호가]");
+        assert_eq!(orderbook_header("005930", &q("69300")), "[삼성전자(005930) \x1b[1;34m-1.00%\x1b[0m 호가]");
         assert_eq!(orderbook_header("005930", &q("70000")), "[삼성전자(005930) 0.00% 호가]");
         // 전일종가를 모르면 지금처럼 제목만
         let unknown = Quote { name: "삼성전자".into(), price: "71400".into(), ..Default::default() };
