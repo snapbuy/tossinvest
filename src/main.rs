@@ -173,7 +173,7 @@ fn table_label(code: &str, q: &Quote) -> String {
 }
 
 /// 시세 표 현재가를 (정수부, 소수부) 로 나눈다. 정수부는 천 단위 쉼표, 소수부는 "."부터.
-/// 원화는 소수 없음, 외화는 최소 소수 둘째 자리까지 ("128" → "128" + ".00")
+/// 원화는 소수 없음(소수부 빈 문자열), 외화는 최소 소수 둘째 자리까지 ("128" → "128" + ".00")
 fn price_parts(code: &str, q: &Quote) -> (String, String) {
     let p = q.price.trim();
     if p.is_empty() {
@@ -253,7 +253,7 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
     out += &"-".repeat(name_cols + 64);
     out += "\n";
 
-    // 현재가: 소수점(.)과 천 단위 쉼표(,) 위치를 종목끼리 맞춘다
+    // 현재가: 외화는 소수점(.) 위치를 종목끼리 맞추고, 원화는 예전처럼 오른쪽 정렬
     let prices: Vec<(String, String)> = quotes.iter().map(|(code, q)| price_parts(code, q)).collect();
     let frac_cols = prices.iter().map(|(_, f)| f.len()).max().unwrap_or(0);
     for (((_, q), label), (int, frac)) in quotes.iter().zip(&labels).zip(&prices) {
@@ -267,7 +267,12 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
             -1 => "▼",
             _ => " ",
         };
-        let price = format!("{int:>w$}{frac:<frac_cols$}", w = 12usize.saturating_sub(frac_cols));
+        // 원화(소수 없음)는 예전처럼 칸 끝에 오른쪽 정렬, 외화는 소수점 위치를 서로 맞춤
+        let price = if frac.is_empty() {
+            format!("{int:>12}")
+        } else {
+            format!("{int:>w$}{frac:<frac_cols$}", w = 12usize.saturating_sub(frac_cols))
+        };
         // 종목명(종목코드): 전일종가 대비 상승 빨강 / 하락 파랑
         let name_color = match change_rate(q) {
             Some(r) if r > 0.0 => RED,
