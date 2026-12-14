@@ -36,6 +36,9 @@ const PAGE: usize = 200;
 const FETCH_CONCURRENCY: usize = 8;
 const MAX_DAYS: usize = 1000;
 const MIN_DAYS: usize = 30;
+/// 이보다 짧은 기간은 연율화하지 않는다. 16거래일 +30%를 연율화하면 +6,000%가 넘는 식으로
+/// 복리 외삽이 터무니없이 커지므로, 짧은 종목은 그 기간 그대로의 수익률·알파로 본다 (약 3개월)
+pub const MIN_ANNUALIZE_DAYS: usize = 60;
 const MIN_PAIRS: usize = 10; // 수익률 쌍이 이보다 적으면 베타를 믿기 어려워 제외 (갓 상장한 종목도 2주쯤이면 표시)
 const TRADING_DAYS: f64 = 252.0;
 const FRAME_MS: u64 = 250; // 체결이 몰려도 화면은 초당 4번까지만
@@ -77,6 +80,7 @@ pub const USAGE: &str = "\
   계산:
     β = Cov(종목 일간수익률, 시장 일간수익률) / Var(시장 일간수익률)  (같은 날짜끼리 맞춤)
     수익률은 기간 수익률을 연율화: (끝/처음)^(252/거래일수) − 1  (수정주가, 배당 미포함)
+    단, 60거래일 미만(상장 직후 등)은 연율화하지 않고 그 기간의 수익률·알파를 그대로 표시
     토스 Open API에 지수 시세가 없어 지수 추종 ETF를 시장으로 씁니다.
 
   예: toss-ticker sml
@@ -225,9 +229,11 @@ pub struct Point {
     pub name: String,
     pub beta: f64,
     pub r2: f64,
-    pub ret: f64,    // 연율화 실현수익률 (소수)
-    pub days: usize, // 쓰인 일간 수익률 개수
-    pub short: bool, // 시장보다 짧은 기간 (상장 후 기간 등)
+    pub ret: f64,       // 실현수익률 (소수). periodic이면 기간 수익률, 아니면 연율화
+    pub mret: f64,      // 같은 기간 시장수익률 (ret과 같은 단위)
+    pub days: usize,    // 쓰인 일간 수익률 개수
+    pub short: bool,    // 시장보다 짧은 기간 (상장 후 기간 등)
+    pub periodic: bool, // 기간이 짧아(MIN_ANNUALIZE_DAYS 미만) 연율화하지 않음
 }
 
 /// 시장 하나의 SML
@@ -247,6 +253,30 @@ impl Sml {
     pub fn expected(&self, beta: f64) -> f64 {
         self.rf + beta * (self.rm - self.rf)
     }
+
+    /// 종목 자신의 기간으로 본 SML 기대수익률 (p.ret과 같은 단위).
+    /// 기간이 짧은 종목은 시장수익률도 같은 기간 값으로 맞추고, 연율화하지 않는 종목은 rf도 그 기간 몫으로 줄인다
+    pub fn expected_for(&self, p: &Point) -> f64 {
+        let to_period = |annual: f64| (1.0 + annual).powf(p.days as f64 / TRADING_DAYS) - 1.0;
+        let rf = if p.periodic { to_period(self.rf) } else { self.rf };
+        let rm = match (self.rm_given, p.short, p.periodic) {
+            (true, _, true) => to_period(self.rm),
+            (true, _, false) | (false, false, _) => self.rm,
+            (false, true, _) => p.mret,
+        };
+        rf + p.beta * (rm - rf)
+    }
+
+    /// 젠센 알파 (p.ret과 같은 단위)
+    pub fn alpha(&self, p: &Point) -> f64 {
+        p.ret - self.expected_for(p)
+    }
+
+    /// 그래프 위치: 연율 SML 위에서 알파만큼 위/아래. 전체 기간 종목은 실현수익률과 같고,
+    /// 짧은 종목은 선과의 거리가 자기 기간 알파가 되도록 놓는다
+    pub fn plot_y(&self, p: &Point) -> f64 {
+        self.expected(p.beta) + self.alpha(p)
+    }
 }
 
 /// 종목 하나의 점. 데이터가 부족하면 Err(이유)
@@ -257,15 +287,24 @@ pub fn point(code: &str, name: &str, stock: &[Candle], market: &[Candle]) -> std
         return Err(format!("겹치는 거래일 부족 ({}일, 최소 {MIN_PAIRS}일)", rets.len()));
     }
     let (b, r2) = beta(&rets).ok_or_else(|| "시장 수익률 분산이 0".to_string())?;
-    let ret = annualize(closes[0].0, closes[closes.len() - 1].0, rets.len());
+    let n = rets.len();
+    let (first, last) = (closes[0], closes[closes.len() - 1]);
+    let periodic = n < MIN_ANNUALIZE_DAYS;
+    let (ret, mret) = if periodic {
+        (last.0 / first.0 - 1.0, last.1 / first.1 - 1.0)
+    } else {
+        (annualize(first.0, last.0, n), annualize(first.1, last.1, n))
+    };
     Ok(Point {
         code: code.to_string(),
         name: name.to_string(),
         beta: b,
         r2,
         ret,
-        days: rets.len(),
-        short: rets.len() + 5 < market.len().saturating_sub(1),
+        mret,
+        days: n,
+        short: n + 5 < market.len().saturating_sub(1),
+        periodic,
     })
 }
 
@@ -341,10 +380,10 @@ pub fn render(s: &Sml, width: usize, height: usize, color: bool) -> String {
     let bmax = s.points.iter().map(|p| p.beta).fold(1.5_f64, f64::max) * 1.08;
     let bmin = s.points.iter().map(|p| p.beta).fold(0.0_f64, f64::min);
     let bmin = if bmin < 0.0 { bmin * 1.08 } else { 0.0 };
-    // 상장 직후 종목은 짧은 기간을 연율화해 값이 극단적일 수 있어, 전체 기간 종목이 있으면 그 범위로 축을 잡고
+    // 짧은 종목은 기간 알파로 놓으므로 극단값이 거의 없지만, 그래도 전체 기간 종목이 있으면 그 범위로 축을 잡고
     // 벗어난 점은 위/아래 끝에 붙여 그린다 (표에는 실제 값)
     let full = s.points.iter().any(|p| !p.short);
-    let mut ys: Vec<f64> = s.points.iter().filter(|p| !full || !p.short).map(|p| p.ret).collect();
+    let mut ys: Vec<f64> = s.points.iter().filter(|p| !full || !p.short).map(|p| s.plot_y(p)).collect();
     ys.extend([s.rf, s.rm, s.expected(bmin), s.expected(bmax), 0.0]);
     let (mut ylo, mut yhi) = ys.iter().fold((f64::MAX, f64::MIN), |(a, z), &y| (a.min(y), z.max(y)));
     let pad = ((yhi - ylo) * 0.06).max(0.01);
@@ -403,8 +442,8 @@ pub fn render(s: &Sml, width: usize, height: usize, color: bool) -> String {
 
     // 종목 점 (겹치면 옆 칸으로)
     for (i, p) in s.points.iter().enumerate() {
-        let (mut x, y) = (xcol(p.beta), yrow(p.ret));
-        let above = p.ret >= s.expected(p.beta);
+        let (mut x, y) = (xcol(p.beta), yrow(s.plot_y(p)));
+        let above = s.alpha(p) >= 0.0;
         for dx in [0isize, 1, -1, 2, -2] {
             let xx = x as isize + dx;
             if xx >= 0 && (xx as usize) < pw {
@@ -481,8 +520,9 @@ pub fn render(s: &Sml, width: usize, height: usize, color: bool) -> String {
         padl("알파", 10)
     );
     for (i, p) in s.points.iter().enumerate() {
-        let exp = s.expected(p.beta);
-        let alpha = p.ret - exp;
+        let exp = s.expected_for(p);
+        let alpha = s.alpha(p);
+        let py = s.plot_y(p);
         let c = if alpha >= 0.0 { col(RED) } else { col(BLUE) };
         let name: String = p.name.chars().take(7).collect();
         let name_cell = padr(&name, 16);
@@ -496,14 +536,15 @@ pub fn render(s: &Sml, width: usize, height: usize, color: bool) -> String {
             pctf(exp),
             pctf(alpha),
             if p.short {
-                let off = if p.ret > yhi {
+                let unit = if p.periodic { " 기간(연율화 안 함)" } else { "" };
+                let off = if py > yhi {
                     " · 그래프 위쪽 밖"
-                } else if p.ret < ylo {
+                } else if py < ylo {
                     " · 그래프 아래쪽 밖"
                 } else {
                     ""
                 };
-                format!(" {d}*{}거래일{off}{r}", p.days)
+                format!(" {d}*{}거래일{unit}{off}{r}", p.days)
             } else {
                 String::new()
             },
@@ -514,7 +555,12 @@ pub fn render(s: &Sml, width: usize, height: usize, color: bool) -> String {
     }
     if s.points.iter().any(|p| p.short) {
         out += &format!(
-            "{d}* 시장보다 짧은 기간(상장 후 등)으로 계산 — 짧은 기간을 연율화해 값이 과장되고 β도 불안정하니 비교 시 주의{r}\n"
+            "{d}* 시장보다 짧은 기간(상장 후 등): SML기대·알파는 그 종목의 기간에 맞춘 시장수익률로 계산. β는 표본이 적어 불안정{r}\n"
+        );
+    }
+    if s.points.iter().any(|p| p.periodic) {
+        out += &format!(
+            "{d}  {MIN_ANNUALIZE_DAYS}거래일 미만은 연율화하지 않고 그 기간의 수익률·알파를 그대로 표시 (그래프에선 SML에서 기간 알파만큼 떨어진 곳){r}\n"
         );
     }
     out
@@ -1084,8 +1130,10 @@ mod tests {
                     beta: 1.2,
                     r2: 0.6,
                     ret: 0.30,
+                    mret: 0.12,
                     days: 250,
                     short: false,
+                    periodic: false,
                 },
                 Point {
                     code: "035420".into(),
@@ -1093,8 +1141,10 @@ mod tests {
                     beta: 0.8,
                     r2: 0.4,
                     ret: -0.05,
+                    mret: 0.12,
                     days: 250,
                     short: false,
+                    periodic: false,
                 },
             ],
             skipped: vec![("123456".into(), "겹치는 거래일 부족".into())],
@@ -1166,18 +1216,8 @@ mod tests {
         assert_eq!(parse_trade("trade:us:aapl", &d).map(|t| t.0), Some("AAPL".into()));
     }
 
-    #[test]
-    fn new_listing_outlier_does_not_squash_axis() {
-        let mk = |c: &str, b: f64, r: f64, days: usize, short: bool| Point {
-            code: c.into(),
-            name: String::new(),
-            beta: b,
-            r2: 0.5,
-            ret: r,
-            days,
-            short,
-        };
-        let s = Sml {
+    fn sml_with(points: Vec<Point>) -> Sml {
+        Sml {
             title: "증권시장선 · 해외".into(),
             market: "SPY".into(),
             rf: 0.043,
@@ -1185,15 +1225,69 @@ mod tests {
             rm_given: false,
             period: ("2025-12-10".into(), "2026-12-12".into()),
             days: 250,
-            points: vec![mk("NVDA", 1.9, 0.55, 250, false), mk("ANT", 1.4, 25.0, 16, true)],
+            points,
             skipped: vec![],
-        };
+        }
+    }
+
+    fn pt(c: &str, b: f64, ret: f64, mret: f64, days: usize) -> Point {
+        Point {
+            code: c.into(),
+            name: String::new(),
+            beta: b,
+            r2: 0.5,
+            ret,
+            mret,
+            days,
+            short: days < 245,
+            periodic: days < MIN_ANNUALIZE_DAYS,
+        }
+    }
+
+    #[test]
+    fn short_listing_uses_period_alpha_not_annualized() {
+        // 16거래일 +30%, 같은 기간 시장 +2% (연율화했다면 +6,000%대)
+        let ant = pt("ANT", 1.4, 0.30, 0.02, 16);
+        let s = sml_with(vec![pt("NVDA", 1.9, 0.55, 0.14, 250), ant.clone()]);
+        let rf_p = 1.043f64.powf(16.0 / 252.0) - 1.0;
+        let exp = rf_p + 1.4 * (0.02 - rf_p);
+        assert!((s.expected_for(&ant) - exp).abs() < 1e-12);
+        assert!((s.alpha(&ant) - (0.30 - exp)).abs() < 1e-12); // ≈ +27.3%
+                                                               // 전체 기간 종목은 기존 연율 SML 그대로
+        let nv = &s.points[0];
+        assert!((s.alpha(nv) - (0.55 - s.expected(1.9))).abs() < 1e-12);
+        assert!((s.plot_y(nv) - 0.55).abs() < 1e-12);
+
         let out = render(&s, 80, 14, false);
-        // 축은 NVDA 범위(수십 %)로 잡히고 ANT(+2500%)는 위쪽 끝에 붙어 표에 표시
-        assert!(!out.contains("2500%  ┤") && !out.contains("1000%"));
-        assert!(out.contains("+2500.0%"));
-        assert!(out.contains("*16거래일 · 그래프 위쪽 밖"));
-        assert!(out.contains('2'));
+        assert!(out.contains("+30.0%") && out.contains("+27.3%"));
+        assert!(!out.contains("6000") && !out.contains("6,0"));
+        assert!(out.contains("*16거래일 기간(연율화 안 함)"));
+        assert!(out.contains("연율화하지 않고"));
+    }
+
+    #[test]
+    fn short_but_long_enough_compares_with_own_window_market() {
+        // 120거래일: 연율화는 하되 시장수익률은 같은 120일 값(연 30%)을 써서 기대수익률 계산
+        let p = pt("NEW", 1.0, 0.30, 0.30, 120);
+        let s = sml_with(vec![p.clone()]);
+        assert!(!p.periodic && p.short);
+        assert!(s.alpha(&p).abs() < 1e-12);
+        // 시장수익률을 직접 지정하면 그 값 사용
+        let mut s2 = sml_with(vec![p.clone()]);
+        s2.rm_given = true;
+        assert!((s2.expected_for(&p) - s2.expected(1.0)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn point_marks_period_returns_for_new_listings() {
+        let m = market_path(120);
+        let st = levered(&m[100..], 1.0);
+        let p = point("ANT", "", &cs(&st, 100), &cs(&m, 0)).unwrap();
+        assert!(p.periodic && p.short);
+        assert!((p.ret - (st[st.len() - 1] / st[0] - 1.0)).abs() < 1e-12);
+        assert!((p.mret - (m[119] / m[100] - 1.0)).abs() < 1e-12);
+        let full = point("X", "", &cs(&levered(&m, 1.0), 0), &cs(&m, 0)).unwrap();
+        assert!(!full.periodic);
     }
 
     #[test]
