@@ -21,7 +21,9 @@
 //! 안전장치:
 //!   - 주문·취소는 내용을 보여준 뒤 터미널에서 직접 `y`를 입력해야 전송된다.
 //!     표준입력이 터미널이 아니면(파이프, 스크립트, AI 에이전트 등) 거부한다. 확인 생략 옵션은 일부러 두지 않음.
-//!   - clientOrderId(멱등성 키)를 매번 생성해 붙인다 → 재시도해도 같은 주문이 두 번 들어가지 않음.
+//!   - clientOrderId(멱등성 키)를 붙인다. 401 재시도는 같은 키로 보낸다. 응답을 못 받은 주문(타임아웃 등)은
+//!     자동으로 다시 보내지 않고, 접수됐을 수 있으니 `list`로 확인하라고 clientOrderId와 함께 안내한다.
+//!   - 지정가가 현재가와 10% 넘게 다르거나 예상금액이 매수가능 금액을 넘으면 확인 화면에 경고를 띄운다.
 //!   - 이 기능은 MCP 서버(toss-mcp)에는 노출하지 않는다.
 
 use std::{
@@ -94,7 +96,12 @@ impl Api {
             if let Some(b) = body {
                 req = req.json(b);
             }
-            let resp = req.send().await.with_context(|| format!("{path} 요청 실패"))?;
+            let resp = match req.send().await {
+                Ok(r) => r,
+                // 조회(GET)는 그냥 실패. 주문·취소는 서버에 도달했을 수 있으므로 다시 보내기 전에 확인하게 한다
+                Err(e) if method != reqwest::Method::GET => bail!("{}", unsent_hint(path, body, &e)),
+                Err(e) => return Err(e).with_context(|| format!("{path} 요청 실패")),
+            };
             let status = resp.status();
             // 401은 요청이 처리되기 전 인증 단계 실패 → 재시도해도 주문이 중복되지 않음 (clientOrderId도 동일)
             if status.as_u16() == 401 && attempt == 0 {
@@ -162,6 +169,19 @@ impl Api {
             None => seqs.first().copied().ok_or_else(|| anyhow!("주문 가능한 계좌가 없습니다")),
         }
     }
+}
+
+/// 주문·취소 요청이 응답 없이 실패했을 때 메시지. 접수 여부를 알 수 없으니 재실행 전에 확인하도록 안내한다.
+/// (다시 실행하면 clientOrderId가 새로 만들어져 서버가 중복을 막아 주지 못한다)
+fn unsent_hint(path: &str, body: Option<&Value>, e: &reqwest::Error) -> String {
+    let what = if e.is_timeout() { "응답 시간 초과" } else { "응답을 받지 못함" };
+    let mut out = format!("{path} {what}: {e}\n  \x1b[33m서버에 접수됐을 수 있습니다. 다시 실행하기 전에 반드시 확인하세요.\x1b[0m");
+    let cond = path.starts_with(COND_PATH);
+    out += if cond { "\n  확인: toss-order list --cond" } else { "\n  확인: toss-order list  /  toss-order list --closed" };
+    if let Some(cid) = body.and_then(|b| b["clientOrderId"].as_str()) {
+        out += &format!("\n  clientOrderId: {cid}");
+    }
+    out
 }
 
 // ───────────────────────── 인자 ─────────────────────────
@@ -310,6 +330,53 @@ fn build_order(side: &str, a: &Args, client_order_id: &str) -> Result<(Value, St
     Ok((body, summary))
 }
 
+/// 보유 조회 결과에서 해당 종목의 수량. 첫 항목을 그냥 쓰지 않고 symbol이 같은 항목만 본다
+/// (서버가 필터를 무시하거나 다른 종목을 먼저 돌려줘도 엉뚱한 수량으로 전량 매도하지 않도록)
+fn held_quantity(holdings: &Value, symbol: &str) -> Option<String> {
+    holdings["items"]
+        .as_array()?
+        .iter()
+        .find(|i| i["symbol"].as_str().map(normalize_code).as_deref() == Some(symbol))
+        .and_then(|i| i["quantity"].as_str().map(String::from))
+}
+
+/// 확인 화면 경고: 가격 오입력(현재가 대비 ±10% 초과), 매수가능 금액 초과, 보유수량 초과 매도
+fn order_warnings(side: &str, limit: Option<f64>, last: Option<f64>, est: Option<f64>, cash: Option<f64>, qty: Option<f64>, held: f64) -> Vec<String> {
+    const MAX_GAP: f64 = 0.10;
+    let mut w = Vec::new();
+    if let (Some(p), Some(l)) = (limit, last.filter(|l| *l > 0.0)) {
+        let gap = p / l - 1.0;
+        if gap.abs() > MAX_GAP {
+            let pct = gap * 100.0;
+            w.push(match (side, gap > 0.0) {
+                ("BUY", true) => format!("지정가가 현재가보다 {pct:+.1}% 높습니다. 현재가 근처에서 바로 체결됩니다 (가격 오입력 아닌지 확인)"),
+                ("SELL", false) => format!("지정가가 현재가보다 {pct:+.1}% 낮습니다. 현재가 근처에서 바로 체결됩니다 (가격 오입력 아닌지 확인)"),
+                _ => format!("지정가가 현재가와 {pct:+.1}% 차이납니다. 체결되지 않을 수 있습니다 (가격 오입력 아닌지 확인)"),
+            });
+        }
+    }
+    if side == "BUY" {
+        if let (Some(e), Some(c)) = (est, cash) {
+            if e > c {
+                w.push("예상금액이 매수가능 금액보다 큽니다".to_string());
+            }
+        }
+    } else if let Some(q) = qty {
+        if q > held {
+            w.push(format!("보유수량({held})보다 많이 팔려고 합니다"));
+        }
+    }
+    w
+}
+
+/// 주문ID·조건주문ID 형식 검사 (URL 경로에 그대로 들어가므로 영문·숫자·`-`·`_`만 허용)
+fn check_id(id: &str) -> Result<&str> {
+    if id.is_empty() || id.len() > 100 || !id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
+        bail!("주문ID 형식이 아닙니다: {id}");
+    }
+    Ok(id)
+}
+
 /// --amount all 인지
 fn is_all(s: &str) -> bool {
     s.eq_ignore_ascii_case("all")
@@ -370,7 +437,7 @@ async fn place(api: &mut Api, side: &str, a: &Args, mut body: Value, mut summary
         .get("/api/v1/holdings", &[("symbol", &symbol)], Some(account))
         .await
         .ok()
-        .and_then(|v| v["items"][0]["quantity"].as_str().map(String::from))
+        .and_then(|v| held_quantity(&v, &symbol))
         .unwrap_or_else(|| "0".into());
 
     if a.amount.as_deref().is_some_and(is_all) {
@@ -398,6 +465,19 @@ async fn place(api: &mut Api, side: &str, a: &Args, mut body: Value, mut summary
     println!("  매수가능  {} {currency}", cash.as_deref().unwrap_or("-"));
     println!("  보유수량  {held}");
     println!("  계좌      accountSeq {account}");
+    let num = |s: Option<&str>| s.and_then(|v| v.replace(',', "").parse::<f64>().ok());
+    let warnings = order_warnings(
+        side,
+        num(a.price.as_deref()),
+        num(last.as_deref()),
+        est,
+        num(cash.as_deref()),
+        num(body["quantity"].as_str()),
+        num(Some(&held)).unwrap_or(0.0),
+    );
+    for w in &warnings {
+        println!("  \x1b[33m주의: {w}\x1b[0m");
+    }
     println!("{color}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\x1b[0m");
 
     if a.dry_run {
@@ -435,7 +515,10 @@ fn percent(s: &str) -> Result<f64> {
     Ok(r)
 }
 
-/// 호가 단위. KR: KRX 2023 개편 기준, US: $1 미만 0.0001 / 이상 0.01
+/// 호가 단위. KR: KRX 2023 개편 기준 주식 호가, US: $1 미만 0.0001 / 이상 0.01
+///
+/// 국내 ETF·ETN은 2,000원 미만 1원, 이상 5원이다. 위 주식 호가는 모든 가격대에서 ETF 호가의 배수라서
+/// 이 값으로 맞춘 가격은 ETF에도 유효하다 (ETF는 필요보다 조금 높은 가격으로 올림될 뿐 거절되지 않음).
 fn tick(price: f64, kr: bool) -> f64 {
     if kr {
         match price {
@@ -811,7 +894,7 @@ async fn list_cond(api: &mut Api, a: &Args) -> Result<()> {
 }
 
 async fn cancel_cond(api: &mut Api, a: &Args) -> Result<()> {
-    let id = a.positional.first().ok_or_else(|| anyhow!("취소할 조건주문ID가 필요합니다 (toss-order list --cond로 확인)"))?;
+    let id = check_id(a.positional.first().ok_or_else(|| anyhow!("취소할 조건주문ID가 필요합니다 (toss-order list --cond로 확인)"))?)?;
     let account = api.account(a.account).await?;
     let path = format!("{COND_PATH}/{id}");
     let o = api.get(&path, &[], Some(account)).await?;
@@ -885,7 +968,7 @@ async fn list(api: &mut Api, a: &Args) -> Result<()> {
 }
 
 async fn cancel(api: &mut Api, a: &Args) -> Result<()> {
-    let id = a.positional.first().ok_or_else(|| anyhow!("취소할 주문ID가 필요합니다 (toss-order list로 확인)"))?;
+    let id = check_id(a.positional.first().ok_or_else(|| anyhow!("취소할 주문ID가 필요합니다 (toss-order list로 확인)"))?)?;
     let account = api.account(a.account).await?;
     let path = format!("/api/v1/orders/{id}");
     let o = api.get(&path, &[], Some(account)).await?;
@@ -1281,4 +1364,65 @@ mod tests {
         let m = format!("{:#}", explain_tp_error(anyhow!("HTTP 422 [condition-already-met]"), "0.5"));
         assert!(!m.contains("원인 추정"));
     }
+
+    #[test]
+    fn held_quantity_matches_symbol_not_first_item() {
+        let h = json!({"items": [
+            {"symbol": "TSLA", "quantity": "50"},
+            {"symbol": "AAPL", "quantity": "3"},
+        ]});
+        assert_eq!(held_quantity(&h, "AAPL").as_deref(), Some("3"));
+        assert_eq!(held_quantity(&h, "NVDA"), None);
+        assert_eq!(held_quantity(&json!({"items": []}), "AAPL"), None);
+        assert_eq!(held_quantity(&Value::Null, "AAPL"), None);
+        // 소문자로 와도 정규화해서 비교
+        assert_eq!(held_quantity(&json!({"items": [{"symbol": "aapl", "quantity": "1"}]}), "AAPL").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn warnings_for_far_limit_price() {
+        let w = order_warnings("BUY", Some(115.0), Some(100.0), None, None, None, 0.0);
+        assert_eq!(w.len(), 1);
+        assert!(w[0].contains("+15.0%") && w[0].contains("바로 체결"), "{w:?}");
+        let w = order_warnings("SELL", Some(80.0), Some(100.0), None, None, Some(1.0), 5.0);
+        assert!(w[0].contains("-20.0%") && w[0].contains("바로 체결"), "{w:?}");
+        let w = order_warnings("BUY", Some(50.0), Some(100.0), None, None, None, 0.0);
+        assert!(w[0].contains("체결되지 않을 수"), "{w:?}");
+        // 10% 이내, 시장가, 현재가 모름 → 경고 없음
+        assert!(order_warnings("BUY", Some(109.0), Some(100.0), None, None, None, 0.0).is_empty());
+        assert!(order_warnings("BUY", None, Some(100.0), None, None, None, 0.0).is_empty());
+        assert!(order_warnings("BUY", Some(500.0), None, None, None, None, 0.0).is_empty());
+    }
+
+    #[test]
+    fn warnings_for_cash_and_holdings() {
+        let w = order_warnings("BUY", None, None, Some(1_000.0), Some(999.0), Some(1.0), 0.0);
+        assert!(w.iter().any(|x| x.contains("매수가능")), "{w:?}");
+        assert!(order_warnings("BUY", None, None, Some(999.0), Some(999.0), None, 0.0).is_empty());
+        let w = order_warnings("SELL", None, None, None, None, Some(10.0), 3.0);
+        assert!(w.iter().any(|x| x.contains("보유수량(3)")), "{w:?}");
+        assert!(order_warnings("SELL", None, None, None, None, Some(3.0), 3.0).is_empty());
+    }
+
+    #[test]
+    fn order_ids_are_validated() {
+        assert!(check_id("ord-123_ABC").is_ok());
+        for bad in ["", "../accounts", "a/b", "a?x=1", "a b", "주문"] {
+            assert!(check_id(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn kr_tick_prices_are_valid_for_etfs_too() {
+        // ETF·ETN 호가: 2,000원 미만 1원, 이상 5원
+        let etf_tick = |p: f64| if p < 2_000.0 { 1.0 } else { 5.0 };
+        for base in [990.0, 1_999.0, 2_000.0, 4_990.0, 9_995.0, 33_335.0, 61_005.0, 250_000.0, 777_777.0] {
+            for rate in [0.5, 1.0, 3.0, 7.5] {
+                let p: f64 = take_profit_price(base, rate, true).parse().unwrap();
+                assert_eq!(p % etf_tick(p), 0.0, "{base} +{rate}% → {p}");
+                assert_eq!(p % tick(p, true), 0.0, "{base} +{rate}% → {p}");
+            }
+        }
+    }
+
 }
