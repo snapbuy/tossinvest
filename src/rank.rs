@@ -142,6 +142,28 @@ pub(crate) async fn api_get(
     bail!("인증 실패 (401)")
 }
 
+/// Request helper for bounded batches that share one cached bearer token.
+/// Callers invalidate the cache if any parallel request reports 401.
+pub(crate) async fn api_get_token(
+    http: &reqwest::Client,
+    token: &str,
+    path: &str,
+    query: &[(&str, &str)],
+) -> Result<Value> {
+    let resp = http.get(format!("{API_BASE}{path}")).query(query).bearer_auth(token).send().await?;
+    let status = resp.status();
+    let body = toss_ticker::read_body(resp).await;
+    if !status.is_success() {
+        match status.as_u16() {
+            403 => bail!("403: 허용 IP 미등록 (WTS > Open API > 허용 IP 관리 확인)"),
+            429 => bail!("429: 요청 한도 초과 (--every를 늘려 보세요)"),
+            _ => bail!("{path}: HTTP {status} {body}"),
+        }
+    }
+    let v: Value = serde_json::from_str(&body)?;
+    Ok(v["result"].clone())
+}
+
 /// 캐시에 없는 종목명만 조회 (실패해도 랭킹 표시는 계속)
 async fn fill_names(
     http: &reqwest::Client,

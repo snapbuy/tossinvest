@@ -346,8 +346,7 @@ fn side_by_side(rows: &[String], side: &[String]) -> String {
 
 /// 웹소켓 체결은 장중에만 오므로, 시작할 때 REST로 마지막 가격을 채워 둔다
 /// (휴장·장 마감이면 현재가 API → 그것도 없으면 최근 일봉 종가). 실패해도 실시간 수신은 계속.
-async fn seed_quotes(auth: &mut TokenCache, codes: &[String], quotes: &mut BTreeMap<String, Quote>) {
-    let Ok(http) = reqwest::Client::builder().timeout(Duration::from_secs(10)).build() else { return };
+async fn seed_quotes(http: &reqwest::Client, auth: &mut TokenCache, codes: &[String], quotes: &mut BTreeMap<String, Quote>) {
     let joined = codes.join(",");
     // 종목명 (호가 제목용). 실패하면 코드만 표시
     if let Ok(list) = rank::api_get(&http, auth, "/api/v1/stocks", &[("symbols", &joined)]).await {
@@ -369,9 +368,21 @@ async fn seed_quotes(auth: &mut TokenCache, codes: &[String], quotes: &mut BTree
         }
     }
     // 최근 일봉: 호가 옆 시가·고가·저가·종가 + 현재가가 없을 때 종가로 대체
-    for code in codes {
-        let q = [("symbol", code.as_str()), ("interval", "1d"), ("count", "2")];
-        if let Ok(r) = rank::api_get(&http, auth, "/api/v1/candles", &q).await {
+    let Ok(token) = auth.get().await else { return };
+    let results = futures_util::stream::iter(codes.iter().cloned().map(|code| {
+        let http = http.clone();
+        let token = token.clone();
+        async move {
+            let q = [("symbol", code.as_str()), ("interval", "1d"), ("count", "2")];
+            let result = rank::api_get_token(&http, &token, "/api/v1/candles", &q).await;
+            (code, result)
+        }
+    })).buffer_unordered(8).collect::<Vec<_>>().await;
+    if results.iter().any(|(_, r)| r.as_ref().err().is_some_and(|e| format!("{e:#}").contains("HTTP 401"))) {
+        auth.invalidate();
+    }
+    for (code, result) in results {
+        if let Ok(r) = result {
             let c = &r["candles"][0];
             let q = quotes.entry(code.clone()).or_default();
             q.ohlc = Ohlc::from_candle(c);
@@ -535,7 +546,11 @@ async fn main() -> Result<()> {
     let mut auth = TokenCache::new(client_id, client_secret);
     let mut quotes: BTreeMap<String, Quote> = BTreeMap::new();
     let mut backoff = 1u64;
-    seed_quotes(&mut auth, &codes, &mut quotes).await;
+    let http = match reqwest::Client::builder().timeout(Duration::from_secs(10)).build() {
+        Ok(http) => http,
+        Err(_) => return Ok(()),
+    };
+    seed_quotes(&http, &mut auth, &codes, &mut quotes).await;
 
     let work = async {
         loop {

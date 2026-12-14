@@ -26,7 +26,7 @@ use tokio_tungstenite::{
 use toss_ticker::{is_kr, normalize_code, TokenCache, MAX_SUBS_PER_CONN, WS_URL};
 
 use crate::chart::fmt_price;
-use crate::rank::api_get;
+use crate::rank::{api_get, api_get_token};
 
 const MAX_PRICE_SYMBOLS: usize = 200; // GET /api/v1/prices 다건 조회 한도
 const MAX_WATCH: usize = 200;
@@ -35,6 +35,7 @@ const MIN_EVERY_SECS: u64 = 5;
 const FRAME_MS: u64 = 250; // 체결이 몰려도 화면은 초당 4번까지만
 const PING_SECS: u64 = 60;
 const BASE_REFRESH_SECS: u64 = 600;
+const CANDLE_FETCH_CONCURRENCY: usize = 8;
 
 pub const USAGE: &str = "\
 사용법: toss-ticker watch [명령] [옵션]
@@ -422,16 +423,25 @@ impl Fetcher {
             self.bases.clear();
             self.bases_at = Some(Instant::now());
         }
-        for c in codes {
-            if self.bases.contains_key(c) {
-                continue;
+        let missing: Vec<String> = codes.iter().filter(|c| !self.bases.contains_key(*c)).cloned().collect();
+        if missing.is_empty() { return; }
+        let Ok(token) = self.auth.get().await else { return };
+        let results = futures_util::stream::iter(missing.into_iter().map(|code| {
+            let http = self.http.clone();
+            let token = token.clone();
+            async move {
+                let q = [("symbol", code.as_str()), ("interval", "1d"), ("count", "2"), ("adjusted", "true")];
+                let result = api_get_token(&http, &token, "/api/v1/candles", &q).await;
+                (code, result)
             }
-            let q = [("symbol", c.as_str()), ("interval", "1d"), ("count", "2"), ("adjusted", "true")];
-            if let Ok(r) = api_get(&self.http, &mut self.auth, "/api/v1/candles", &q).await {
+        })).buffer_unordered(CANDLE_FETCH_CONCURRENCY).collect::<Vec<_>>().await;
+        if results.iter().any(|(_, r)| r.as_ref().err().is_some_and(|e| format!("{e:#}").contains("HTTP 401"))) {
+            self.auth.invalidate();
+        }
+        for (code, result) in results {
+            if let Ok(r) = result {
                 let d = parse_daily(&r);
-                if d.last.is_some() {
-                    self.bases.insert(c.clone(), d);
-                }
+                if d.last.is_some() { self.bases.insert(code, d); }
             }
         }
     }

@@ -18,7 +18,7 @@ use std::{
 };
 
 use anyhow::{anyhow, bail, Result};
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::time::interval;
 use tokio_tungstenite::tungstenite::Message;
@@ -26,11 +26,12 @@ use toss_ticker::{is_kr, normalize_code, TokenCache, MAX_SUBS_PER_CONN};
 
 use crate::{
     chart::{parse_candles, term_size, Candle},
-    rank::api_get,
+    rank::{api_get, api_get_token},
     watch,
 };
 
 const PAGE: usize = 200;
+const FETCH_CONCURRENCY: usize = 8;
 const MAX_DAYS: usize = 1000;
 const MIN_DAYS: usize = 30;
 const MIN_PAIRS: usize = 20; // 수익률 쌍이 이보다 적으면 베타를 믿기 어려워 제외
@@ -675,13 +676,47 @@ async fn load_group(
         bail!("시장 대용 {mcode}의 일봉이 부족합니다 ({}개)", market.len());
     }
     let mut g = Group { label, mcode: mcode.to_string(), rf: rf_pct / 100.0, market, stocks: Vec::new(), errors: Vec::new() };
-    for code in codes {
-        match fetch_daily(http, auth, code, days + 1).await {
-            Ok(cs) => g.stocks.push((code.clone(), cs)),
-            Err(e) => g.errors.push((code.clone(), format!("일봉 조회 실패: {e:#}"))),
+    let token = auth.get().await?;
+    let results = futures_util::stream::iter(codes.iter().cloned().map(|code| {
+        let http = http.clone();
+        let token = token.clone();
+        async move {
+            let r = fetch_daily_token(&http, &token, &code, days + 1).await;
+            (code, r)
+        }
+    }))
+    .buffered(FETCH_CONCURRENCY)
+    .collect::<Vec<_>>()
+    .await;
+    for (code, result) in results {
+        match result {
+            Ok(cs) => g.stocks.push((code, cs)),
+            Err(e) => {
+                if format!("{e:#}").contains("HTTP 401") { auth.invalidate(); }
+                g.errors.push((code, format!("일봉 조회 실패: {e:#}")));
+            }
         }
     }
     Ok(g)
+}
+
+async fn fetch_daily_token(http: &reqwest::Client, token: &str, symbol: &str, count: usize) -> Result<Vec<Candle>> {
+    let mut before: Option<String> = None;
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    while out.len() < count {
+        let n = (count - out.len()).min(PAGE).to_string();
+        let mut q = vec![("symbol", symbol), ("interval", "1d"), ("count", n.as_str()), ("adjusted", "true")];
+        if let Some(b) = &before { q.push(("before", b.as_str())); }
+        let result = api_get_token(http, token, "/api/v1/candles", &q).await?;
+        let before_len = out.len();
+        for c in parse_candles(&result) { if seen.insert(c.ts.clone()) { out.push(c); } }
+        before = result["nextBefore"].as_str().map(String::from);
+        if before.is_none() || out.len() == before_len { break; }
+    }
+    out.truncate(count);
+    out.reverse();
+    Ok(out)
 }
 
 /// 전체 화면 (그룹별 그래프 + 표)
