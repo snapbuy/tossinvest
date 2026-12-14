@@ -32,21 +32,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::time::{interval, sleep};
-use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{client::IntoClientRequest, http::HeaderValue, Error as WsError, Message},
-};
+use tokio_tungstenite::tungstenite::Message;
+use toss_ticker::hub;
 use toss_ticker::{
     api_get, api_get_token, declaration, fetch_all, is_kr, is_unauthorized, load_credentials, normalize_code,
-    with_commas, ws_error_is_auth, ApiError, TokenCache, MAX_SUBS_PER_CONN, WS_URL,
+    with_commas, ws_error_is_auth, ApiError, TokenCache, MAX_SUBS_PER_CONN,
 };
 
 const FRAME_MS: u64 = 250; // 체결이 몰려도 화면은 초당 4번까지만
-const CONNECT_TIMEOUT_SECS: u64 = 10;
 const CANDLE_FETCH_CONCURRENCY: usize = 8;
 const PING_SECS: u64 = 60; // 서버는 클라이언트로부터 180초간 수신이 없으면 끊음 (권장 60초)
 
@@ -439,14 +436,7 @@ async fn seed_quotes(
 
 // ───────────────────────── 웹소켓 세션 ─────────────────────────
 
-async fn run_session(token: &str, codes: &mut Vec<String>, quotes: &mut BTreeMap<String, Quote>) -> Result<()> {
-    let mut req = WS_URL.into_client_request()?;
-    req.headers_mut().insert("Authorization", HeaderValue::from_str(&format!("Bearer {token}"))?);
-
-    // 401/403/503은 Err(WsError::Http)로 옴
-    let (mut ws, _) = tokio::time::timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS), connect_async(req))
-        .await
-        .map_err(|_| anyhow!("연결 시간 초과 ({CONNECT_TIMEOUT_SECS}초)"))??;
+async fn run_session(mut ws: hub::Ws, codes: &mut Vec<String>, quotes: &mut BTreeMap<String, Quote>) -> Result<()> {
     ws.send(Message::Text(declaration(codes).into())).await?;
     render(quotes, "연결됨");
 
@@ -601,8 +591,9 @@ async fn main() -> Result<()> {
     let work = async {
         loop {
             let started = Instant::now();
-            let result = match auth.get().await {
-                Ok(token) => run_session(&token, &mut codes, &mut quotes).await,
+            // 로컬 허브를 거쳐 다른 toss 프로그램과 연결 하나를 같이 씀 (계정당 웹소켓 2개 제한)
+            let result = match hub::connect(&mut auth).await {
+                Ok(ws) => run_session(ws, &mut codes, &mut quotes).await,
                 Err(e) => Err(e),
             };
             let Err(e) = result else { continue };
@@ -610,14 +601,10 @@ async fn main() -> Result<()> {
             if is_unauthorized(&e) {
                 auth.invalidate(); // 공유 토큰 파일을 다시 읽고, 그것도 무효면 재발급
             }
-            if let Some(WsError::Http(resp)) = e.downcast_ref::<WsError>() {
-                match resp.status().as_u16() {
-                    401 => auth.invalidate(), // 토큰 재발급 후 재시도
-                    403 => bail!("403: 허용 IP 미등록 (WTS > Open API > 허용 IP 관리 확인)"),
-                    _ => {}
-                }
+            if e.downcast_ref::<ApiError>().is_some_and(|a| a.status == 403) {
+                return Err(e); // 허용 IP 미등록: 재시도해도 소용없음
             }
-            if started.elapsed() > Duration::from_secs(30) {
+            if started.elapsed() > Duration::from_secs(10) {
                 backoff = 1; // 한동안 정상 동작했다면 백오프 초기화
             }
             render(&quotes, &format!("끊김: {e:#} — {backoff}초 후 재연결"));

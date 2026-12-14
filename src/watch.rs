@@ -19,11 +19,10 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::{net::TcpStream, time::interval};
 use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{client::IntoClientRequest, http::HeaderValue, Error as WsError, Message},
+    tungstenite::{Error as WsError, Message},
     MaybeTlsStream, WebSocketStream,
 };
-use toss_ticker::{is_kr, normalize_code, ws_error_is_auth, ws_error_is_benign, TokenCache, MAX_SUBS_PER_CONN, WS_URL};
+use toss_ticker::{is_kr, normalize_code, ws_error_is_auth, ws_error_is_benign, TokenCache, MAX_SUBS_PER_CONN};
 
 use crate::chart::fmt_price;
 use toss_ticker::{api_get, api_get_token, fetch_all};
@@ -768,21 +767,8 @@ pub fn trade_declaration(codes: &[String]) -> String {
 }
 
 pub(crate) async fn connect_ws(auth: &mut TokenCache, codes: &[String]) -> Result<Ws> {
-    let token = auth.get().await?;
-    let mut req = WS_URL.into_client_request()?;
-    req.headers_mut().insert("Authorization", HeaderValue::from_str(&format!("Bearer {token}"))?);
-    let conn = tokio::time::timeout(Duration::from_secs(10), connect_async(req))
-        .await
-        .map_err(|_| anyhow!("연결 시간 초과"))?;
-    let (mut ws, _) = match conn {
-        Ok(x) => x,
-        Err(WsError::Http(r)) if r.status().as_u16() == 401 => {
-            auth.invalidate();
-            bail!("401 (토큰 재발급 후 재시도)");
-        }
-        Err(WsError::Http(r)) if r.status().as_u16() == 403 => bail!("403: 허용 IP 미등록"),
-        Err(e) => return Err(e.into()),
-    };
+    // 로컬 허브를 거쳐 다른 toss 프로그램과 연결 하나를 같이 씀 (계정당 웹소켓 2개 제한)
+    let mut ws = toss_ticker::hub::connect(auth).await?;
     ws.send(Message::Text(trade_declaration(codes).into())).await?;
     Ok(ws)
 }

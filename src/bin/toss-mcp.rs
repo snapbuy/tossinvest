@@ -31,19 +31,15 @@ use tokio::{
     sync::{mpsc, Mutex},
     time::{timeout_at, Instant},
 };
-use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{client::IntoClientRequest, http::HeaderValue, Error as WsError, Message},
-};
+use tokio_tungstenite::tungstenite::Message;
 use toss_ticker::{
-    declaration, load_credentials, normalize_code, with_commas, TokenCache, API_BASE, MAX_SUBS_PER_CONN, WS_URL,
+    declaration, load_credentials, normalize_code, with_commas, TokenCache, API_BASE, MAX_SUBS_PER_CONN,
 };
 
 const SERVER_NAME: &str = "toss-invest";
 const SUPPORTED_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_WAIT_SECS: u64 = 5;
 const MAX_WAIT_SECS: u64 = 30;
-const CONNECT_TIMEOUT_SECS: u64 = 10; // 웹소켓 연결 단계 제한 (수신 대기 wait_secs와 별도)
 const MAX_PRICE_SYMBOLS: usize = 200; // GET /api/v1/prices 다건 조회 한도
 const DEFAULT_CANDLES: u64 = 30;
 const DEFAULT_RANKINGS: u64 = 20;
@@ -591,26 +587,22 @@ async fn get_quotes(auth: &SharedAuth, args: &Value) -> Result<Value> {
     }
     let wait = args["wait_secs"].as_u64().unwrap_or(DEFAULT_WAIT_SECS).clamp(1, MAX_WAIT_SECS);
 
-    // 401이면 토큰을 버리고 한 번만 재시도
+    // 로컬 허브를 거쳐 다른 toss 프로그램과 연결 하나를 같이 씀 (계정당 웹소켓 2개 제한).
+    // 401이면 토큰을 버리고(connect가 처리) 한 번만 재시도
     let mut ws = None;
     for attempt in 0..2 {
-        let token = token(auth).await?;
-        let mut req = WS_URL.into_client_request()?;
-        req.headers_mut().insert("Authorization", HeaderValue::from_str(&format!("Bearer {token}"))?);
-        let conn = tokio::time::timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS), connect_async(req))
-            .await
-            .map_err(|_| anyhow!("웹소켓 연결 시간 초과 ({CONNECT_TIMEOUT_SECS}초)"))?;
-        match conn {
-            Ok((s, _)) => {
+        token(auth).await?; // 자격증명 로드
+        let r = {
+            let mut guard = auth.lock().await;
+            toss_ticker::hub::connect(guard.as_mut().expect("token()이 채움")).await
+        };
+        match r {
+            Ok(s) => {
                 ws = Some(s);
                 break;
             }
-            Err(WsError::Http(resp)) => match resp.status().as_u16() {
-                401 if attempt == 0 => invalidate(auth).await,
-                403 => bail!("403: 허용 IP 미등록 (WTS > Open API > 허용 IP 관리 확인)"),
-                s => bail!("웹소켓 연결 실패: HTTP {s}"),
-            },
-            Err(e) => bail!("웹소켓 연결 실패: {e}"),
+            Err(e) if attempt == 0 && toss_ticker::is_unauthorized(&e) => continue,
+            Err(e) => return Err(e),
         }
     }
     let mut ws = ws.ok_or_else(|| anyhow!("인증 실패 (401)"))?;
