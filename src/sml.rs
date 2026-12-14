@@ -23,7 +23,8 @@ use serde_json::Value;
 use tokio::time::interval;
 use tokio_tungstenite::tungstenite::Message;
 use toss_ticker::{
-    api_get, api_get_token, fetch_all, is_kr, is_unauthorized, normalize_code, TokenCache, MAX_SUBS_PER_CONN,
+    api_get, api_get_token, fetch_all, is_kr, is_not_found, is_unauthorized, normalize_code, ws_error_is_benign,
+    TokenCache, MAX_SUBS_PER_CONN,
 };
 
 use crate::{
@@ -550,6 +551,7 @@ async fn fetch_names(http: &reqwest::Client, auth: &mut TokenCache, codes: &[Str
 }
 
 /// 시장 하나(국내/해외)의 원자료. 실시간 체결은 이 봉들의 마지막 종가를 고친다
+#[derive(Clone)]
 pub struct Group {
     pub label: &'static str,
     pub mcode: String,
@@ -643,12 +645,11 @@ pub fn build(g: &Group, names: &HashMap<String, String>, rm: Option<f64>) -> Sml
 async fn load_group(
     http: &reqwest::Client,
     auth: &mut TokenCache,
-    label: &'static str,
-    mcode: &str,
-    rf_pct: f64,
-    codes: &[String],
+    spec: &Spec,
     days: usize,
-) -> Result<Group> {
+    prev: Option<&Group>,
+) -> Result<(Group, Vec<String>)> {
+    let (label, mcode, rf_pct, codes) = spec;
     let market = fetch_daily(http, auth, mcode, days + 1).await?;
     if market.len() < MIN_PAIRS + 1 {
         bail!("시장 대용 {mcode}의 일봉이 부족합니다 ({}개)", market.len());
@@ -659,13 +660,27 @@ async fn load_group(
         fetch_daily_token(http, &token, &code, days + 1).await
     })
     .await;
+    let stale = collect_results(&mut g, results, prev);
+    Ok((g, stale))
+}
+
+/// 종목별 조회 결과를 그룹에 담는다. 실패한 종목은 이전 화면(`prev`)에 일봉이 있으면 그것을 그대로
+/// 써서 가끔 나는 404 등으로 점이 사라졌다 나타나지 않게 한다. 이전 값을 쓴 종목 목록을 돌려준다.
+fn collect_results(g: &mut Group, results: Vec<(String, Result<Vec<Candle>>)>, prev: Option<&Group>) -> Vec<String> {
+    let mut stale = Vec::new();
     for (code, result) in results {
         match result {
             Ok(cs) => g.stocks.push((code, cs)),
-            Err(e) => g.errors.push((code, format!("일봉 조회 실패: {e:#}"))),
+            Err(e) => match prev.and_then(|p| p.stocks.iter().find(|(c, _)| *c == code)) {
+                Some((_, cs)) => {
+                    g.stocks.push((code.clone(), cs.clone()));
+                    stale.push(code);
+                }
+                None => g.errors.push((code, format!("일봉 조회 실패: {e:#}"))),
+            },
         }
     }
-    Ok(g)
+    stale
 }
 
 /// 일봉 count개를 주어진 토큰으로 페이지를 넘기며 받는다 (오래된 봉이 먼저)
@@ -679,7 +694,12 @@ async fn fetch_daily_token(http: &reqwest::Client, token: &str, symbol: &str, co
         if let Some(b) = &before {
             q.push(("before", b.as_str()));
         }
-        let result = api_get_token(http, token, "/api/v1/candles", &q).await?;
+        let result = match api_get_token(http, token, "/api/v1/candles", &q).await {
+            Ok(r) => r,
+            // 갓 상장한 종목은 상장일 이전 페이지를 404로 답하기도 한다: 받은 데까지가 전체 이력
+            Err(e) if before.is_some() && !out.is_empty() && is_not_found(&e) => break,
+            Err(e) => return Err(e),
+        };
         let before_len = out.len();
         for c in parse_candles(&result) {
             if seen.insert(c.ts.clone()) {
@@ -723,16 +743,47 @@ async fn load_all(
     progress: bool,
 ) -> Result<Vec<Group>> {
     let mut groups = Vec::new();
-    for (label, mcode, rf, codes) in specs {
+    for spec in specs {
         if progress {
-            eprint!("{label} 일봉 받는 중… ({}종목 + 시장 {mcode})\x1b[K\r", codes.len());
+            eprint!("{} 일봉 받는 중… ({}종목 + 시장 {})\x1b[K\r", spec.0, spec.3.len(), spec.1);
         }
-        groups.push(load_group(http, auth, label, mcode, *rf, codes, days).await?);
+        groups.push(load_group(http, auth, spec, days, None).await?.0);
     }
     if progress {
         eprint!("\x1b[K");
     }
     Ok(groups)
+}
+
+/// 주기적 재동기화. 시장 하나가 통째로 실패하면 그 시장은 이전 화면을 그대로 두고, 종목 하나가 실패하면
+/// 그 종목만 이전 일봉을 쓴다. (새 그룹들, 상태줄에 보일 문구 — 문제가 없으면 빈 문자열)
+async fn resync_groups(
+    http: &reqwest::Client,
+    auth: &mut TokenCache,
+    specs: &[Spec],
+    days: usize,
+    prev: &[Group],
+) -> (Vec<Group>, String) {
+    let mut groups = Vec::new();
+    let mut notes = Vec::new();
+    for (i, spec) in specs.iter().enumerate() {
+        let old = prev.get(i);
+        match load_group(http, auth, spec, days, old).await {
+            Ok((g, stale)) => {
+                if !stale.is_empty() {
+                    notes.push(format!("{} 조회 실패로 이전 일봉 유지", stale.join(", ")));
+                }
+                groups.push(g);
+            }
+            Err(e) => {
+                notes.push(format!("{} 일봉 재동기화 실패: {e:#} — 이전 화면 유지", spec.0));
+                if let Some(g) = old {
+                    groups.push(g.clone());
+                }
+            }
+        }
+    }
+    (groups, notes.join(" · "))
 }
 
 pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
@@ -832,13 +883,9 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
                 }
             }
             _ = resync.tick() => {
-                match load_all(&http, &mut auth, &specs, o.days, false).await {
-                    Ok(fresh) => {
-                        groups = fresh;
-                        rest_status.clear();
-                    }
-                    Err(e) => rest_status = format!("일봉 재동기화 실패: {e:#}"),
-                }
+                let (fresh, note) = resync_groups(&http, &mut auth, &specs, o.days, &groups).await;
+                groups = fresh;
+                rest_status = note;
                 dirty = true;
             }
             _ = ping.tick(), if ws.is_some() => {
@@ -885,6 +932,11 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
                             rest_status = format!("일부 실시간 구독 거부: {} — 해당 종목은 재동기화 때만 갱신", Value::Array(rej.clone()));
                             dirty = true;
                         }
+                    }
+                    "error" if ws_error_is_benign(&v["error"]) => {
+                        // 없는 종목(404) 등 종목 단위 오류: 연결은 그대로 두고 나머지 종목 체결을 계속 받음
+                        status = format!("웹소켓 오류(연결 유지): {}", v["error"]);
+                        dirty = true;
                     }
                     "error" => {
                         ws = None;
@@ -1142,5 +1194,33 @@ mod tests {
         let p = point("ANT", "", &cs(&levered(&m[109..], 1.2), 109), &cs(&m, 0)).unwrap();
         assert_eq!(p.days, 10);
         assert!(p.short);
+    }
+
+    #[test]
+    fn failed_symbol_keeps_previous_candles_in_order() {
+        let m = market_path(30);
+        let empty =
+            |stocks| Group {
+                label: "해외", mcode: "SPY".into(), rf: 0.04, market: cs(&m, 0), stocks, errors: vec![]
+            };
+        let prev = empty(vec![("AAPL".into(), cs(&m, 0)), ("ANT".into(), cs(&m[20..], 20))]);
+        let not_found = || -> anyhow::Error {
+            toss_ticker::ApiError { status: 404, path: "/api/v1/candles".into(), body: "{}".into() }.into()
+        };
+        let results = vec![
+            ("AAPL".to_string(), Ok(cs(&m, 0))),
+            ("ANT".to_string(), Err(not_found())),
+            ("NVDA".to_string(), Err(not_found())),
+        ];
+        let mut g = empty(vec![]);
+        let stale = collect_results(&mut g, results, Some(&prev));
+        assert_eq!(stale, vec!["ANT"]);
+        let codes: Vec<&str> = g.stocks.iter().map(|(c, _)| c.as_str()).collect();
+        assert_eq!(codes, vec!["AAPL", "ANT"]);
+        assert_eq!(g.stocks[1].1, prev.stocks[1].1);
+        // 이전 값도 없으면 그 종목만 실패로 표시
+        assert_eq!(g.errors.len(), 1);
+        assert_eq!(g.errors[0].0, "NVDA");
+        assert!(g.errors[0].1.contains("404"));
     }
 }
