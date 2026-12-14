@@ -18,7 +18,7 @@ use tokio_tungstenite::{
     tungstenite::{client::IntoClientRequest, http::HeaderValue, Error as WsError, Message},
     MaybeTlsStream, WebSocketStream,
 };
-use toss_ticker::{is_kr, normalize_code, with_commas, ws_error_is_benign, TokenCache, WS_URL};
+use toss_ticker::{is_kr, normalize_code, with_commas, ws_error_is_auth, ws_error_is_benign, TokenCache, WS_URL};
 
 use toss_ticker::api_get;
 
@@ -894,6 +894,14 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
                     "error" if ws_error_is_benign(&f["error"]) => {
                         // 없는 종목(404) 등 종목 단위 오류: 연결은 그대로 두고 나머지 종목 체결을 계속 받음
                         status = format!("웹소켓 오류(연결 유지): {}", f["error"]);
+                        dirty = true;
+                    }
+                    "error" if ws_error_is_auth(&f["error"]) => {
+                        // 다른 프로그램이 토큰을 새로 받아 이 토큰이 끊김 → 공유 토큰 파일을 다시 읽어 곧바로 재연결
+                        auth.invalidate();
+                        ws = None;
+                        status = "토큰이 무효가 됨 (다른 프로그램이 재발급) — 공유 토큰으로 재연결".to_string();
+                        retry_at = Instant::now() + Duration::from_secs(1);
                         dirty = true;
                     }
                     "error" => {

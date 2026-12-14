@@ -41,8 +41,8 @@ use tokio_tungstenite::{
     tungstenite::{client::IntoClientRequest, http::HeaderValue, Error as WsError, Message},
 };
 use toss_ticker::{
-    api_get, api_get_token, declaration, fetch_all, is_kr, load_credentials, normalize_code, with_commas, TokenCache,
-    MAX_SUBS_PER_CONN, WS_URL,
+    api_get, api_get_token, declaration, fetch_all, is_kr, is_unauthorized, load_credentials, normalize_code,
+    with_commas, ws_error_is_auth, ApiError, TokenCache, MAX_SUBS_PER_CONN, WS_URL,
 };
 
 const FRAME_MS: u64 = 250; // 체결이 몰려도 화면은 초당 4번까지만
@@ -498,6 +498,10 @@ async fn run_session(token: &str, codes: &mut Vec<String>, quotes: &mut BTreeMap
                                         sleep(Duration::from_secs(1)).await;
                                         ws.send(Message::Text(declaration(codes).into())).await?;
                                     }
+                                    _ if ws_error_is_auth(&f["error"]) => {
+                                        // 다른 프로그램이 토큰을 새로 받아 이 토큰이 끊김 → 호출한 쪽이 토큰을 버리고 재연결
+                                        return Err(ApiError { status: 401, path: "웹소켓".into(), body: f["error"].to_string() }.into());
+                                    }
                                     _ => bail!("서버 에러: {}", f["error"]),
                                 }
                             }
@@ -603,6 +607,9 @@ async fn main() -> Result<()> {
             };
             let Err(e) = result else { continue };
 
+            if is_unauthorized(&e) {
+                auth.invalidate(); // 공유 토큰 파일을 다시 읽고, 그것도 무효면 재발급
+            }
             if let Some(WsError::Http(resp)) = e.downcast_ref::<WsError>() {
                 match resp.status().as_u16() {
                     401 => auth.invalidate(), // 토큰 재발급 후 재시도

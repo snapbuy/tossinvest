@@ -115,16 +115,147 @@ struct TokenResp {
     expires_in: Option<u64>,
 }
 
+/// 토큰 재발급 여유: 만료 이만큼 전부터는 쓰지 않는다
+const TOKEN_MARGIN_SECS: u64 = 60;
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+/// 디스크에 저장된 토큰
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredToken {
+    pub token: String,
+    /// 만료 시각 (유닉스 초)
+    pub expires_at: u64,
+}
+
+/// 여러 프로세스(toss-ticker 여러 개, toss-order, toss-mcp, py/ 스크립트)가 토큰 하나를 같이 쓰게 하는 파일 저장소.
+///
+/// 토스 토큰은 새로 발급하면 이전 토큰이 무효가 된다 (auth-revoked). 프로세스마다 따로 발급하면
+/// 서로의 토큰을 끊으며 재연결을 반복하므로, 유효한 토큰은 파일에서 재사용하고 만료됐을 때만
+/// 잠금(`token.lock`, flock)을 잡고 한 프로세스만 새로 발급한다.
+///
+/// 파일 형식은 `py/token_manager.py`·`py/refresh_token.py`와 같다:
+///   `access_token`(토큰 한 줄), `token_meta.json`(`expires_at` 유닉스 초), `token.lock`
+/// 위치: `$TOSS_TOKEN_DIR`, 없으면 `~/.config/tossinvest`. `TOSS_TOKEN_DIR=off`면 공유하지 않음.
+#[derive(Debug, Clone)]
+pub struct TokenStore {
+    dir: std::path::PathBuf,
+}
+
+impl TokenStore {
+    pub fn new(dir: impl Into<std::path::PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    /// 환경변수·HOME으로 정한 기본 저장소 (공유를 끄면 None)
+    pub fn from_env() -> Option<Self> {
+        match std::env::var("TOSS_TOKEN_DIR") {
+            Ok(d) if d.is_empty() || d.eq_ignore_ascii_case("off") => None,
+            Ok(d) => Some(Self::new(d)),
+            Err(_) => {
+                std::env::var("HOME").ok().map(|h| Self::new(std::path::Path::new(&h).join(".config/tossinvest")))
+            }
+        }
+    }
+
+    fn path(&self, name: &str) -> std::path::PathBuf {
+        self.dir.join(name)
+    }
+
+    /// 다른 프로세스와 겹치지 않게 잠근다 (파일을 닫으면 풀림)
+    pub fn lock(&self) -> Result<std::fs::File> {
+        self.ensure_dir()?;
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.path("token.lock"))
+            .with_context(|| format!("{} 열기 실패", self.path("token.lock").display()))?;
+        f.lock().context("토큰 잠금 실패")?;
+        Ok(f)
+    }
+
+    fn ensure_dir(&self) -> Result<()> {
+        std::fs::create_dir_all(&self.dir).with_context(|| format!("{} 만들기 실패", self.dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700));
+        }
+        Ok(())
+    }
+
+    /// 저장된 토큰. 파일이 없거나 깨졌거나 다른 client_id로 발급된 것이면 None
+    pub fn read(&self, client_id: &str) -> Option<StoredToken> {
+        let meta: Value = serde_json::from_str(&std::fs::read_to_string(self.path("token_meta.json")).ok()?).ok()?;
+        if meta["client_id"].as_str().is_some_and(|c| c != client_id) {
+            return None;
+        }
+        let expires_at = meta["expires_at"].as_u64().or_else(|| meta["expires_at"].as_f64().map(|f| f as u64))?;
+        let token = std::fs::read_to_string(self.path("access_token")).ok()?.trim().to_string();
+        (!token.is_empty()).then_some(StoredToken { token, expires_at })
+    }
+
+    pub fn write(&self, client_id: &str, token: &str, expires_in: u64, now: u64) -> Result<()> {
+        self.ensure_dir()?;
+        let meta = json!({
+            "token_type": "Bearer",
+            "expires_in": expires_in,
+            "issued_at": now,
+            "expires_at": now + expires_in,
+            "client_id": client_id,
+        });
+        // 메타를 먼저 쓰면 잠깐 "새 만료시각 + 옛 토큰"이 보일 수 있어 토큰을 먼저 쓴다 (어차피 읽기·쓰기는 잠금 안에서)
+        self.write_atomic("access_token", &format!("{token}\n"))?;
+        self.write_atomic("token_meta.json", &format!("{}\n", serde_json::to_string_pretty(&meta)?))
+    }
+
+    fn write_atomic(&self, name: &str, content: &str) -> Result<()> {
+        use std::io::Write;
+        let path = self.path(name);
+        let tmp = self.path(&format!(".{name}.{}.tmp", std::process::id()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp).with_context(|| format!("{} 쓰기 실패", tmp.display()))?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, &path).with_context(|| format!("{} 저장 실패", path.display()))
+    }
+}
+
+/// 토큰 캐시. 메모리 캐시 + (가능하면) 프로세스 간 공유 파일 [`TokenStore`].
 pub struct TokenCache {
     http: reqwest::Client,
     client_id: String,
     client_secret: String,
     token: Option<(String, Instant)>,
+    store: Option<TokenStore>,
+    /// 401·auth-revoked로 무효가 확인된 토큰. 파일에 같은 토큰이 있어도 다시 쓰지 않는다
+    revoked: Option<String>,
+    store_warned: bool,
 }
 
 impl TokenCache {
     pub fn new(client_id: String, client_secret: String) -> Self {
-        Self { http: reqwest::Client::new(), client_id, client_secret, token: None }
+        Self::with_store(client_id, client_secret, TokenStore::from_env())
+    }
+
+    pub fn with_store(client_id: String, client_secret: String, store: Option<TokenStore>) -> Self {
+        Self {
+            http: reqwest::Client::builder().timeout(Duration::from_secs(15)).build().unwrap_or_default(),
+            client_id,
+            client_secret,
+            token: None,
+            store,
+            revoked: None,
+            store_warned: false,
+        }
     }
 
     /// 웹소켓 인증은 handshake 때 1회뿐 → 재연결할 때마다 호출. 유효하면 캐시 재사용.
@@ -134,6 +265,53 @@ impl TokenCache {
                 return Ok(tok.clone());
             }
         }
+        let Some(store) = self.store.clone() else { return self.issue(None).await };
+        let lock = match tokio::task::spawn_blocking({
+            let store = store.clone();
+            move || store.lock()
+        })
+        .await
+        {
+            Ok(Ok(f)) => f,
+            Ok(Err(e)) => {
+                self.warn_store(&e);
+                return self.issue(None).await;
+            }
+            Err(e) => {
+                self.warn_store(&anyhow::anyhow!("{e}"));
+                return self.issue(None).await;
+            }
+        };
+        // 잠금 안: 다른 프로세스가 이미 새로 받아 뒀으면 그걸 쓴다
+        let now = unix_now();
+        if let Some(t) = store.read(&self.client_id).filter(|t| self.usable(t, now)) {
+            self.remember(&t.token, t.expires_at - now);
+            drop(lock);
+            return Ok(t.token);
+        }
+        let r = self.issue(Some(&store)).await;
+        drop(lock);
+        r
+    }
+
+    /// 파일 토큰을 써도 되는지: 만료 여유가 있고, 무효로 확인된 토큰이 아님
+    fn usable(&self, t: &StoredToken, now: u64) -> bool {
+        t.expires_at > now + TOKEN_MARGIN_SECS && self.revoked.as_deref() != Some(t.token.as_str())
+    }
+
+    fn remember(&mut self, token: &str, ttl: u64) {
+        let ttl = ttl.saturating_sub(TOKEN_MARGIN_SECS);
+        self.token = Some((token.to_string(), Instant::now() + Duration::from_secs(ttl)));
+    }
+
+    fn warn_store(&mut self, e: &anyhow::Error) {
+        if !self.store_warned {
+            eprintln!("경고: 토큰 공유 파일을 쓸 수 없어 이 프로세스만 따로 발급합니다 ({e:#}). 다른 toss 프로그램의 토큰이 끊길 수 있습니다");
+            self.store_warned = true;
+        }
+    }
+
+    async fn issue(&mut self, store: Option<&TokenStore>) -> Result<String> {
         let resp = self
             .http
             .post(TOKEN_URL)
@@ -149,14 +327,36 @@ impl TokenCache {
             bail!("토큰 발급 실패: {} {}", resp.status(), read_body(resp).await);
         }
         let t: TokenResp = resp.json().await.context("토큰 응답 파싱 실패")?;
-        let ttl = t.expires_in.unwrap_or(3600).saturating_sub(60); // 여유 60초
-        self.token = Some((t.access_token.clone(), Instant::now() + Duration::from_secs(ttl)));
+        let expires_in = t.expires_in.unwrap_or(3600);
+        if let Some(store) = store {
+            if let Err(e) = store.write(&self.client_id, &t.access_token, expires_in, unix_now()) {
+                self.warn_store(&e);
+            }
+        }
+        self.remember(&t.access_token, expires_in);
+        self.revoked = None;
         Ok(t.access_token)
     }
 
+    /// 401·auth-revoked를 받았을 때. 다음 [`get`](Self::get)은 공유 파일을 다시 읽고,
+    /// 거기 있는 토큰도 이 무효 토큰과 같을 때만 새로 발급한다.
     pub fn invalidate(&mut self) {
-        self.token = None;
+        if let Some((tok, _)) = self.token.take() {
+            self.revoked = Some(tok);
+        }
     }
+}
+
+/// 웹소켓 `"error"` 프레임의 `error`가 토큰 무효(다른 프로세스가 재발급 등)를 뜻하는지.
+/// 그렇다면 [`TokenCache::invalidate`] 후 다시 연결해야 한다.
+pub fn ws_error_is_auth(err: &Value) -> bool {
+    let code = err["code"].as_str().unwrap_or("").to_ascii_lowercase();
+    err["status"].as_u64() == Some(401)
+        || code == "401"
+        || code.contains("auth-revoked")
+        || code.contains("unauthorized")
+        || code.contains("token-expired")
+        || code.contains("invalid-token")
 }
 
 // ───────────────────────── REST 조회 ─────────────────────────
@@ -489,5 +689,100 @@ mod api_tests {
         let got: Vec<String> = out.into_iter().map(|(_, r)| r.unwrap()).collect();
         let want: Vec<String> = keys.iter().map(|k| format!("{k}:tok")).collect();
         assert_eq!(got, want);
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::*;
+
+    fn temp_store(name: &str) -> TokenStore {
+        let dir = std::env::temp_dir().join(format!("toss-token-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        TokenStore::new(dir)
+    }
+
+    fn cache(store: &TokenStore) -> TokenCache {
+        TokenCache::with_store("cid".into(), "secret".into(), Some(store.clone()))
+    }
+
+    #[test]
+    fn write_then_read_roundtrip_with_private_permissions() {
+        let st = temp_store("rw");
+        st.write("cid", "tok-1", 3600, 1_000).unwrap();
+        assert_eq!(st.read("cid"), Some(StoredToken { token: "tok-1".into(), expires_at: 4_600 }));
+        // 다른 client_id로 발급된 토큰은 쓰지 않음
+        assert_eq!(st.read("other"), None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &str| std::fs::metadata(st.path(p)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode("access_token"), 0o600);
+            assert_eq!(mode("token_meta.json"), 0o600);
+        }
+        // 임시 파일이 남지 않음
+        let leftovers: Vec<_> = std::fs::read_dir(&st.dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn reads_files_written_by_python_scripts() {
+        // py/token_manager.py 형식: client_id 없음, expires_at이 실수일 수도 있음
+        let st = temp_store("py");
+        std::fs::create_dir_all(&st.dir).unwrap();
+        std::fs::write(st.path("access_token"), "py-token\n").unwrap();
+        std::fs::write(st.path("token_meta.json"), r#"{"expires_at": 1999999999.5, "expires_in": 86400}"#).unwrap();
+        assert_eq!(st.read("any"), Some(StoredToken { token: "py-token".into(), expires_at: 1_999_999_999 }));
+        std::fs::write(st.path("token_meta.json"), "깨진 파일").unwrap();
+        assert_eq!(st.read("any"), None);
+    }
+
+    #[tokio::test]
+    async fn valid_shared_token_is_reused_without_issuing() {
+        let st = temp_store("reuse");
+        st.write("cid", "shared", 3600, unix_now()).unwrap();
+        // 두 프로세스(캐시 두 개)가 같은 토큰을 받는다. 네트워크를 타면 이 테스트는 실패한다
+        let (mut a, mut b) = (cache(&st), cache(&st));
+        assert_eq!(a.get().await.unwrap(), "shared");
+        assert_eq!(b.get().await.unwrap(), "shared");
+    }
+
+    #[tokio::test]
+    async fn after_revocation_a_token_refreshed_by_another_process_is_picked_up() {
+        let st = temp_store("revoked");
+        st.write("cid", "old", 3600, unix_now()).unwrap();
+        let mut a = cache(&st);
+        assert_eq!(a.get().await.unwrap(), "old");
+        // 다른 프로세스가 재발급 → a의 토큰이 끊김(401 / auth-revoked)
+        st.write("cid", "new", 3600, unix_now()).unwrap();
+        a.invalidate();
+        assert_eq!(a.get().await.unwrap(), "new");
+    }
+
+    #[test]
+    fn revoked_or_nearly_expired_file_tokens_are_not_used() {
+        let st = temp_store("usable");
+        let mut c = cache(&st);
+        let now = 10_000;
+        let t = |tok: &str, exp: u64| StoredToken { token: tok.into(), expires_at: exp };
+        assert!(c.usable(&t("a", now + 3600), now));
+        assert!(!c.usable(&t("a", now + TOKEN_MARGIN_SECS), now), "만료 직전은 재발급");
+        c.token = Some(("a".into(), Instant::now() + Duration::from_secs(60)));
+        c.invalidate();
+        assert!(!c.usable(&t("a", now + 3600), now), "무효로 확인된 토큰은 파일에 있어도 다시 쓰지 않음");
+        assert!(c.usable(&t("b", now + 3600), now));
+    }
+
+    #[test]
+    fn auth_errors_from_websocket_are_recognized() {
+        assert!(ws_error_is_auth(&json!({"code": "auth-revoked", "message": "token is no longer valid"})));
+        assert!(ws_error_is_auth(&json!({"code": "unauthorized"})));
+        assert!(ws_error_is_auth(&json!({"status": 401})));
+        assert!(!ws_error_is_auth(&json!({"code": "server-shutdown"})));
+        assert!(!ws_error_is_auth(&json!({"code": "rate-limit-exceeded"})));
     }
 }

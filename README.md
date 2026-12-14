@@ -11,6 +11,11 @@ TOSS 증권 API를 사용해서 시장 모니터링 및 전략매매를 Rust로 
 자격증명은 `TOSS_CLIENT_ID` / `TOSS_CLIENT_SECRET` 환경변수, 없으면 `~/.config/toss/credentials`
 (또는 `$TOSS_CREDENTIALS_FILE`)에서 `KEY=VALUE` 형식으로 읽습니다. 파일은 `chmod 600` 권장.
 
+토큰은 새로 발급하면 이전 토큰이 끊기므로, 모든 프로그램(여러 `toss-ticker` 창, `toss-order`, `toss-mcp`,
+`py/` 스크립트)이 `~/.config/tossinvest/access_token`을 함께 씁니다. 유효한 토큰은 재사용하고 만료됐을 때만
+한 프로그램이 잠금을 잡고 재발급합니다. 위치는 `TOSS_TOKEN_DIR`로 바꿀 수 있고(Docker는 `/data/token`),
+`TOSS_TOKEN_DIR=off`면 공유하지 않습니다.
+
 ## 빌드
 
 ```bash
