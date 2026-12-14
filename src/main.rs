@@ -181,11 +181,16 @@ fn orderbook_header(code: &str, q: &Quote) -> String {
     const RST: &str = "\x1b[0m";
     let title = orderbook_title(code, q);
     let c = change_color(q);
-    match change_rate(q) {
+    let head = match change_rate(q) {
         Some(r) if r > 0.0 => format!("[{title} {c}+{r:.2}%{RST} 호가]"),
         Some(r) if r < 0.0 => format!("[{title} {c}{r:.2}%{RST} 호가]"),
         Some(_) => format!("[{title} 0.00% 호가]"),
         None => format!("[{title} 호가]"),
+    };
+    // 마지막 체결의 체결량 (실시간 체결이 올 때마다 갱신, 아직 없으면 생략)
+    match q.volume.trim() {
+        "" => head,
+        v => format!("{head}  체결량 {}", with_commas(v).unwrap_or_else(|| v.to_string())),
     }
 }
 
@@ -566,6 +571,17 @@ mod tests {
         assert_eq!(change_color(&q("69300")), "\x1b[1;34m");
         assert_eq!(change_color(&q("70000")), "");
         assert_eq!(change_color(&Quote { price: "1".into(), ..Default::default() }), "");
+    }
+
+    #[test]
+    fn header_shows_last_trade_volume() {
+        let mut quotes = BTreeMap::new();
+        quotes.insert("005930".to_string(), Quote { name: "삼성전자".into(), ..Default::default() });
+        assert_eq!(orderbook_header("005930", &quotes["005930"]), "[삼성전자(005930) 호가]");
+        apply_message(&mut quotes, "trade:kr:005930", &serde_json::json!({"price": "71400", "volume": "1234"}));
+        assert_eq!(orderbook_header("005930", &quotes["005930"]), "[삼성전자(005930) 호가]  체결량 1,234");
+        apply_message(&mut quotes, "trade:kr:005930", &serde_json::json!({"price": "71500", "volume": "7"}));
+        assert_eq!(orderbook_header("005930", &quotes["005930"]), "[삼성전자(005930) 호가]  체결량 7");
     }
 
     #[test]
