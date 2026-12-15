@@ -12,7 +12,7 @@
 //! 실현수익률·시장수익률·알파를 다시 그린다. β는 일봉 기준.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     io::{IsTerminal, Write},
     time::{Duration, Instant},
 };
@@ -22,17 +22,16 @@ use futures_util::SinkExt;
 use serde_json::Value;
 use tokio::time::interval;
 use tokio_tungstenite::tungstenite::Message;
+use toss_ticker::candles::{fetch_daily, fetch_daily_token};
 use toss_ticker::{
-    api_get, api_get_token, fetch_all, is_kr, is_not_found, is_unauthorized, normalize_code, ws_error_is_auth,
-    ws_error_is_benign, TokenCache, MAX_SUBS_PER_CONN,
+    api_get, fetch_all, is_kr, normalize_code, ws_error_is_auth, ws_error_is_benign, TokenCache, MAX_SUBS_PER_CONN,
 };
 
 use crate::{
-    chart::{parse_candles, term_size, Candle},
+    chart::{term_size, Candle},
     watch,
 };
 
-const PAGE: usize = 200;
 const FETCH_CONCURRENCY: usize = 8;
 const MAX_DAYS: usize = 1000;
 const MIN_DAYS: usize = 30;
@@ -709,19 +708,6 @@ pub fn render(s: &Sml, width: usize, height: usize, color: bool) -> String {
 
 // ───────────────────────── 데이터 ─────────────────────────
 
-/// 일봉 count개 (오래된 봉이 먼저). 401이면 토큰을 새로 받아 한 번 더.
-async fn fetch_daily(http: &reqwest::Client, auth: &mut TokenCache, symbol: &str, count: usize) -> Result<Vec<Candle>> {
-    let token = auth.get().await?;
-    match fetch_daily_token(http, &token, symbol, count).await {
-        Err(e) if is_unauthorized(&e) => {
-            auth.invalidate();
-            let token = auth.get().await?;
-            fetch_daily_token(http, &token, symbol, count).await
-        }
-        r => r,
-    }
-}
-
 async fn fetch_names(http: &reqwest::Client, auth: &mut TokenCache, codes: &[String]) -> HashMap<String, String> {
     let mut m = HashMap::new();
     for chunk in codes.chunks(50) {
@@ -900,39 +886,6 @@ fn collect_results(g: &mut Group, results: Vec<(String, Result<Vec<Candle>>)>, p
         }
     }
     stale
-}
-
-/// 일봉 count개를 주어진 토큰으로 페이지를 넘기며 받는다 (오래된 봉이 먼저)
-async fn fetch_daily_token(http: &reqwest::Client, token: &str, symbol: &str, count: usize) -> Result<Vec<Candle>> {
-    let mut before: Option<String> = None;
-    let mut out: Vec<Candle> = Vec::new();
-    let mut seen = HashSet::new();
-    while out.len() < count {
-        let n = (count - out.len()).min(PAGE).to_string();
-        let mut q = vec![("symbol", symbol), ("interval", "1d"), ("count", n.as_str()), ("adjusted", "true")];
-        if let Some(b) = &before {
-            q.push(("before", b.as_str()));
-        }
-        let result = match api_get_token(http, token, "/api/v1/candles", &q).await {
-            Ok(r) => r,
-            // 갓 상장한 종목은 상장일 이전 페이지를 404로 답하기도 한다: 받은 데까지가 전체 이력
-            Err(e) if before.is_some() && !out.is_empty() && is_not_found(&e) => break,
-            Err(e) => return Err(e),
-        };
-        let before_len = out.len();
-        for c in parse_candles(&result) {
-            if seen.insert(c.ts.clone()) {
-                out.push(c);
-            }
-        }
-        before = result["nextBefore"].as_str().map(String::from);
-        if before.is_none() || out.len() == before_len {
-            break;
-        }
-    }
-    out.truncate(count);
-    out.reverse();
-    Ok(out)
 }
 
 /// 전체 화면 (그룹별 그래프 + 표)

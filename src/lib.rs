@@ -1,6 +1,8 @@
 //! 토스증권 Open API 공용 코드 (터미널 뷰어 `toss-ticker`와 MCP 서버 `toss-mcp`가 공유)
 
+pub mod candles;
 pub mod hub;
+pub mod strategy;
 
 use std::time::{Duration, Instant};
 

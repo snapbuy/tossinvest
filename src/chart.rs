@@ -22,7 +22,7 @@ use toss_ticker::{is_kr, normalize_code, with_commas, ws_error_is_auth, ws_error
 use toss_ticker::api_get;
 
 const MAX_COUNT: usize = 1000;
-const PAGE: usize = 200;
+use toss_ticker::candles::PAGE;
 const VOL_ROWS: usize = 3;
 const MIN_EVERY_SECS: u64 = 5;
 const RESYNC_SECS: u64 = 60;
@@ -156,38 +156,7 @@ fn before_arg(s: &str) -> String {
 
 // ───────────────────────── 데이터 ─────────────────────────
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct Candle {
-    pub ts: String,
-    pub o: f64,
-    pub h: f64,
-    pub l: f64,
-    pub c: f64,
-    pub v: f64,
-}
-
-fn num(v: &Value) -> Option<f64> {
-    v.as_str().and_then(|s| s.parse().ok()).or_else(|| v.as_f64())
-}
-
-/// 응답 `result.candles`(최신이 먼저) → 봉 목록 (응답 순서 그대로). 값이 빠진 봉은 건너뜀
-pub fn parse_candles(result: &Value) -> Vec<Candle> {
-    result["candles"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|c| {
-            Some(Candle {
-                ts: c["timestamp"].as_str()?.to_string(),
-                o: num(&c["openPrice"])?,
-                h: num(&c["highPrice"])?,
-                l: num(&c["lowPrice"])?,
-                c: num(&c["closePrice"])?,
-                v: num(&c["volume"]).unwrap_or(0.0),
-            })
-        })
-        .collect()
-}
+pub use toss_ticker::candles::{num, parse_candles, Candle};
 
 /// count개까지 페이지를 넘기며 받는다. 반환은 오래된 봉이 먼저. (봉, 통화)
 async fn fetch(
