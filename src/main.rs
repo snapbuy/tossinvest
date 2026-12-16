@@ -14,7 +14,7 @@
 //! 차트: toss-ticker chart <종목> [-d 일봉|-m 분봉] [-n N] [--line] [--once]
 //!   (자세한 옵션은 toss-ticker chart --help)
 //!
-//! 증권시장선: toss-ticker sml [종목...] [-n 거래일] [--rf PCT] [--rm PCT] [--once]
+//! 증권시장선: toss-ticker sml [kr|us] [종목...] [-n 거래일] [--rf PCT] [--rm PCT] [--once]
 //!   (베타 vs 실현수익률, CAPM. 실시간 체결로 수익률·알파 갱신. 자세한 옵션은 toss-ticker sml --help)
 //!
 //! 관심종목: toss-ticker watch [kr|us] [add|rm|list|clear] [종목...] [-s rate] [--once]
@@ -22,6 +22,7 @@
 //!   종목코드 없이 실행하면 저장된 관심종목을 실시간으로 구독합니다 (비어 있으면 삼성전자).
 
 mod chart;
+mod kfut;
 mod rank;
 mod sml;
 mod watch;
