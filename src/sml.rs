@@ -1056,6 +1056,9 @@ mod tests {
         ] {
             assert_eq!(end(head, h), end(row, v), "{h} 열 어긋남\n{head}\n{row}");
         }
+        assert!(head.contains("종목 (종목코드)"));
+        assert!(row.contains("삼성전자 (005930)"));
+        assert!(out.contains("NAVER (035420)"));
         assert!(out.contains("제외: 겹치는 거래일 부족"));
         assert!(!out.contains('\x1b'));
         assert_eq!(marker(0), '1');
