@@ -6,6 +6,7 @@
 //! 휴장·장 마감 등으로 현재가가 안 오면 최근 일봉 종가로 대신 표시한다.
 //! 터미널에서는 웹소켓 체결(trade)을 구독해 현재가를 실시간으로 고치고, REST로 주기적으로 다시 맞춘다.
 //! 종목명은 GET /api/v1/stocks로 한 번만 조회.
+//! EPS는 토스 API에 없어서 네이버 증권에서 받고(1시간마다 다시 받음), PER은 현재가 ÷ EPS로 계산한다.
 
 use std::{
     collections::HashMap,
@@ -25,6 +26,7 @@ use tokio_tungstenite::{
 use toss_ticker::{is_kr, normalize_code, ws_error_is_auth, ws_error_is_benign, TokenCache, MAX_SUBS_PER_CONN};
 
 use crate::chart::fmt_price;
+use crate::fundamentals;
 use toss_ticker::{api_get, api_get_token, fetch_all};
 
 const MAX_PRICE_SYMBOLS: usize = 200; // GET /api/v1/prices 다건 조회 한도
@@ -35,6 +37,7 @@ const FRAME_MS: u64 = 250; // 체결이 몰려도 화면은 초당 4번까지만
 const PING_SECS: u64 = 60;
 const BASE_REFRESH_SECS: u64 = 600;
 const CANDLE_FETCH_CONCURRENCY: usize = 8;
+const EPS_REFRESH_SECS: u64 = 3600; // EPS는 분기마다 바뀌므로 자주 받을 필요 없음
 
 pub const USAGE: &str = "\
 사용법: toss-ticker watch [kr|us] [명령] [옵션]
@@ -56,6 +59,8 @@ pub const USAGE: &str = "\
     -s, --sort K     정렬: rate(등락률 높은 순) | code | name. 기본은 저장한 순서
     -e, --every S    REST로 전체를 다시 맞추는 주기(초, 기본 60, 최소 5)
     --once           한 번만 표시하고 끝냄 (파이프 출력이면 자동으로 한 번만)
+
+  EPS·PER: EPS는 네이버 증권에서 받은 최근 결산 기준, PER은 현재가 ÷ EPS (적자면 -)
 
   실시간: 터미널에서 실행하면 웹소켓 체결을 받아 현재가·등락을 바로 고칩니다(최대 100종목).
           장 마감·휴장이면 체결이 오지 않으므로 최근 종가를 보여 줍니다.
@@ -313,6 +318,8 @@ pub struct Row {
     pub ts: String,
     /// 현재가 API에 없어서 최근 일봉 종가로 대신 표시함
     pub from_close: bool,
+    /// 주당순이익 (네이버 증권, 최근 결산)
+    pub eps: Option<f64>,
 }
 
 impl Row {
@@ -329,6 +336,9 @@ impl Row {
             return None;
         }
         Some((p - b, (p - b) / b))
+    }
+    pub fn per(&self) -> Option<f64> {
+        fundamentals::per(self.price, self.eps)
     }
 }
 
@@ -395,15 +405,17 @@ pub(crate) fn clip(s: &str, n: usize) -> String {
 pub fn render_table(rows: &[Row], color: bool) -> String {
     let (red, blue, rst) = if color { ("\x1b[31m", "\x1b[34m", "\x1b[0m") } else { ("", "", "") };
     let mut out = format!(
-        "{} {} {} {} {}  {}\n",
+        "{} {} {} {} {} {} {}  {}\n",
         left("종목", 8),
         left("종목명", 20),
         right("현재가", 12),
         right("전일대비", 12),
         right("등락률", 9),
+        right("EPS", 10),
+        right("PER", 7),
         "시각"
     );
-    out += &"-".repeat(78);
+    out += &"-".repeat(97);
     out += "\n";
     for r in rows {
         let krw = r.krw();
@@ -429,18 +441,26 @@ pub fn render_table(rows: &[Row], color: bool) -> String {
             None => ("-".into(), "-".into(), ""),
         };
         let price = if !krw && r.price.is_some() { format!("${price}") } else { price };
+        let eps = match r.eps {
+            Some(e) if krw => fmt_price(e, true),
+            Some(e) => format!("{}${}", if e < 0.0 { "-" } else { "" }, fmt_price(e.abs(), false)),
+            None => "-".into(),
+        };
+        let per = r.per().map(|p| format!("{p:.2}")).unwrap_or_else(|| "-".into());
         let ts = if r.from_close {
             format!("{} 종가", r.ts.get(..10).unwrap_or(&r.ts))
         } else {
             r.ts.get(11..19).unwrap_or(&r.ts).to_string()
         };
         out += &format!(
-            "{} {} {c}{} {} {}{rst}  {ts}\n",
+            "{} {} {c}{} {} {}{rst} {} {}  {ts}\n",
             left(&r.code, 8),
             left(&clip(&r.name, 20), 20),
             right(&price, 12),
             right(&chg, 12),
             right(&rate, 9),
+            right(&eps, 10),
+            right(&per, 7),
         );
     }
     out
@@ -452,6 +472,10 @@ struct Fetcher {
     names: HashMap<String, String>,
     bases: HashMap<String, Daily>,
     bases_at: Option<Instant>,
+    /// 네이버 증권용 (토스 API 토큰을 쓰지 않음)
+    naver: reqwest::Client,
+    eps: HashMap<String, Option<f64>>,
+    eps_at: Option<Instant>,
 }
 
 impl Fetcher {
@@ -503,6 +527,19 @@ impl Fetcher {
         }
     }
 
+    /// EPS. 1시간마다 다시 받음. 조회에 실패한 종목은 다음 갱신 때 다시 시도
+    async fn fill_eps(&mut self, codes: &[String]) {
+        if self.eps_at.is_none_or(|t| t.elapsed() > Duration::from_secs(EPS_REFRESH_SECS)) {
+            self.eps.clear();
+            self.eps_at = Some(Instant::now());
+        }
+        let missing: Vec<String> = codes.iter().filter(|c| !self.eps.contains_key(*c)).cloned().collect();
+        if missing.is_empty() {
+            return;
+        }
+        self.eps.extend(fundamentals::fetch_many(&self.naver, &missing).await);
+    }
+
     /// (행, 현재가 조회 에러). 현재가가 없거나 조회가 실패한 종목은 최근 일봉 종가로 대신 채운다.
     async fn rows(&mut self, codes: &[String]) -> Result<(Vec<Row>, Option<String>)> {
         let mut prices: HashMap<String, Value> = HashMap::new();
@@ -522,8 +559,15 @@ impl Fetcher {
         }
         self.fill_names(codes).await;
         self.fill_bases(codes).await;
-        let rows: Vec<Row> =
-            codes.iter().map(|c| build_row(c, self.names.get(c), prices.get(c), self.bases.get(c))).collect();
+        self.fill_eps(codes).await;
+        let rows: Vec<Row> = codes
+            .iter()
+            .map(|c| {
+                let mut r = build_row(c, self.names.get(c), prices.get(c), self.bases.get(c));
+                r.eps = self.eps.get(c).copied().flatten();
+                r
+            })
+            .collect();
         if rows.iter().all(|r| r.price.is_none()) {
             if let Some(e) = price_err {
                 bail!("{e}");
@@ -648,6 +692,9 @@ pub async fn run(cmd: Cmd, m: Market, auth: TokenCache) -> Result<()> {
         names: HashMap::new(),
         bases: HashMap::new(),
         bases_at: None,
+        naver: crate::quotes::client()?,
+        eps: HashMap::new(),
+        eps_at: None,
     };
     let (dim, bold, rst) = if color { ("\x1b[2m", "\x1b[1m", "\x1b[0m") } else { ("", "", "") };
     if once {
@@ -1006,6 +1053,26 @@ mod tests {
             })
             .collect();
         assert_eq!(ends[0] + "56,500".len(), ends[1] + "$190.50".len());
+    }
+
+    #[test]
+    fn table_shows_eps_and_per() {
+        let mut kr = row("005930", 174800.0, Some(171700.0));
+        kr.currency = "KRW".into();
+        kr.eps = Some(31809.0);
+        let mut us = row("AAPL", 326.97, Some(327.68));
+        us.currency = "USD".into();
+        us.eps = Some(8.97);
+        let mut loss = row("LOSS", 10.0, None);
+        loss.eps = Some(-1.5);
+        let t = render_table(&[kr, us, loss, row("XYZ", 1.0, None)], false);
+        assert!(t.contains("EPS") && t.contains("PER"), "{t}");
+        assert!(t.contains("31,809") && t.contains("5.50"), "{t}");
+        assert!(t.contains("$8.97") && t.contains("36.45"), "{t}");
+        assert!(t.contains("-$1.50"), "{t}");
+        // 적자·EPS 없음이면 PER은 "-"
+        let loss_line = t.lines().find(|l| l.starts_with("LOSS")).unwrap();
+        assert!(loss_line.split_whitespace().nth(5) == Some("-"), "{loss_line}");
     }
 
     #[test]
