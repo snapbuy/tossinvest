@@ -1,0 +1,136 @@
+//! 토스 주문 API 호출: 인증 헤더·계좌 헤더, 401 재시도, 에러 응답을 사람이 읽을 메시지로 바꾸기.
+//! 주문·취소처럼 서버 상태를 바꾸는 요청은 응답을 못 받아도 자동으로 다시 보내지 않는다.
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde_json::Value;
+use toss_ticker::{read_body, TokenCache, API_BASE};
+
+pub const COND_PATH: &str = "/api/v1/conditional-orders";
+
+pub struct Api {
+    pub http: reqwest::Client,
+    pub auth: TokenCache,
+}
+
+impl Api {
+    pub fn new(client_id: String, client_secret: String) -> Result<Self> {
+        Ok(Self {
+            http: reqwest::Client::builder().timeout(Duration::from_secs(15)).build()?,
+            auth: TokenCache::new(client_id, client_secret),
+        })
+    }
+
+    pub async fn call(
+        &mut self,
+        method: reqwest::Method,
+        path: &str,
+        query: &[(&str, &str)],
+        account: Option<i64>,
+        body: Option<&Value>,
+    ) -> Result<Value> {
+        for attempt in 0..2 {
+            let tok = self.auth.get().await?;
+            let mut req = self.http.request(method.clone(), format!("{API_BASE}{path}")).query(query).bearer_auth(&tok);
+            if let Some(seq) = account {
+                req = req.header("X-Tossinvest-Account", seq.to_string());
+            }
+            if let Some(b) = body {
+                req = req.json(b);
+            }
+            let resp = match req.send().await {
+                Ok(r) => r,
+                // 조회(GET)는 그냥 실패. 주문·취소는 서버에 도달했을 수 있으므로 다시 보내기 전에 확인하게 한다
+                Err(e) if method != reqwest::Method::GET => bail!("{}", unsent_hint(path, body, &e)),
+                Err(e) => return Err(e).with_context(|| format!("{path} 요청 실패")),
+            };
+            let status = resp.status();
+            // 401은 요청이 처리되기 전 인증 단계 실패 → 재시도해도 주문이 중복되지 않음 (clientOrderId도 동일)
+            if status.as_u16() == 401 && attempt == 0 {
+                self.auth.invalidate();
+                continue;
+            }
+            let text = read_body(resp).await;
+            let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            // 성공인데 본문을 해석하지 못하면 결과(주문ID 등)를 모르므로 조용히 넘어가지 않는다
+            if status.is_success() && v.is_null() && !text.trim().is_empty() {
+                bail!("HTTP {status} 응답을 해석하지 못했습니다: {text}\n  요청은 처리됐을 수 있으니 `toss-order list` / `list --cond`로 확인하세요.");
+            }
+            if !status.is_success() {
+                let e = &v["error"];
+                let code = e["code"].as_str().unwrap_or("");
+                let msg = e["message"].as_str().unwrap_or("");
+                let mut out = format!("HTTP {status}");
+                if !code.is_empty() {
+                    out += &format!(" [{code}]");
+                }
+                if !msg.is_empty() {
+                    out += &format!(" {msg}");
+                }
+                if code.is_empty() && msg.is_empty() {
+                    out += &format!(" {text}");
+                }
+                if let Some(d) = e.get("data").filter(|d| !d.is_null()) {
+                    out += &format!("\n  상세: {d}");
+                }
+                if let Some(r) = e["requestId"].as_str() {
+                    out += &format!("\n  requestId: {r}");
+                }
+                match status.as_u16() {
+                    403 if code.is_empty() => {
+                        bail!("{out}\n  허용 IP 미등록일 수 있음 (WTS > Open API > 허용 IP 관리)")
+                    }
+                    _ if code == "confirm-high-value-required" => {
+                        bail!("{out}\n  1억원 이상 주문입니다. 금액을 확인했다면 --high-value를 붙여 다시 실행하세요.")
+                    }
+                    _ => bail!("{out}"),
+                }
+            }
+            return Ok(v["result"].clone());
+        }
+        bail!("인증 실패 (401)")
+    }
+
+    pub async fn get(&mut self, path: &str, query: &[(&str, &str)], account: Option<i64>) -> Result<Value> {
+        self.call(reqwest::Method::GET, path, query, account, None).await
+    }
+
+    pub async fn post(&mut self, path: &str, account: i64, body: &Value) -> Result<Value> {
+        self.call(reqwest::Method::POST, path, &[], Some(account), Some(body)).await
+    }
+
+    pub async fn account(&mut self, wanted: Option<i64>) -> Result<i64> {
+        let list = self.get("/api/v1/accounts", &[], None).await?;
+        let seqs: Vec<i64> = list.as_array().into_iter().flatten().filter_map(|a| a["accountSeq"].as_i64()).collect();
+        match wanted {
+            Some(w) if seqs.contains(&w) => Ok(w),
+            Some(w) => bail!("accountSeq {w} 계좌가 없습니다 (있는 계좌: {seqs:?})"),
+            None => seqs.first().copied().ok_or_else(|| anyhow!("주문 가능한 계좌가 없습니다")),
+        }
+    }
+}
+
+/// 주문·취소 요청이 응답 없이 실패했을 때 메시지. 접수 여부를 알 수 없으니 재실행 전에 확인하도록 안내한다.
+/// (다시 실행하면 clientOrderId가 새로 만들어져 서버가 중복을 막아 주지 못한다)
+pub fn unsent_hint(path: &str, body: Option<&Value>, e: &reqwest::Error) -> String {
+    let what = if e.is_timeout() { "응답 시간 초과" } else { "응답을 받지 못함" };
+    let mut out = format!(
+        "{path} {what}: {e}\n  \x1b[33m서버에 접수됐을 수 있습니다. 다시 실행하기 전에 반드시 확인하세요.\x1b[0m"
+    );
+    let cond = path.starts_with(COND_PATH);
+    out += if cond {
+        "\n  확인: toss-order list --cond"
+    } else {
+        "\n  확인: toss-order list  /  toss-order list --closed"
+    };
+    if let Some(cid) = body.and_then(|b| b["clientOrderId"].as_str()) {
+        out += &format!("\n  clientOrderId: {cid}");
+    }
+    out
+}
+
+pub fn client_order_id() -> String {
+    let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    format!("cli-{}-{}-{}", t.as_secs(), t.subsec_nanos(), std::process::id())
+}

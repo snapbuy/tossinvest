@@ -630,7 +630,7 @@ mod tests {
 
         // 토큰은 공유 파일에서 (네트워크 없이)
         let store = TokenStore::new(std::env::temp_dir().join(format!("toss-hub-e2e-{}", std::process::id())));
-        store.write("cid", "tok", 3600, crate::unix_now()).unwrap();
+        store.write("cid", "tok", 3600, crate::auth::unix_now()).unwrap();
         let mut hub = Hub::new(TokenCache::with_store("cid".into(), "secret".into(), Some(store)));
         hub.upstream_url = format!("ws://127.0.0.1:{up_port}/");
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
