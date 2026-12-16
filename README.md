@@ -5,7 +5,7 @@ TOSS 증권 API를 사용해서 시장 모니터링 및 전략매매를 Rust로 
 | 바이너리 | 하는 일 |
 |---|---|
 | `toss-ticker` | 터미널 시세 화면: 실시간 시세·호가, `watch`(관심종목), `chart`, `sml`(증권시장선), `--rank`(순위) |
-| `toss-order` | 주문 CLI: 매수·매도, 익절 조건주문, 미체결 조회·취소 |
+| `toss-order` | 주문 CLI: 매수·매도, 익절 조건주문, 미체결 조회·취소, 이동평균 교차 전략·백테스트 |
 | `toss-mcp` | Claude 같은 MCP 클라이언트용 **읽기 전용** 시세·잔고 서버 (주문 기능 없음) |
 
 자격증명은 `TOSS_CLIENT_ID` / `TOSS_CLIENT_SECRET` 환경변수, 없으면 `~/.config/toss/credentials`
@@ -59,6 +59,28 @@ toss-order cancel <주문ID>
 - 지정가가 현재가와 10% 넘게 다르거나 예상금액이 매수가능 금액을 넘으면 확인 화면에 경고가 뜹니다.
 - 응답 없이 끊긴 주문은 자동으로 다시 보내지 않습니다. 안내된 `clientOrderId`로 `toss-order list`에서 접수 여부를 먼저 확인하세요.
 - 전체 옵션은 `toss-order --help`.
+
+### 매매 전략: 이동평균 교차
+
+단기 이동평균(기본 20일)이 장기 이동평균(기본 60일)을 위로 뚫으면(골든크로스) 매수, 아래로 뚫으면(데드크로스)
+매도하는 전략입니다. 일봉 기준이라 하루 한 번(장 마감 후나 다음 날 장 시작 전) 직접 실행하는 용도입니다.
+
+```bash
+toss-order signal 005930                         # 20일선·60일선과 매수/매도/관망 신호 (주문 없음)
+toss-order backtest 005930 --days 750            # 과거 일봉 성과를 그냥 보유했을 때와 비교 (주문 없음)
+toss-order strategy 005930 10 --dry-run          # 신호대로 낼 주문만 확인
+toss-order strategy 005930 10                    # 매수 신호 + 미보유 → 10주 시장가 매수
+toss-order strategy AAPL --amount 200            # 미국: 매수 신호면 $200어치
+toss-order strategy AAPL 3 -p 190 --take-profit 5%   # 매수 신호면 지정가 매수 + 체결 후 +5% 익절 조건주문
+toss-order signal NVDA --fast 5 --slow 20        # 기간 바꾸기
+```
+
+- 매수 신호여도 이미 보유 중이면 사지 않고, 매도 신호면 보유수량 전부를 시장가로 매도합니다. 신호가 없으면 아무것도 하지 않습니다.
+- 주문은 일반 주문과 같은 확인 화면을 거치고 **`y`를 직접 입력해야** 전송됩니다. 반복 실행·확인 생략 옵션은 없습니다.
+- 신호는 끝난 봉으로만 계산합니다. 장중의 오늘 봉은 종가가 계속 바뀌므로 빼며, 포함하려면 `--include-today`.
+- 백테스트는 신호 다음 날 시가에 전액 매수·전량 매도하고 매매마다 `--fee`(기본 0.1%)를 뺀다고 가정합니다.
+- 전략 규칙과 기본값(기간·비용)은 [`src/strategy.rs`](src/strategy.rs)에 모여 있어 이 파일만 고치면 됩니다.
+  백테스트도 같은 함수를 쓰므로 규칙을 바꾸면 `cargo test strategy`와 `toss-order backtest`로 바로 확인할 수 있습니다.
 
 ## toss-mcp (읽기 전용)
 
