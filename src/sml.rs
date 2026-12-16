@@ -29,7 +29,7 @@ use toss_ticker::{
 
 use crate::{
     chart::{parse_candles, term_size, Candle},
-    watch,
+    kfut, watch,
 };
 
 const PAGE: usize = 200;
@@ -56,12 +56,14 @@ pub const DEFAULT_MARKET_KR: &str = "069500"; // KODEX 200
 pub const DEFAULT_MARKET_US: &str = "SPY"; // SPDR S&P 500 ETF
 
 pub const USAGE: &str = "\
-사용법: toss-ticker sml [종목...] [옵션]
+사용법: toss-ticker sml [kr|us] [종목...] [옵션]
 
   증권시장선(SML, CAPM)을 그립니다.
     선:  E(R) = rf + β × (Rm − rf)
     점:  각 종목의 (베타, 같은 기간 실현수익률). 선보다 위면 알파 +, 아래면 알파 −
   종목을 생략하면 관심종목(toss-ticker watch)을 씁니다. 국내·해외가 섞이면 시장별로 따로 그립니다.
+    kr   국내 SML만 (관심종목의 국내 종목). 종목 표 옆에 코스피200 지수 선물 시세 상자를 붙입니다
+    us   해외 SML만 (toss-ticker watch us 목록, 기본 미국 시가총액 상위 20)
 
   옵션:
     -n, --days N       분석 기간(거래일, 기본 250 ≈ 1년, 30~1000)
@@ -94,7 +96,11 @@ pub const USAGE: &str = "\
     단, 60거래일 미만(상장 직후 등)은 연율화하지 않고 그 기간의 수익률·알파를 그대로 표시
     토스 Open API에 지수 시세가 없어 지수 추종 ETF를 시장으로 씁니다.
 
+  선물 상자: 토스 Open API에 지수·선물 시세가 없어 네이버 금융 공개 시세(최근월 연결 선물)를
+            10초마다 받습니다. 거래소 규정상 지연(보통 20분) 시세이며 체결 시각을 함께 표시합니다.
+
   예: toss-ticker sml
+      toss-ticker sml kr
       toss-ticker sml 005930 000660 035420 -n 500
       toss-ticker sml NVDA AAPL TSLA --rf-us 4.0";
 
@@ -102,6 +108,7 @@ pub const USAGE: &str = "\
 
 #[derive(Debug)]
 pub struct Opts {
+    list: Option<watch::Market>, // sml kr / sml us
     symbols: Vec<String>,
     days: usize,
     rf_kr: f64,
@@ -147,6 +154,7 @@ fn pct(name: &str, s: &str) -> Result<f64> {
 
 pub fn parse_args(args: &[String]) -> Result<Opts> {
     let mut o = Opts {
+        list: None,
         symbols: Vec::new(),
         days: DEFAULT_DAYS,
         rf_kr: DEFAULT_RF_KR,
@@ -159,6 +167,17 @@ pub fn parse_args(args: &[String]) -> Result<Opts> {
         every: DEFAULT_EVERY_SECS,
         trail: DEFAULT_TRAIL,
         trail_step: DEFAULT_TRAIL_STEP,
+    };
+    let args = match args.first().map(|a| a.to_lowercase()).as_deref() {
+        Some("kr") => {
+            o.list = Some(watch::Market::Kr);
+            &args[1..]
+        }
+        Some("us") => {
+            o.list = Some(watch::Market::Us);
+            &args[1..]
+        }
+        _ => args,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -446,7 +465,14 @@ fn arrow(dx: isize, dy: isize) -> char {
 }
 
 /// SML 그래프 + 표. width·height는 그래프 영역(축 라벨 포함) 크기
+#[cfg(test)]
 pub fn render(s: &Sml, width: usize, height: usize, color: bool) -> String {
+    let (graph, table) = render_parts(s, width, height, color);
+    graph + &table
+}
+
+/// (그래프·범례, 종목 표). 표는 머리줄 1줄 + 종목마다 1줄 + 제외 종목마다 1줄 + 각주
+pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool) -> (String, String) {
     let (b, d, r) = if color { (BOLD, DIM, RST) } else { ("", "", "") };
     let col = |c: &'static str| if color { c } else { "" };
     let mut out = String::new();
@@ -649,6 +675,7 @@ pub fn render(s: &Sml, width: usize, height: usize, color: bool) -> String {
     );
 
     // 표
+    let graph = std::mem::take(&mut out);
     out += &format!(
         "{b}{}{}{}{}{}{}{}{}{r}\n",
         padr("", 3),
@@ -704,7 +731,7 @@ pub fn render(s: &Sml, width: usize, height: usize, color: bool) -> String {
             "{d}  {MIN_ANNUALIZE_DAYS}거래일 미만은 연율화하지 않고 그 기간의 수익률·알파를 그대로 표시 (그래프에선 SML에서 기간 알파만큼 떨어진 곳){r}\n"
         );
     }
-    out
+    (graph, out)
 }
 
 // ───────────────────────── 데이터 ─────────────────────────
@@ -935,16 +962,38 @@ async fn fetch_daily_token(http: &reqwest::Client, token: &str, symbol: &str, co
     Ok(out)
 }
 
-/// 전체 화면 (그룹별 그래프 + 표)
-fn screen(groups: &[Group], names: &HashMap<String, String>, o: &Opts, color: bool) -> String {
+/// 전체 화면 (그룹별 그래프 + 표). `fut`가 있으면 국내 표 옆에 코스피200 선물 상자
+fn screen(
+    groups: &[Group],
+    names: &HashMap<String, String>,
+    o: &Opts,
+    color: bool,
+    fut: Option<&kfut::State>,
+) -> String {
     let (tw, th) = term_size();
     let n = groups.len().max(1);
     let mut out = String::new();
     for (i, g) in groups.iter().enumerate() {
         let s = build(g, names, o.rm);
         let reserve = 10 + s.points.len() + s.skipped.len();
-        let h = o.height.unwrap_or_else(|| (th.saturating_sub(2) / n).saturating_sub(reserve).clamp(8, 30));
-        out += &render(&s, tw.min(140), h, color);
+        let mut h = o.height.unwrap_or_else(|| (th.saturating_sub(2) / n).saturating_sub(reserve).clamp(8, 30));
+        let w = tw.min(140);
+        let bx = fut.filter(|_| is_kr(&g.mcode)).map(|st| kfut::render_box(st, color));
+        let (mut graph, mut table) = render_parts(&s, w, h, color);
+        if let Some(bx) = bx {
+            let pair = 1 + s.points.len() + s.skipped.len();
+            let mut joined = kfut::beside(&table, pair, &bx, tw);
+            // 상자 때문에 늘어난 줄만큼 그래프를 줄여 한 화면에 맞춤
+            let extra = joined.lines().count().saturating_sub(table.lines().count());
+            if extra > 0 && o.height.is_none() && h > 8 {
+                h = h.saturating_sub(extra).max(8);
+                (graph, table) = render_parts(&s, w, h, color);
+                joined = kfut::beside(&table, pair, &bx, tw);
+            }
+            table = joined;
+        }
+        out += &graph;
+        out += &table;
         if i + 1 < groups.len() {
             out.push('\n');
         }
@@ -1005,14 +1054,30 @@ async fn resync_groups(
     (groups, notes.join(" · "))
 }
 
-pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
+/// 그릴 종목: 인자로 준 종목, 없으면 목록(kr/us, 기본 관심종목). kr·us면 그 시장 종목만 남긴다
+fn pick_symbols(o: &Opts, load: impl Fn(watch::Market) -> Vec<String>) -> Result<Vec<String>> {
     let mut symbols = o.symbols.clone();
     if symbols.is_empty() {
-        symbols = watch::load().unwrap_or_default();
-        if symbols.is_empty() {
-            bail!("종목이 없습니다. `toss-ticker sml 005930 000660`처럼 주거나 `toss-ticker watch add ...`로 관심종목을 추가하세요\n\n{USAGE}");
-        }
+        symbols = load(o.list.unwrap_or_default());
     }
+    match o.list {
+        Some(watch::Market::Kr) => symbols.retain(|c| is_kr(c)),
+        Some(watch::Market::Us) => symbols.retain(|c| !is_kr(c)),
+        None => {}
+    }
+    if symbols.is_empty() {
+        let which = match o.list {
+            Some(watch::Market::Kr) => "국내 ",
+            Some(watch::Market::Us) => "해외 ",
+            None => "",
+        };
+        bail!("{which}종목이 없습니다. `toss-ticker sml 005930 000660`처럼 주거나 `toss-ticker watch add ...`로 관심종목을 추가하세요\n\n{USAGE}");
+    }
+    Ok(symbols)
+}
+
+pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
+    let symbols = pick_symbols(&o, |m| watch::load_market(m).unwrap_or_default())?;
     let http = reqwest::Client::builder().timeout(Duration::from_secs(15)).build()?;
     let tty = std::io::stdout().is_terminal();
     let color = tty && std::env::var_os("NO_COLOR").is_none();
@@ -1030,11 +1095,20 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
     all.extend(specs.iter().map(|g| g.1.clone()));
     let names = fetch_names(&http, &mut auth, &all).await;
 
+    // sml kr: 국내 표 옆 코스피200 선물 상자 (네이버 공개 시세, 토스 API에는 선물이 없음)
+    let fut_http = if o.list == Some(watch::Market::Kr) { Some(kfut::client()?) } else { None };
+    let mut fut = kfut::State::default();
+    if let Some(h) = &fut_http {
+        fut.update(kfut::fetch(h).await);
+    }
+
     let mut groups = load_all(&http, &mut auth, &specs, o.window(), tty).await?;
     if once {
-        print!("{}", screen(&groups, &names, &o, color));
+        print!("{}", screen(&groups, &names, &o, color, fut_http.as_ref().map(|_| &fut)));
         return Ok(());
     }
+    let mut fut_tick = interval(Duration::from_secs(kfut::POLL_SECS));
+    fut_tick.tick().await; // 방금 받았으므로 첫 tick 소비
 
     // ── 실시간: 베타는 일봉으로 두고, 오늘 체결가로 마지막 종가를 고쳐 실현수익률·시장수익률·알파를 다시 그림 ──
     // 장이 닫혀 있으면 체결이 오지 않으므로 마지막 종가 그대로. 주기적으로 일봉 전체를 다시 받아 새 날 봉을 붙임.
@@ -1093,7 +1167,7 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
                     if !rest_status.is_empty() {
                         scr += &format!("{dim}{rest_status}{rst}\n");
                     }
-                    scr += &screen(&groups, &names, &o, color);
+                    scr += &screen(&groups, &names, &o, color, fut_http.as_ref().map(|_| &fut));
                     let body = scr.replace('\n', "\x1b[K\n");
                     let mut out = std::io::stdout().lock();
                     let _ = write!(out, "\x1b[H{body}\x1b[K\x1b[J");
@@ -1106,6 +1180,13 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
                 groups = fresh;
                 rest_status = note;
                 dirty = true;
+            }
+            _ = fut_tick.tick(), if fut_http.is_some() => {
+                if let Some(h) = &fut_http {
+                    let (before, had_err) = (fut.quote.clone(), fut.error.is_some());
+                    fut.update(kfut::fetch(h).await);
+                    dirty |= fut.quote != before || fut.error.is_some() != had_err;
+                }
             }
             _ = ping.tick(), if ws.is_some() => {
                 if let Some(sock) = ws.as_mut() {
@@ -1550,6 +1631,26 @@ mod tests {
         // 궤적이 없으면 범례도 없음
         let out = render(&sml_with(vec![pt("NVDA", 1.9, 0.55, 0.14, 250)]), 80, 16, false);
         assert!(!out.contains('∘') && !out.contains("궤적"));
+    }
+
+    #[test]
+    fn kr_us_list_argument() {
+        let lists = |m: watch::Market| match m {
+            watch::Market::Kr => vec!["005930".to_string(), "AAPL".into(), "000660".into()],
+            watch::Market::Us => vec!["NVDA".to_string(), "AAPL".into()],
+        };
+        let o = args("kr --once").unwrap();
+        assert_eq!(o.list, Some(watch::Market::Kr));
+        assert_eq!(pick_symbols(&o, lists).unwrap(), vec!["005930", "000660"]);
+        let o = args("US").unwrap();
+        assert_eq!(pick_symbols(&o, lists).unwrap(), vec!["NVDA", "AAPL"]);
+        // 목록 이름 없이: 관심종목 그대로 (국내·해외 섞임)
+        let o = args("").unwrap();
+        assert_eq!((o.list, pick_symbols(&o, lists).unwrap().len()), (None, 3));
+        // kr + 종목 지정: 국내만
+        let o = args("kr 035420 NVDA").unwrap();
+        assert_eq!(pick_symbols(&o, lists).unwrap(), vec!["035420"]);
+        assert!(pick_symbols(&args("kr NVDA").unwrap(), lists).is_err());
     }
 
     #[test]
