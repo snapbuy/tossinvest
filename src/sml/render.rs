@@ -363,15 +363,15 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool) -> (Strin
             chg,
             pctf(alpha),
             if p.short {
-                let unit = if p.periodic { " 기간(연율화 안 함)" } else { "" };
+                // 짧은 기간 표시는 * 하나만 (설명은 표 아래 각주)
                 let off = if py > yhi {
-                    " · 그래프 위쪽 밖"
+                    " 그래프 위쪽 밖"
                 } else if py < ylo {
-                    " · 그래프 아래쪽 밖"
+                    " 그래프 아래쪽 밖"
                 } else {
                     ""
                 };
-                format!(" {d}*{}거래일{unit}{off}{r}", p.days)
+                format!(" {d}*{off}{r}")
             } else {
                 String::new()
             },

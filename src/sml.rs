@@ -1183,7 +1183,9 @@ mod tests {
         let out = render(&s, 80, 14, false);
         assert!(out.contains("+30.0%") && out.contains("+27.3%"));
         assert!(!out.contains("6000") && !out.contains("6,0"));
-        assert!(out.contains("*16거래일 기간(연율화 안 함)"));
+        assert!(!out.contains("16거래일") && !out.contains("기간(연율화 안 함)"));
+        let row = out.lines().find(|l| l.contains("+30.0%")).unwrap();
+        assert!(row.trim_end().ends_with('*'), "{row}");
         assert!(out.contains("연율화하지 않고"));
     }
 
