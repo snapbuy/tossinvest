@@ -29,7 +29,7 @@ pub const USAGE: &str = "\
   옵션:
     -d, --duration D   realtime|1d|1w|1mo|3mo|6mo|1y (기본 realtime, 급등락은 1d)
     -n, --count N      1~100 (기본 20)
-    -e, --every S      갱신 주기(초), 최소 3 (기본 10)
+    -e, --every S      갱신 주기(초), 최소 3 (기본 3)
     -x, --exclude-caution  투자 유의 종목 제외
     --once             한 번만 표시하고 끝냄 (파이프 출력이면 자동으로 한 번만)
 
@@ -66,7 +66,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<Opts>> {
     let mut kind = "MARKET_TRADING_VOLUME";
     let mut duration: Option<String> = None;
     let mut count = 20;
-    let mut every = 10;
+    let mut every = MIN_EVERY_SECS;
     let mut exclude_caution = false;
     let mut once = false;
 
@@ -402,7 +402,7 @@ mod tests {
     fn parse_defaults_and_options() {
         let o = opts("");
         assert_eq!((o.market.as_str(), o.kind, o.duration.as_str()), ("US", "MARKET_TRADING_VOLUME", "realtime"));
-        assert_eq!((o.count, o.every, o.exclude_caution, o.once), (20, 10, false, false));
+        assert_eq!((o.count, o.every, o.exclude_caution, o.once), (20, 3, false, false));
 
         let o = opts("kr amount -n 500 -e 1 -x --once");
         assert_eq!((o.market.as_str(), o.kind), ("KR", "MARKET_TRADING_AMOUNT"));
