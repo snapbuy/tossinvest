@@ -37,7 +37,11 @@ const BASE_REFRESH_SECS: u64 = 600;
 const CANDLE_FETCH_CONCURRENCY: usize = 8;
 
 pub const USAGE: &str = "\
-사용법: toss-ticker watch [명령] [옵션]
+사용법: toss-ticker watch [kr|us] [명령] [옵션]
+
+  목록:
+    kr (기본)                저장해 둔 관심종목
+    us                       미국 시가총액 상위 20종목 (add/rm 하면 따로 저장됨)
 
   명령:
     (없음), show [종목...]   저장된 관심종목(또는 지정한 종목)의 시세를 한 번에 표시
@@ -61,7 +65,41 @@ pub const USAGE: &str = "\
 
   예: toss-ticker watch add 005930 000660 AAPL NVDA
       toss-ticker watch -s rate
-      toss-ticker watch show TSLA 035420 --once";
+      toss-ticker watch show TSLA 035420 --once
+      toss-ticker watch us -s rate";
+
+/// 미국 시가총액 상위 20 (2026년 말 기준, 큰 순서). API에 시가총액 순위가 없어 고정 목록으로 둠.
+/// `toss-ticker watch us add/rm`으로 고치면 그 뒤로는 파일(watchlist-us)을 씀.
+pub const US_TOP20: &[&str] = &[
+    "NVDA", "AAPL", "MSFT", "GOOGL", "AMZN", "META", "AVGO", "TSLA", "BRK.B", "LLY", "JPM", "WMT", "ORCL", "V", "MA",
+    "XOM", "NFLX", "JNJ", "PLTR", "COST",
+];
+
+/// 어느 목록을 쓸지: kr은 기존 관심종목 파일, us는 미국 시가총액 상위
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Market {
+    #[default]
+    Kr,
+    Us,
+}
+
+impl Market {
+    pub fn title(self) -> &'static str {
+        match self {
+            Market::Kr => "관심종목",
+            Market::Us => "미국 시가총액 상위",
+        }
+    }
+}
+
+/// `watch` 뒤 첫 인자가 kr/us면 목록 이름으로 떼어 냄
+pub fn split_market(args: &[String]) -> (Market, &[String]) {
+    match args.first().map(|a| a.to_lowercase()).as_deref() {
+        Some("kr") => (Market::Kr, &args[1..]),
+        Some("us") => (Market::Us, &args[1..]),
+        _ => (Market::Kr, args),
+    }
+}
 
 // ───────────────────────── 목록 파일 ─────────────────────────
 
@@ -72,6 +110,19 @@ pub fn watchlist_path() -> Option<PathBuf> {
         }
     }
     std::env::var("HOME").ok().map(|h| std::path::Path::new(&h).join(".config/toss/watchlist"))
+}
+
+/// 목록별 파일: kr은 기본 파일, us는 같은 자리의 "<파일>-us"
+fn market_path(m: Market) -> Option<PathBuf> {
+    let p = watchlist_path()?;
+    Some(match m {
+        Market::Kr => p,
+        Market::Us => {
+            let mut s = p.into_os_string();
+            s.push("-us");
+            s.into()
+        }
+    })
 }
 
 /// 파일 내용 → 종목 목록 (빈 줄·# 주석 무시, 정규화, 중복 제거, 순서 유지)
@@ -99,20 +150,29 @@ pub fn valid_code(c: &str) -> bool {
 
 /// 저장된 관심종목 (파일이 없으면 빈 목록)
 pub fn load() -> Result<Vec<String>> {
-    let Some(path) = watchlist_path() else { return Ok(Vec::new()) };
+    load_market(Market::Kr)
+}
+
+/// 목록 읽기. us 파일이 아직 없으면 기본 시가총액 상위 20
+pub fn load_market(m: Market) -> Result<Vec<String>> {
+    let fallback = || match m {
+        Market::Kr => Vec::new(),
+        Market::Us => US_TOP20.iter().map(|s| s.to_string()).collect(),
+    };
+    let Some(path) = market_path(m) else { return Ok(fallback()) };
     match std::fs::read_to_string(&path) {
         Ok(t) => Ok(parse_list(&t)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(fallback()),
         Err(e) => Err(e).with_context(|| format!("{} 읽기 실패", path.display())),
     }
 }
 
-fn save(codes: &[String]) -> Result<PathBuf> {
-    let path = watchlist_path().context("HOME을 알 수 없어 관심종목 파일 경로를 정할 수 없습니다")?;
+fn save(m: Market, codes: &[String]) -> Result<PathBuf> {
+    let path = market_path(m).context("HOME을 알 수 없어 관심종목 파일 경로를 정할 수 없습니다")?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("{} 만들기 실패", dir.display()))?;
     }
-    let mut text = String::from("# toss-ticker 관심종목 (한 줄에 한 종목)\n");
+    let mut text = format!("# toss-ticker {} (한 줄에 한 종목)\n", m.title());
     for c in codes {
         text.push_str(c);
         text.push('\n');
@@ -498,16 +558,16 @@ pub fn build_row(code: &str, name: Option<&String>, price: Option<&Value>, daily
 // ───────────────────────── 실행 ─────────────────────────
 
 /// 시세 조회가 필요 없는 명령(add/rm/list/clear)을 처리. 처리했으면 true
-pub fn run_local(cmd: &Cmd) -> Result<bool> {
+pub fn run_local(cmd: &Cmd, m: Market) -> Result<bool> {
     match cmd {
         Cmd::Show { codes, .. } => {
-            if codes.is_empty() && load()?.is_empty() {
+            if codes.is_empty() && load_market(m)?.is_empty() {
                 bail!("관심종목이 비어 있습니다. `toss-ticker watch add 005930 AAPL`로 추가하세요.");
             }
             return Ok(false);
         }
         Cmd::Add(codes) => {
-            let list = load()?;
+            let list = load_market(m)?;
             if list.len() + codes.len() > MAX_WATCH {
                 let (after, _) = add_codes(&list, codes);
                 if after.len() > MAX_WATCH {
@@ -515,7 +575,7 @@ pub fn run_local(cmd: &Cmd) -> Result<bool> {
                 }
             }
             let (list, added) = add_codes(&list, codes);
-            let path = save(&list)?;
+            let path = save(m, &list)?;
             if added.is_empty() {
                 println!("이미 모두 관심종목에 있습니다.");
             } else {
@@ -524,18 +584,18 @@ pub fn run_local(cmd: &Cmd) -> Result<bool> {
             println!("관심종목 {}개 ({})", list.len(), path.display());
         }
         Cmd::Remove(codes) => {
-            let list = load()?;
+            let list = load_market(m)?;
             let (list, removed) = remove_codes(&list, codes);
             if removed.is_empty() {
                 println!("관심종목에 없는 종목입니다: {}", codes.join(", "));
                 return Ok(true);
             }
-            let path = save(&list)?;
+            let path = save(m, &list)?;
             println!("삭제: {}", removed.join(", "));
             println!("관심종목 {}개 ({})", list.len(), path.display());
         }
         Cmd::List => {
-            let list = load()?;
+            let list = load_market(m)?;
             if list.is_empty() {
                 println!("관심종목이 비어 있습니다. `toss-ticker watch add 005930 AAPL`로 추가하세요.");
             } else {
@@ -545,7 +605,7 @@ pub fn run_local(cmd: &Cmd) -> Result<bool> {
             }
         }
         Cmd::Clear => {
-            let path = save(&[])?;
+            let path = save(m, &[])?;
             println!("관심종목을 비웠습니다 ({})", path.display());
         }
     }
@@ -571,9 +631,10 @@ pub fn footnote(rows: &[Row], price_err: Option<&str>) -> String {
     out
 }
 
-pub async fn run(cmd: Cmd, auth: TokenCache) -> Result<()> {
+pub async fn run(cmd: Cmd, m: Market, auth: TokenCache) -> Result<()> {
     let Cmd::Show { codes, sort, every, once } = cmd else { return Ok(()) };
-    let codes = if codes.is_empty() { load()? } else { codes };
+    let codes = if codes.is_empty() { load_market(m)? } else { codes };
+    let title = m.title();
     if codes.is_empty() {
         bail!("관심종목이 비어 있습니다. `toss-ticker watch add 005930 AAPL`로 추가하세요.");
     }
@@ -591,7 +652,7 @@ pub async fn run(cmd: Cmd, auth: TokenCache) -> Result<()> {
     if once {
         let (mut rows, warn) = f.rows(&codes).await?;
         sort_rows(&mut rows, &sort);
-        println!("{bold}관심종목 {}개{rst}\n", rows.len());
+        println!("{bold}{title} {}개{rst}\n", rows.len());
         print!("{}", render_table(&rows, color));
         print!("{}", footnote(&rows, warn.as_deref()));
         return Ok(());
@@ -642,7 +703,7 @@ pub async fn run(cmd: Cmd, auth: TokenCache) -> Result<()> {
                         None => format!("○ {status}"),
                     };
                     let mut screen = format!(
-                        "{bold}토스증권 관심종목 {}개{rst}   {dim}{live_s} · REST 재동기화 {every}초 · Ctrl+C 종료{rst}\n",
+                        "{bold}토스증권 {title} {}개{rst}   {dim}{live_s} · REST 재동기화 {every}초 · Ctrl+C 종료{rst}\n",
                         codes.len()
                     );
                     if last_trade.is_some() && !status.starts_with("실시간") {
@@ -832,6 +893,17 @@ mod tests {
     fn list_file_parses_comments_case_and_dups() {
         let t = "# 관심종목\n005930\naapl  # 애플\n\nNVDA, 000660\nAAPL\n";
         assert_eq!(parse_list(t), s(&["005930", "AAPL", "NVDA", "000660"]));
+    }
+
+    #[test]
+    fn market_prefix_selects_list() {
+        let a = s(&["US", "-s", "rate"]);
+        assert_eq!(split_market(&a), (Market::Us, &a[1..]));
+        let a = s(&["kr", "list"]);
+        assert_eq!(split_market(&a), (Market::Kr, &a[1..]));
+        let a = s(&["AAPL"]);
+        assert_eq!(split_market(&a), (Market::Kr, &a[..]));
+        assert_eq!(US_TOP20.len(), 20);
     }
 
     #[test]
