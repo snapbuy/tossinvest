@@ -3,6 +3,7 @@
 //! 토스증권 Open API에는 지수·선물 시세가 없어서 네이버 금융의 공개 시세를 쓴다.
 //!   kr: 코스피200 최근월 연결 선물 (거래소 사정으로 지연 시세)
 //!   us: 나스닥100 E-mini 연결 선물(CME, 10분 지연)·나스닥 종합·S&P 500 지수
+//!   공통: 원/달러 환율 (토스 Open API `GET /api/v1/exchange-rate`, 1분마다 갱신되는 참고용 환율)
 //! 상자마다 체결 시각(KST)과 지연 여부를 함께 적는다.
 
 use std::time::Duration;
@@ -92,16 +93,81 @@ impl State {
     }
 }
 
-/// 상자 여러 개 (위아래로 쌓아 그림)
+/// 토스 원/달러 환율 (`GET /api/v1/exchange-rate`의 result)
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fx {
+    pub mid: f64,   // 매매기준율
+    pub buy: f64,   // 매수 환율 (토스에서 달러 살 때)
+    pub dir: i8,    // 등락 방향 1 상승, -1 하락, 0 보합·모름 (등락폭은 주지 않음)
+    pub at: String, // 유효 시작 시각
+}
+
+pub const FX_TITLE: &str = "원/달러 환율 (토스)";
+pub const FX_PATH: &str = "/api/v1/exchange-rate";
+pub const FX_QUERY: &[(&str, &str)] = &[("baseCurrency", "USD"), ("quoteCurrency", "KRW")];
+/// 토스 환율은 1분마다 바뀌므로 이보다 자주 받지 않는다
+pub const FX_POLL_SECS: u64 = 30;
+
+fn dec(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.replace(',', "").parse().ok(),
+        _ => None,
+    }
+}
+
+/// 토스 환율 응답의 result → 환율
+pub fn parse_fx(v: &Value) -> Option<Fx> {
+    let mid = dec(&v["midRate"]).or_else(|| dec(&v["rate"]))?;
+    let t = v["rateChangeType"].as_str().unwrap_or("").to_ascii_uppercase();
+    let dir = if ["UP", "RIS", "INC", "상승"].iter().any(|k| t.contains(k)) {
+        1
+    } else if ["DOWN", "FALL", "DEC", "하락"].iter().any(|k| t.contains(k)) {
+        -1
+    } else {
+        0
+    };
+    Some(Fx { mid, buy: dec(&v["rate"]).unwrap_or(mid), dir, at: v["validFrom"].as_str().unwrap_or("").to_string() })
+}
+
+/// 환율 상자 상태: 마지막으로 받은 환율과 가장 최근 조회 오류
+#[derive(Clone, Debug, Default)]
+pub struct FxState {
+    pub fx: Option<Fx>,
+    pub error: Option<String>,
+}
+
+/// 상자 여러 개 (위아래로 쌓아 그림). `fx`가 있으면 맨 아래에 환율 상자
 #[derive(Debug)]
 pub struct Board {
     pub items: &'static [Item],
     pub states: Vec<State>,
+    pub fx: Option<FxState>,
 }
 
 impl Board {
     pub fn new(items: &'static [Item]) -> Self {
-        Board { items, states: vec![State::default(); items.len()] }
+        Board { items, states: vec![State::default(); items.len()], fx: None }
+    }
+
+    /// 환율 상자도 그림
+    pub fn with_fx(mut self) -> Self {
+        self.fx = Some(FxState::default());
+        self
+    }
+
+    /// 환율 조회 결과 반영 (실패하면 이전 환율은 그대로). 화면이 바뀌면 true
+    pub fn set_fx(&mut self, r: Result<Fx>) -> bool {
+        let Some(st) = self.fx.as_mut() else { return false };
+        let (before, had_err) = (st.fx.clone(), st.error.is_some());
+        match r {
+            Ok(f) => {
+                st.fx = Some(f);
+                st.error = None;
+            }
+            Err(e) => st.error = Some(format!("{e:#}")),
+        }
+        st.fx != before || st.error.is_some() != had_err
     }
 
     /// 모두 한꺼번에 다시 받기. 화면이 바뀌면 true
@@ -118,18 +184,21 @@ impl Board {
 
     /// 상자 줄들. 모든 상자가 같은 폭
     pub fn render(&self, color: bool) -> Vec<String> {
-        let bodies = |inner: usize| -> Vec<Vec<String>> {
-            self.items.iter().zip(&self.states).map(|(it, st)| body(it, st, inner, color)).collect()
+        let bodies = |inner: usize| -> Vec<(&str, Vec<String>)> {
+            let mut v: Vec<(&str, Vec<String>)> =
+                self.items.iter().zip(&self.states).map(|(it, st)| (it.title, body(it, st, inner, color))).collect();
+            if let Some(st) = &self.fx {
+                v.push((FX_TITLE, fx_body(st, inner, color)));
+            }
+            v
         };
         let inner = bodies(MIN_INNER)
             .iter()
-            .flatten()
-            .map(|l| vis_w(l) + 2)
-            .chain(self.items.iter().map(|it| vis_w(it.title) + 5))
+            .flat_map(|(t, ls)| ls.iter().map(|l| vis_w(l) + 2).chain(std::iter::once(vis_w(t) + 5)))
             .fold(MIN_INNER, usize::max);
         let mut out = Vec::new();
-        for (it, lines) in self.items.iter().zip(&bodies(inner)) {
-            out.extend(frame(it.title, lines, inner, color));
+        for (title, lines) in &bodies(inner) {
+            out.extend(frame(title, lines, inner, color));
         }
         out
     }
@@ -290,6 +359,40 @@ fn body(it: &Item, st: &State, inner: usize, color: bool) -> Vec<String> {
     out
 }
 
+/// 환율 상자 안쪽 줄들. 토스는 등락 방향만 주므로 화살표만 붙임
+fn fx_body(st: &FxState, inner: usize, color: bool) -> Vec<String> {
+    let (b, d, r) = if color { (BOLD, DIM, RST) } else { ("", "", "") };
+    let mut out = Vec::new();
+    match &st.fx {
+        Some(f) => {
+            let (c, dir) = match f.dir {
+                1 => (if color { RED } else { "" }, "▲ 상승"),
+                -1 => (if color { BLUE } else { "" }, "▼ 하락"),
+                _ => ("", "-"),
+            };
+            let px = format!("{:.2}원", f.mid);
+            let gap = (inner - 2).saturating_sub(vis_w(&px) + vis_w(dir)).max(1);
+            out.push(format!("{b}{c}{px}{r}{}{c}{dir}{r}", " ".repeat(gap)));
+            out.push(format!("{d}매수{r} {:.2}원 {d}· 위는 매매기준율{r}", f.buy));
+            let t = kst_time(&f.at).unwrap_or_else(|| f.at.get(11..19).unwrap_or(&f.at).to_string());
+            out.push(format!("{d}{t} 기준 · 1분마다 갱신{r}"));
+            if st.error.is_some() {
+                out.push(format!("{d}갱신 실패 — 이전 환율{r}"));
+            }
+        }
+        None => {
+            out.push(match &st.error {
+                Some(_) => "환율 조회 실패".into(),
+                None => "환율 받는 중…".into(),
+            });
+            if let Some(e) = &st.error {
+                out.push(format!("{d}{}{r}", clip(e, MIN_INNER - 2)));
+            }
+        }
+    }
+    out
+}
+
 /// 테두리 두르기. 안쪽 폭 `inner`
 fn frame(title: &str, lines: &[String], inner: usize, color: bool) -> Vec<String> {
     let (b, d, r) = if color { (BOLD, DIM, RST) } else { ("", "", "") };
@@ -392,6 +495,37 @@ mod tests {
         e.states[0].update(Err(anyhow!("timeout")));
         let e = e.render(false);
         assert!(e.iter().any(|l| l.contains("조회 실패")) && e.iter().all(|l| vis_w(l) == w));
+    }
+
+    #[test]
+    fn fx_box_from_toss_exchange_rate() {
+        let v = serde_json::json!({
+            "baseCurrency":"USD","quoteCurrency":"KRW","rate":1371.25,"midRate":"1,350.20",
+            "basisPoint":155.8,"rateChangeType":"DOWN",
+            "validFrom":"2026-12-16T07:08:00Z","validUntil":"2026-12-16T07:09:00Z"
+        });
+        let f = parse_fx(&v).unwrap();
+        assert_eq!((f.mid, f.buy, f.dir), (1350.20, 1371.25, -1));
+        assert!(parse_fx(&serde_json::json!({})).is_none());
+
+        let mut b = board(KR, vec![sample()]).with_fx();
+        assert!(b.set_fx(Ok(f.clone())));
+        assert!(!b.set_fx(Ok(f)));
+        for color in [false, true] {
+            let bx = b.render(color);
+            let w = vis_w(&bx[0]);
+            assert!(bx.iter().all(|l| vis_w(l) == w), "{bx:#?}");
+            assert_eq!(bx.iter().filter(|l| l.contains('┌')).count(), 2);
+        }
+        let t = b.render(false).join("\n");
+        assert!(t.contains("원/달러 환율 (토스)") && t.contains("1350.20원") && t.contains("▼ 하락"), "{t}");
+        assert!(t.contains("매수 1371.25원") && t.contains("16:08:00 기준"), "{t}");
+        // 실패해도 이전 환율은 남김
+        assert!(b.set_fx(Err(anyhow!("timeout"))));
+        let t = b.render(false).join("\n");
+        assert!(t.contains("1350.20원") && t.contains("갱신 실패"), "{t}");
+        // 환율 상자를 켜지 않은 보드는 그대로
+        assert!(!Board::new(KR).set_fx(Err(anyhow!("x"))));
     }
 
     #[test]

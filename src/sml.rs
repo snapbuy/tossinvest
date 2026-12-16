@@ -64,6 +64,7 @@ pub const USAGE: &str = "\
     kr   국내 SML만 (관심종목의 국내 종목). 종목 표 옆에 코스피200 지수 선물 시세 상자를 붙입니다
     us   해외 SML만 (toss-ticker watch us 목록, 기본 미국 시가총액 상위 20). 종목 표 옆에 나스닥100 선물·
          나스닥 종합·S&P 500 지수 시세 상자를 붙입니다
+         kr·us 모두 맨 아래에 토스 원/달러 환율 상자(매매기준율·매수 환율, 1분마다 갱신)를 붙입니다
 
   옵션:
     -n, --days N       분석 기간(거래일, 기본 250 ≈ 1년, 30~1000)
@@ -393,6 +394,12 @@ use render::{arrow, disp_w, line_cells, marker, render};
 
 // ───────────────────────── 데이터 ─────────────────────────
 
+/// 토스 원/달러 환율 (시세 상자용)
+async fn fetch_fx(http: &reqwest::Client, auth: &mut TokenCache) -> Result<quotes::Fx> {
+    let v = api_get(http, auth, quotes::FX_PATH, quotes::FX_QUERY).await?;
+    quotes::parse_fx(&v).ok_or_else(|| anyhow!("토스 환율 응답 형식이 바뀜"))
+}
+
 async fn fetch_names(http: &reqwest::Client, auth: &mut TokenCache, codes: &[String]) -> HashMap<String, String> {
     let mut m = HashMap::new();
     for chunk in codes.chunks(50) {
@@ -712,11 +719,13 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
             watch::Market::Kr => quotes::KR,
             watch::Market::Us => quotes::US,
         };
-        (m, quotes::Board::new(items))
+        (m, quotes::Board::new(items).with_fx())
     });
     let quote_http = if board.is_some() { Some(quotes::client()?) } else { None };
+    let mut fx_at = Instant::now();
     if let (Some(h), Some((_, b))) = (&quote_http, board.as_mut()) {
         b.refresh(h).await;
+        b.set_fx(fetch_fx(&http, &mut auth).await);
     }
 
     let mut groups = load_all(&http, &mut auth, &specs, o.window(), tty).await?;
@@ -801,6 +810,10 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
             _ = quote_tick.tick(), if quote_http.is_some() => {
                 if let (Some(h), Some((_, b))) = (&quote_http, board.as_mut()) {
                     dirty |= b.refresh(h).await;
+                    if fx_at.elapsed() >= Duration::from_secs(quotes::FX_POLL_SECS) {
+                        fx_at = Instant::now();
+                        dirty |= b.set_fx(fetch_fx(&http, &mut auth).await);
+                    }
                 }
             }
             _ = ping.tick(), if ws.is_some() => {
