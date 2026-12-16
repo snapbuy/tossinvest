@@ -6,7 +6,7 @@
 use std::{io::IsTerminal, time::Duration};
 
 use anyhow::{anyhow, bail, Result};
-use toss_ticker::{candles::Candle, normalize_code, TokenCache};
+use toss_ticker::{candles::Candle, is_kr, normalize_code, with_commas, TokenCache};
 
 use crate::{chart, watch};
 
@@ -103,13 +103,20 @@ pub fn parse_args(args: &[String]) -> Result<Opts> {
 pub struct Ret {
     pub date: String,
     pub pct: f64,
+    pub prev: f64,  // 전일 종가
+    pub close: f64, // 그날 종가
 }
 
 /// 오래된 봉이 먼저인 일봉 → 전일 대비 종가 수익률(%). 전일 종가가 0 이하인 날은 건너뜀
 pub fn daily_returns(cs: &[Candle]) -> Vec<Ret> {
     cs.windows(2)
         .filter(|w| w[0].c > 0.0)
-        .map(|w| Ret { date: w[1].ts.get(..10).unwrap_or(&w[1].ts).to_string(), pct: (w[1].c / w[0].c - 1.0) * 100.0 })
+        .map(|w| Ret {
+            date: w[1].ts.get(..10).unwrap_or(&w[1].ts).to_string(),
+            pct: (w[1].c / w[0].c - 1.0) * 100.0,
+            prev: w[0].c,
+            close: w[1].c,
+        })
         .collect()
 }
 
@@ -234,6 +241,7 @@ fn norm_cdf(z: f64) -> f64 {
 
 pub struct View {
     pub width: usize,
+    pub krw: bool,     // 가격을 원화(정수, 천 단위 쉼표)로 표기
     pub height: usize, // 막대 영역 줄 수
     pub color: bool,
     pub normal: bool,
@@ -246,6 +254,17 @@ fn edge(x: f64, w: f64) -> String {
         format!("{:.d$}", 0.0)
     } else {
         format!("{x:+.d$}")
+    }
+}
+
+/// 가격 표기: 원화는 반올림한 정수에 천 단위 쉼표, 외화는 소수 둘째 자리
+fn price_text(x: f64, krw: bool) -> String {
+    if krw {
+        let r = format!("{:.0}", x);
+        with_commas(&r).unwrap_or(r)
+    } else {
+        let r = format!("{x:.2}");
+        with_commas(&r).map_or(r, |c| format!("${c}"))
     }
 }
 
@@ -390,15 +409,17 @@ pub fn render(title: &str, rs: &[Ret], bin: Option<f64>, v: &View) -> String {
         s.std,
         s.std * TRADING_DAYS_PER_YEAR.sqrt()
     );
-    out += &format!(
-        "최저 {} ({})  최고 {} ({})  하위 5% {}  상위 5% {}\n",
-        colored(s.min.pct, signed(s.min.pct, 2)),
-        s.min.date,
-        colored(s.max.pct, signed(s.max.pct, 2)),
-        s.max.date,
-        colored(s.p5, signed(s.p5, 2)),
-        colored(s.p95, signed(s.p95, 2)),
-    );
+    let price = |x: f64| price_text(x, v.krw);
+    for (label, r) in [("최저", &s.min), ("최고", &s.max)] {
+        out += &format!(
+            "{label} {} ({}, 전일 종가 {} → 종가 {})\n",
+            colored(r.pct, signed(r.pct, 2)),
+            r.date,
+            price(r.prev),
+            price(r.close),
+        );
+    }
+    out += &format!("하위 5% {}  상위 5% {}\n", colored(s.p5, signed(s.p5, 2)), colored(s.p95, signed(s.p95, 2)));
     out += &format!(
         "상승 {}일 ({:.1}%)  하락 {}일 ({:.1}%)  보합 {}일  왜도 {:+.2}  초과첨도 {:+.2}  기간 누적 {}\n",
         s.up,
@@ -428,10 +449,11 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
     let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
     let tty = std::io::stdout().is_terminal();
     let (cols, rows) = chart::term_size();
-    // 제목 3줄 + x축·라벨·최근·범례 4줄 + 통계 4줄 + 프롬프트 1줄을 뺀 높이
-    let height = o.height.unwrap_or_else(|| rows.saturating_sub(12).clamp(6, DEFAULT_HEIGHT));
-    let view = View { width: cols, height, color: tty && std::env::var_os("NO_COLOR").is_none(), normal: o.normal };
+    // 제목 3줄 + x축·라벨·최근·범례 4줄 + 통계 6줄 + 프롬프트 1줄을 뺀 높이
+    let height = o.height.unwrap_or_else(|| rows.saturating_sub(14).clamp(6, DEFAULT_HEIGHT));
+    let color = tty && std::env::var_os("NO_COLOR").is_none();
     for (i, sym) in o.symbols.iter().enumerate() {
+        let view = View { width: cols, krw: is_kr(sym), height, color, normal: o.normal };
         let name = fetch_name(&http, &mut auth, sym).await;
         let cs = toss_ticker::candles::fetch_daily(&http, &mut auth, sym, o.days + 1)
             .await
@@ -461,7 +483,10 @@ mod tests {
     }
 
     fn rets(v: &[f64]) -> Vec<Ret> {
-        v.iter().enumerate().map(|(i, &p)| Ret { date: format!("d{i}"), pct: p }).collect()
+        v.iter()
+            .enumerate()
+            .map(|(i, &p)| Ret { date: format!("d{i}"), pct: p, prev: 100.0, close: 100.0 + p })
+            .collect()
     }
 
     fn args(s: &str) -> Vec<String> {
@@ -495,6 +520,14 @@ mod tests {
         assert_eq!(rs[0].date, "2026-12-14");
         assert!((rs[0].pct - 10.0).abs() < 1e-9);
         assert!((rs[1].pct + 10.0).abs() < 1e-9);
+        assert_eq!((rs[1].prev, rs[1].close), (110.0, 99.0));
+    }
+
+    #[test]
+    fn price_formats() {
+        assert_eq!(price_text(172000.0, true), "172,000");
+        assert_eq!(price_text(62619.6, true), "62,620");
+        assert_eq!(price_text(1234.5, false), "$1,234.50");
     }
 
     #[test]
@@ -540,13 +573,21 @@ mod tests {
     #[test]
     fn render_plain() {
         let rs = rets(&[-1.2, -0.3, 0.2, 0.4, 0.7, 1.5, -0.2, 0.1]);
-        let out = render("테스트", &rs, Some(0.5), &View { width: 100, height: 8, color: false, normal: true });
+        let out =
+            render("테스트", &rs, Some(0.5), &View { width: 100, krw: true, height: 8, color: false, normal: true });
         assert!(!out.contains('\x1b'));
         assert!(out.contains("-0.5") && out.contains(" 0.0 ") && out.contains("+0.5"), "{out}");
         assert!(out.contains("▲ 최근 +0.10% (d7)"), "{out}");
         assert!(out.contains(" └"), "{out}");
         assert!(out.contains("상승 5일"), "{out}");
-        assert!(render("x", &rets(&[1.0]), None, &View { width: 80, height: 8, color: false, normal: false })
-            .contains("부족"));
+        assert!(out.contains("최저 -1.20% (d0, 전일 종가 100 → 종가 99)"), "{out}");
+        assert!(out.contains("최고 +1.50% (d5, 전일 종가 100 → 종가 102)"), "{out}");
+        assert!(render(
+            "x",
+            &rets(&[1.0]),
+            None,
+            &View { width: 80, krw: false, height: 8, color: false, normal: false }
+        )
+        .contains("부족"));
     }
 }
