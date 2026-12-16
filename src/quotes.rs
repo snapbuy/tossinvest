@@ -1,7 +1,7 @@
 //! 지수·선물 시세 상자 (`toss-ticker sml kr|us`에서 종목 표 옆에 표시)
 //!
 //! 토스증권 Open API에는 지수·선물 시세가 없어서 네이버 금융의 공개 시세를 쓴다.
-//!   kr: 코스피200 최근월 연결 선물 (거래소 사정으로 지연 시세)
+//!   kr: 코스피200 최근월 연결 선물 (거래소 사정으로 지연 시세)·코스피200 지수
 //!   us: 나스닥100 E-mini 연결 선물(CME, 10분 지연)·나스닥 종합·S&P 500 지수
 //!   공통: 원/달러 환율 (토스 Open API `GET /api/v1/exchange-rate`, 1분마다 갱신되는 참고용 환율)
 //! 상자마다 체결 시각(KST)과 지연 여부를 함께 적는다.
@@ -32,12 +32,20 @@ pub struct Item {
     pub note: Option<&'static str>,
 }
 
-pub const KR: &[Item] = &[Item {
-    title: "코스피200 선물",
-    url: "https://polling.finance.naver.com/api/realtime/domestic/index/FUT",
-    unit: "계약",
-    note: Some("지연 시세"),
-}];
+pub const KR: &[Item] = &[
+    Item {
+        title: "코스피200 선물",
+        url: "https://polling.finance.naver.com/api/realtime/domestic/index/FUT",
+        unit: "계약",
+        note: Some("지연 시세"),
+    },
+    Item {
+        title: "코스피200 지수",
+        url: "https://polling.finance.naver.com/api/realtime/domestic/index/KPI200",
+        unit: "",
+        note: None,
+    },
+];
 
 pub const US: &[Item] = &[
     Item {
@@ -102,7 +110,7 @@ pub struct Fx {
     pub at: String, // 유효 시작 시각
 }
 
-pub const FX_TITLE: &str = "원/달러 환율 (토스)";
+pub const FX_TITLE: &str = "원/달러 환율";
 pub const FX_PATH: &str = "/api/v1/exchange-rate";
 pub const FX_QUERY: &[(&str, &str)] = &[("baseCurrency", "USD"), ("quoteCurrency", "KRW")];
 /// 토스 환율은 1분마다 바뀌므로 이보다 자주 받지 않는다
@@ -414,8 +422,10 @@ pub fn beside(table: &str, pair: usize, bx: &[String], max_w: usize, gap: usize)
     let pair = pair.min(lines.len());
     let head_w = lines.first().map(|l| vis_w(l)).unwrap_or(0);
     let rows_w = lines[..pair.min(bx.len())].iter().map(|l| vis_w(l)).max().unwrap_or(0);
-    let col = (head_w + gap).max(rows_w + MIN_GAP);
     let box_w = bx.iter().map(|l| vis_w(l)).max().unwrap_or(0);
+    // 폭이 모자라면 간격을 최소 3칸까지 줄여서라도 표 옆(머리줄 높이)에 둔다
+    let min_col = head_w.max(rows_w) + MIN_GAP;
+    let col = (head_w + gap).max(rows_w + MIN_GAP).min(max_w.saturating_sub(box_w)).max(min_col);
     let mut out = String::new();
     if col + box_w > max_w {
         for l in bx {
@@ -489,6 +499,17 @@ mod tests {
         assert!(bx.iter().any(|l| l.contains("742.55") && l.contains("▼17.65 -2.32%")));
         assert!(bx.iter().any(|l| l.contains("09:14:09") && l.contains("지연 시세")));
         assert!(bx.iter().any(|l| l.contains("20,711계약")));
+        // 코스피200 지수 상자 (선물 아래)
+        let kpi = serde_json::json!({"datas":[{
+            "stockExchangeType":{"delayTime":0},"closePriceRaw":"771.85","compareToPreviousClosePriceRaw":"5.98",
+            "fluctuationsRatioRaw":"0.78","openPriceRaw":"744.82","highPriceRaw":"778.68","lowPriceRaw":"741.70",
+            "accumulatedTradingVolume":"91,831천주","marketStatus":"CLOSE","localTradedAt":"2026-12-16T16:15:00+09:00"
+        }]});
+        let k = board(KR, vec![sample(), kpi]).render(false);
+        let pos = |t: &str| k.iter().position(|l| l.contains(t)).unwrap();
+        assert!(pos("코스피200 선물") < pos("코스피200 지수"));
+        assert!(k.iter().any(|l| l.contains("771.85") && l.contains("▲5.98 +0.78%")));
+        assert!(k.iter().any(|l| l.contains("91,831천주")));
         let w = vis_w(&bx[0]);
         assert!(bx.iter().all(|l| vis_w(l) == w), "{bx:#?}");
         // 색을 넣어도 폭은 같음
@@ -518,10 +539,10 @@ mod tests {
             let bx = b.render(color);
             let w = vis_w(&bx[0]);
             assert!(bx.iter().all(|l| vis_w(l) == w), "{bx:#?}");
-            assert_eq!(bx.iter().filter(|l| l.contains('┌')).count(), 2);
+            assert_eq!(bx.iter().filter(|l| l.contains('┌')).count(), 3);
         }
         let t = b.render(false).join("\n");
-        assert!(t.contains("원/달러 환율 (토스)") && t.contains("1350.20원") && t.contains("▼ 하락"), "{t}");
+        assert!(t.contains("원/달러 환율") && t.contains("1350.20원") && t.contains("▼ 하락"), "{t}");
         assert!(t.contains("매수 1371.25원") && t.contains("16:08:00 기준"), "{t}");
         // 실패해도 이전 환율은 남김
         assert!(b.set_fx(Err(anyhow!("timeout"))));
@@ -584,6 +605,9 @@ mod tests {
         assert_eq!(beside(t, 5, &bx, 80, 3), "head   [a]\n1 x    [b]\n2 y    [c]\n3 z\n4 w *짧은 기간\n* note\n");
         // 폭이 모자라면 위에
         assert_eq!(beside(t, 2, &bx, 8, 3), format!("[a]\n[b]\n[c]\n{t}"));
+        // 8칸 간격이 안 들어가면 간격을 줄여 머리줄 높이에 그대로 둠
+        let t2 = "head\n1 x\n* note that is long\n";
+        assert_eq!(beside(t2, 2, &bx, 13, 8), "head      [a]\n1 x       [b]\n          [c]\n* note that is long\n");
         assert_eq!(vis_w("\x1b[31m삼성\x1b[0m│"), 5);
     }
 }
