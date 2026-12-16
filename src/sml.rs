@@ -1072,9 +1072,12 @@ mod tests {
         ] {
             assert_eq!(end(head, h), end(row, v), "{h} 열 어긋남\n{head}\n{row}");
         }
-        assert!(head.contains("종목 (종목코드)"));
-        assert!(row.contains("삼성전자 (005930)"));
-        assert!(out.contains("NAVER (035420)"));
+        // 종목·종목코드는 따로 열 (제목과 값의 왼쪽 끝이 맞음)
+        let start = |l: &str, k: &str| disp_w(&l[..l.find(k).unwrap()]);
+        assert_eq!(start(head, "종목"), start(row, "삼성전자"));
+        assert_eq!(start(head, "종목코드"), start(row, "005930"));
+        assert!(start(head, "종목") < start(head, "종목코드"));
+        assert!(!out.contains("(005930)") && !out.contains("(035420)"));
         assert!(out.contains("제외: 겹치는 거래일 부족"));
         assert!(!out.contains('\x1b'));
         assert_eq!(marker(0), '1');

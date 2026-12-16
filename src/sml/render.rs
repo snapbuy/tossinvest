@@ -310,9 +310,10 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool) -> (Strin
     // 표
     let graph = std::mem::take(&mut out);
     out += &format!(
-        "{b}{}{}{}{}{}{}{}{}{}{r}\n",
+        "{b}{}{}{}{}{}{}{}{}{}{}{r}\n",
         padr("", 3),
-        padr("종목 (종목코드)", 24),
+        padr("종목", 16),
+        padr("종목코드", 10),
         padl("β", 7),
         padl("R²", 6),
         padl("실현(연)", 10),
@@ -327,7 +328,8 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool) -> (Strin
         let py = s.plot_y(p);
         let c = if alpha >= 0.0 { col(RED) } else { col(BLUE) };
         let name: String = p.name.chars().take(7).collect();
-        let name_cell = padr(&if name.is_empty() { p.code.clone() } else { format!("{name} ({})", p.code) }, 24);
+        let name_cell = padr(&name, 16);
+        let code_cell = padr(&p.code, 10);
         let krw = is_kr(&p.code);
         let price = if p.price > 0.0 {
             let v = fmt_price(p.price, krw);
@@ -353,7 +355,7 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool) -> (Strin
             None => ("-".to_string(), ""),
         };
         out += &format!(
-            "{c}{:<3}{r}{name_cell}{:>7.2}{:>6.2}{:>10}{:>10}{:>12}{cc}{:>9}{r}{c}{:>10}{r}{}\n",
+            "{c}{:<3}{r}{name_cell}{code_cell}{:>7.2}{:>6.2}{:>10}{:>10}{:>12}{cc}{:>9}{r}{c}{:>10}{r}{}\n",
             marker(i),
             p.beta,
             p.r2,
