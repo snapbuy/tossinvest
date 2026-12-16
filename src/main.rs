@@ -559,12 +559,15 @@ async fn main() -> Result<()> {
 
     let args: Vec<String> = env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--rank") {
-        let opts = rank::parse_args(&args[1..])?;
+        let Some(opts) = rank::parse_args(&args[1..])? else {
+            println!("{}", rank::USAGE);
+            return Ok(());
+        };
         let (client_id, client_secret) = load_credentials()?;
         let auth = TokenCache::new(client_id, client_secret);
         return tokio::select! {
-            r = rank::run(opts, auth) => r,
-            _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
+            r = rank::run(opts, auth) => { print!("\x1b[?25h"); r }
+            _ = tokio::signal::ctrl_c() => { println!("\x1b[?25h\n종료합니다."); Ok(()) }
         };
     }
 
