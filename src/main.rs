@@ -331,13 +331,41 @@ fn tick_style(q: &Quote) -> (&'static str, &'static str) {
     }
 }
 
+/// 실시간 화면을 다시 그린다. 매 프레임 화면 전체를 지우면(`ESC[2J`) 지운 순간이 보여 깜박이고, 화면이
+/// 터미널보다 길면 마지막 줄 개행으로 한 줄씩 스크롤된 뒤 다시 그려져 또 깜박인다. 그래서 커서만 맨 위로
+/// 옮겨 덮어쓰고(`ESC[H` … `ESC[J`), 터미널 크기에 맞춰 자르고, 한 번에 써서 동기화 출력(?2026)으로 감싼다.
 fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
+    use std::io::Write;
+    use std::sync::Mutex;
+    // 터미널 크기는 stty를 띄워 읽으므로 1초마다만 확인. 바뀌면 한 번 지우고 다시 그림
+    static SIZE: Mutex<Option<((usize, usize), Instant)>> = Mutex::new(None);
+    let (size, resized) = {
+        let mut g = SIZE.lock().unwrap_or_else(|e| e.into_inner());
+        match *g {
+            Some((s, t)) if t.elapsed() < Duration::from_secs(1) => (s, false),
+            prev => {
+                let s = chart::term_size();
+                *g = Some((s, Instant::now()));
+                (s, prev.is_none_or(|(p, _)| p != s))
+            }
+        }
+    };
+    let body = quotes::fit_screen(&screen(quotes, status, size), size.0, size.1);
+    let clear = if resized { "\x1b[2J" } else { "" };
+    let mut out = std::io::stdout().lock();
+    // 커서 숨김: 덮어쓰는 동안 커서가 화면을 훑고 지나가는 것도 깜박임처럼 보임 (종료 시 main에서 복구)
+    let _ = write!(out, "\x1b[?2026h\x1b[?25l{clear}\x1b[H{body}\x1b[J\x1b[?2026l");
+    let _ = out.flush();
+}
+
+/// 실시간 시세 화면 한 프레임 (터미널 크기 (cols, rows)에 맞춰 호가를 여러 열로 배치)
+fn screen(quotes: &BTreeMap<String, Quote>, status: &str, (cols, rows): (usize, usize)) -> String {
     const RED: &str = "\x1b[31m"; // 한국식: 상승 빨강
     const BLUE: &str = "\x1b[34m"; // 하락 파랑
     const DIM: &str = "\x1b[2m";
     const RST: &str = "\x1b[0m";
 
-    let mut out = String::from("\x1b[2J\x1b[H");
+    let mut out = String::new();
     out += &format!("토스증권 실시간 시세  {DIM}[{status}]  Ctrl+C 종료{RST}\n\n");
     // 종목 칸: 종목명(종목코드). 한글은 2칸이라 화면 폭 기준으로 맞춘다
     let labels: Vec<String> = quotes.iter().map(|(code, q)| table_label(code, q)).collect();
@@ -379,8 +407,9 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
     let shown = || quotes.iter().filter(|(_, q)| !(q.asks.is_empty() && q.bids.is_empty()));
     let end_col = orderbook_end_col(shown());
     let ohlc_pad = " ".repeat(end_col - OHLC_END_COL);
+    let mut blocks: Vec<String> = Vec::new();
     for (code, q) in shown() {
-        out += &format!("\n{}\n", orderbook_header(code, q, end_col));
+        let mut out = format!("{}\n", orderbook_header(code, q, end_col));
         // 호가 오른쪽에 당일 시가·고가·저가·종가
         let side: Vec<String> = q
             .ohlc
@@ -407,8 +436,45 @@ fn render(quotes: &BTreeMap<String, Quote>, status: &str) {
             .chain(q.bids.iter().take(5).map(|(p, v)| format!("  {RED}매수 {:>12} {:>10}{RST}", won(code, q, p), v)))
             .collect();
         out += &side_by_side(&rows, &side);
+        blocks.push(out);
     }
-    print!("{out}");
+    out += &arrange_blocks(&blocks, rows.saturating_sub(out.lines().count()), cols.saturating_sub(1));
+    out
+}
+
+/// 종목별 호가 상자를 세로로 쌓되, 남은 줄 수(avail_rows)를 넘으면 폭(max_w)이 허락하는 만큼 여러 열로 나란히 놓는다.
+/// 상자마다 위에 빈 줄 하나. 종목이 많아 화면이 터미널보다 길면 아래 호가가 잘리므로 가능한 한 다 보이게 한다
+fn arrange_blocks(blocks: &[String], avail_rows: usize, max_w: usize) -> String {
+    const GAP: usize = 4;
+    if blocks.is_empty() {
+        return String::new();
+    }
+    let block_w = blocks.iter().flat_map(|b| b.lines()).map(quotes::vis_w).max().unwrap_or(0);
+    let block_h = blocks.iter().map(|b| b.lines().count()).max().unwrap_or(0) + 1; // + 위 빈 줄
+    let fit_cols = ((max_w + GAP) / (block_w + GAP)).clamp(1, blocks.len());
+    let mut ncol = 1;
+    while ncol < fit_cols && blocks.len().div_ceil(ncol) * block_h > avail_rows {
+        ncol += 1;
+    }
+    let mut out = String::new();
+    for chunk in blocks.chunks(ncol) {
+        let lines: Vec<Vec<&str>> = chunk.iter().map(|b| b.lines().collect()).collect();
+        let h = lines.iter().map(Vec::len).max().unwrap_or(0);
+        out += "\n";
+        for i in 0..h {
+            let mut row = String::new();
+            for (j, l) in lines.iter().enumerate() {
+                let cell = l.get(i).copied().unwrap_or("");
+                row += cell;
+                if j + 1 < lines.len() {
+                    row += &" ".repeat(block_w - quotes::vis_w(cell) + GAP);
+                }
+            }
+            out += row.trim_end();
+            out += "\n";
+        }
+    }
+    out
 }
 
 /// 호가 한 줄의 화면 폭 ("  매도 " + 가격 12 + " " + 잔량 10, 한글 2자는 4칸)
@@ -679,8 +745,8 @@ async fn main() -> Result<()> {
     };
 
     tokio::select! {
-        r = work => r,
-        _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
+        r = work => { print!("\x1b[?25h"); r }
+        _ = tokio::signal::ctrl_c() => { println!("\x1b[?25h\n종료합니다."); Ok(()) }
     }
 }
 
@@ -928,5 +994,45 @@ mod tests {
     #[test]
     fn orderbook_title_falls_back_to_code() {
         assert_eq!(orderbook_title("005930", &Quote::default()), "005930");
+    }
+
+    fn book_quote(name: &str) -> Quote {
+        let lv = |i: usize| (format!("{}.{:02}", 180 + i, i), format!("{}", 100 * i));
+        Quote {
+            name: name.into(),
+            price: "180.00".into(),
+            currency: "USD".into(),
+            base: Some(178.0),
+            ohlc: Some(Ohlc { open: "179".into(), high: "182".into(), low: "177".into(), close: "180".into() }),
+            asks: (1..=5).map(lv).collect(),
+            bids: (1..=5).map(lv).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn live_screen_puts_orderbooks_side_by_side_to_fit_height() {
+        // 4종목 호가를 세로로만 쌓으면 50줄이 넘어 터미널보다 길어지고, 매 프레임 스크롤되며 깜박임
+        let quotes: BTreeMap<String, Quote> =
+            ["NVDA", "ANT", "AAPL", "GOOGL"].iter().map(|c| (c.to_string(), book_quote(c))).collect();
+        let out = screen(&quotes, "실시간 수신 중", (160, 45));
+        assert!(out.lines().count() <= 45, "{}줄", out.lines().count());
+        assert!(out.lines().all(|l| quotes::vis_w(l) < 160));
+        for c in ["NVDA", "ANT", "AAPL", "GOOGL"] {
+            assert!(out.contains(&format!("{c}({c})")), "{c} 호가가 보여야 함");
+        }
+        // 넓고 긴 터미널에서는 예전처럼 세로로 쌓음
+        let tall = screen(&quotes, "", (160, 80));
+        assert!(tall.lines().count() > 45);
+        // 좁은 터미널에서는 나란히 놓을 수 없으니 세로로 (fit_screen이 아래를 자름)
+        let narrow = screen(&quotes, "", (80, 45));
+        assert!(narrow.lines().all(|l| quotes::vis_w(l) < 80 || !l.contains("매도")));
+    }
+
+    #[test]
+    fn arrange_blocks_keeps_alignment_with_wide_chars() {
+        let blocks = vec!["가나\nab\n".to_string(), "x\n".to_string(), "y\n".to_string()];
+        let out = arrange_blocks(&blocks, 6, 20); // 상자 높이 3(빈 줄 포함) → 2열이면 6줄
+        assert_eq!(out, "\n가나    x\nab\n\ny\n");
     }
 }
