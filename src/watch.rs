@@ -462,15 +462,16 @@ impl Fetcher {
         }
         for chunk in missing.chunks(MAX_PRICE_SYMBOLS) {
             let joined = chunk.join(",");
+            // 응답을 받았을 때만 없는 종목을 빈 이름으로 기록 (일시적 실패면 다음 갱신 때 다시 조회)
             if let Ok(list) = api_get(&self.http, &mut self.auth, "/api/v1/stocks", &[("symbols", &joined)]).await {
                 for s in list.as_array().into_iter().flatten() {
                     if let (Some(sym), Some(name)) = (s["symbol"].as_str(), s["name"].as_str()) {
                         self.names.insert(normalize_code(sym), name.to_string());
                     }
                 }
-            }
-            for m in chunk {
-                self.names.entry(m.to_string()).or_default();
+                for m in chunk {
+                    self.names.entry(m.to_string()).or_default();
+                }
             }
         }
     }
