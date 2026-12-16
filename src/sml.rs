@@ -590,14 +590,20 @@ fn screen(
     o: &Opts,
     color: bool,
     board: Option<(watch::Market, &quotes::Board)>,
+    size: (usize, usize),
+    top: usize,
 ) -> String {
-    let (tw, th) = term_size();
+    let (tw, th) = size;
     let n = groups.len().max(1);
+    // 그룹 사이 빈 줄과 위쪽 상태줄(top)을 빼고 그룹마다 나눠 가짐
+    let avail = th.saturating_sub(top + n - 1) / n;
     let mut out = String::new();
     for (i, g) in groups.iter().enumerate() {
         let s = build(g, names, o.rm);
-        let reserve = 10 + s.points.len() + s.skipped.len();
-        let mut h = o.height.unwrap_or_else(|| (th.saturating_sub(2) / n).saturating_sub(reserve).clamp(8, 30));
+        // 그래프 높이 외의 줄: 그래프 머리 3 + 축·라벨·β·범례·빈 줄 5 + 표 머리 1 + 종목·제외 종목 + 각주
+        let notes = usize::from(s.points.iter().any(|p| p.short)) + usize::from(s.points.iter().any(|p| p.periodic));
+        let reserve = 9 + s.points.len() + s.skipped.len() + notes;
+        let mut h = o.height.unwrap_or_else(|| avail.saturating_sub(reserve).clamp(8, 30));
         let w = tw.min(140);
         let bx = board.filter(|(m, _)| (*m == watch::Market::Kr) == is_kr(&g.mcode)).map(|(_, b)| b.render(color));
         let (mut graph, mut table) = render_parts(&s, w, h, color);
@@ -733,7 +739,7 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
 
     let mut groups = load_all(&http, &mut auth, &specs, o.window(), tty).await?;
     if once {
-        print!("{}", screen(&groups, &names, &o, color, board.as_ref().map(|(m, b)| (*m, b))));
+        print!("{}", screen(&groups, &names, &o, color, board.as_ref().map(|(m, b)| (*m, b)), term_size(), 1));
         return Ok(());
     }
     let mut quote_tick = interval(Duration::from_secs(quotes::POLL_SECS));
@@ -763,6 +769,10 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
     resync.tick().await; // 방금 받았으므로 첫 tick 소비
     let mut ping = interval(Duration::from_secs(PING_SECS));
     ping.tick().await;
+
+    // 터미널 크기는 stty를 띄워 읽으므로 매 프레임이 아니라 1초마다 확인. 바뀌면 지우고 다시 그림
+    let mut size = term_size();
+    let mut size_checked = Instant::now();
     print!("\x1b[?25l\x1b[2J"); // 커서 숨김 (종료 시 main에서 복구)
 
     loop {
@@ -784,6 +794,15 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
 
         tokio::select! {
             _ = frame.tick() => {
+                if size_checked.elapsed() >= Duration::from_secs(1) {
+                    let new = term_size();
+                    if new != size {
+                        size = new;
+                        print!("\x1b[2J");
+                        dirty = true;
+                    }
+                    size_checked = Instant::now();
+                }
                 if dirty {
                     let live_s = match &last_trade {
                         Some(t) => format!("● 실시간 · 마지막 체결 {}", t.get(11..19).unwrap_or(t)),
@@ -796,10 +815,13 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
                     if !rest_status.is_empty() {
                         scr += &format!("{dim}{rest_status}{rst}\n");
                     }
-                    scr += &screen(&groups, &names, &o, color, board.as_ref().map(|(m, b)| (*m, b)));
-                    let body = scr.replace('\n', "\x1b[K\n");
+                    let top = scr.lines().count();
+                    scr += &screen(&groups, &names, &o, color, board.as_ref().map(|(m, b)| (*m, b)), size, top);
+                    // 덮어쓰기로 다시 그리되, 터미널보다 넓거나 긴 줄은 잘라 스크롤·자동 줄바꿈이 없게 한다.
+                    // 동기화 출력(?2026)을 지원하는 터미널은 한 프레임을 다 받은 뒤 한 번에 그림 (모르면 무시)
+                    let body = quotes::fit_screen(&scr, size.0, size.1);
                     let mut out = std::io::stdout().lock();
-                    let _ = write!(out, "\x1b[H{body}\x1b[K\x1b[J");
+                    let _ = write!(out, "\x1b[?2026h\x1b[H{body}\x1b[J\x1b[?2026l");
                     let _ = out.flush();
                     dirty = false;
                 }
@@ -1223,6 +1245,28 @@ mod tests {
         let p = point("ANT", "", &cs(&levered(&m[109..], 1.2), 109), &cs(&m, 0)).unwrap();
         assert_eq!(p.days, 10);
         assert!(p.short);
+    }
+
+    #[test]
+    fn live_screen_fits_terminal_height() {
+        // 그래프 높이를 줄여 상태줄 + 두 시장 화면이 터미널 높이 안에 들어가야 함 (넘치면 매 프레임 스크롤 → 깜박임)
+        let m = market_path(60);
+        let g = |label, mcode: &str, n: usize| Group {
+            label,
+            mcode: mcode.into(),
+            rf: 0.04,
+            market: cs(&m, 0),
+            stocks: (0..n).map(|i| (format!("S{i}"), cs(&levered(&m, 0.5 + i as f64 * 0.2), 0))).collect(),
+            errors: vec![],
+            window: Window { days: 59, trail: 0, trail_step: 20 },
+        };
+        let groups = vec![g("국내", "KOSPI", 4), g("해외", "SPY", 3)];
+        let o = args("").unwrap();
+        for (rows, top) in [(50, 1), (60, 2), (51, 2)] {
+            let out = screen(&groups, &HashMap::new(), &o, false, None, (120, rows), top);
+            assert!(out.lines().count() + top <= rows, "{} + {top} > {rows}", out.lines().count());
+            assert!(out.lines().count() + top + 2 >= rows, "남는 줄이 너무 많음: {}", out.lines().count());
+        }
     }
 
     #[test]
