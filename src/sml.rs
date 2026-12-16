@@ -580,6 +580,9 @@ fn collect_results(g: &mut Group, results: Vec<(String, Result<Vec<Candle>>)>, p
     stale
 }
 
+/// 표와 시세 상자 사이 칸 수: 표의 열 간격(숫자 열 사이 약 4칸)의 2배
+const BOX_GAP: usize = 8;
+
 /// 전체 화면 (그룹별 그래프 + 표). `board`가 있으면 그 시장(kr/us) 표 옆에 시세 상자
 fn screen(
     groups: &[Group],
@@ -600,13 +603,13 @@ fn screen(
         let (mut graph, mut table) = render_parts(&s, w, h, color);
         if let Some(bx) = bx {
             let pair = 1 + s.points.len() + s.skipped.len();
-            let mut joined = quotes::beside(&table, pair, &bx, tw, w);
+            let mut joined = quotes::beside(&table, pair, &bx, tw, BOX_GAP);
             // 상자 때문에 늘어난 줄만큼 그래프를 줄여 한 화면에 맞춤
             let extra = joined.lines().count().saturating_sub(table.lines().count());
             if extra > 0 && o.height.is_none() && h > 8 {
                 h = h.saturating_sub(extra).max(8);
                 (graph, table) = render_parts(&s, w, h, color);
-                joined = quotes::beside(&table, pair, &bx, tw, w);
+                joined = quotes::beside(&table, pair, &bx, tw, BOX_GAP);
             }
             table = joined;
         }
