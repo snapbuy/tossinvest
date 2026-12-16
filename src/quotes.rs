@@ -110,7 +110,7 @@ pub struct Fx {
     pub at: String, // 유효 시작 시각
 }
 
-pub const FX_TITLE: &str = "원/달러 환율 (토스)";
+pub const FX_TITLE: &str = "원/달러 환율";
 pub const FX_PATH: &str = "/api/v1/exchange-rate";
 pub const FX_QUERY: &[(&str, &str)] = &[("baseCurrency", "USD"), ("quoteCurrency", "KRW")];
 /// 토스 환율은 1분마다 바뀌므로 이보다 자주 받지 않는다
@@ -542,7 +542,7 @@ mod tests {
             assert_eq!(bx.iter().filter(|l| l.contains('┌')).count(), 3);
         }
         let t = b.render(false).join("\n");
-        assert!(t.contains("원/달러 환율 (토스)") && t.contains("1350.20원") && t.contains("▼ 하락"), "{t}");
+        assert!(t.contains("원/달러 환율") && t.contains("1350.20원") && t.contains("▼ 하락"), "{t}");
         assert!(t.contains("매수 1371.25원") && t.contains("16:08:00 기준"), "{t}");
         // 실패해도 이전 환율은 남김
         assert!(b.set_fx(Err(anyhow!("timeout"))));
