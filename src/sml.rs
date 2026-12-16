@@ -590,16 +590,16 @@ fn screen(
         let mut h = o.height.unwrap_or_else(|| (th.saturating_sub(2) / n).saturating_sub(reserve).clamp(8, 30));
         let w = tw.min(140);
         let bx = board.filter(|(m, _)| (*m == watch::Market::Kr) == is_kr(&g.mcode)).map(|(_, b)| b.render(color));
-        let (mut graph, mut table, mut right) = render_parts(&s, w, h, color);
+        let (mut graph, mut table) = render_parts(&s, w, h, color);
         if let Some(bx) = bx {
             let pair = 1 + s.points.len() + s.skipped.len();
-            let mut joined = quotes::beside(&table, pair, &bx, tw, right);
+            let mut joined = quotes::beside(&table, pair, &bx, tw);
             // 상자 때문에 늘어난 줄만큼 그래프를 줄여 한 화면에 맞춤
             let extra = joined.lines().count().saturating_sub(table.lines().count());
             if extra > 0 && o.height.is_none() && h > 8 {
                 h = h.saturating_sub(extra).max(8);
-                (graph, table, right) = render_parts(&s, w, h, color);
-                joined = quotes::beside(&table, pair, &bx, tw, right);
+                (graph, table) = render_parts(&s, w, h, color);
+                joined = quotes::beside(&table, pair, &bx, tw);
             }
             table = joined;
         }
@@ -1025,10 +1025,6 @@ mod tests {
             skipped: vec![("123456".into(), "겹치는 거래일 부족".into())],
         };
         let out = render(&s, 80, 14, false);
-        // 그래프 β축 오른쪽 끝 = x축 선과 "β (베타)" 라벨의 끝
-        let (graph, _, right) = render_parts(&s, 80, 14, false);
-        assert_eq!(disp_w(graph.lines().find(|l| l.contains('└')).unwrap()), right);
-        assert_eq!(disp_w(graph.lines().find(|l| l.contains("β (베타)")).unwrap()), right);
         assert!(out.contains("SML: E(R) = 3.60% + β × (12.00% − 3.60%)"));
         assert!(out.contains('M') && out.contains('◆') && out.contains('·'));
         assert!(out.contains('1') && out.contains('2'));
