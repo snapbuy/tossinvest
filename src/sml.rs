@@ -600,13 +600,13 @@ fn screen(
         let (mut graph, mut table) = render_parts(&s, w, h, color);
         if let Some(bx) = bx {
             let pair = 1 + s.points.len() + s.skipped.len();
-            let mut joined = quotes::beside(&table, pair, &bx, tw);
+            let mut joined = quotes::beside(&table, pair, &bx, tw, w);
             // 상자 때문에 늘어난 줄만큼 그래프를 줄여 한 화면에 맞춤
             let extra = joined.lines().count().saturating_sub(table.lines().count());
             if extra > 0 && o.height.is_none() && h > 8 {
                 h = h.saturating_sub(extra).max(8);
                 (graph, table) = render_parts(&s, w, h, color);
-                joined = quotes::beside(&table, pair, &bx, tw);
+                joined = quotes::beside(&table, pair, &bx, tw, w);
             }
             table = joined;
         }
