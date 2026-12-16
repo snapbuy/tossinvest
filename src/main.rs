@@ -26,6 +26,7 @@
 //!   종목코드 없이 실행하면 저장된 관심종목을 실시간으로 구독합니다 (비어 있으면 삼성전자).
 
 mod chart;
+mod fundamentals;
 mod histo;
 mod quotes;
 mod rank;
