@@ -259,11 +259,16 @@ fn body(it: &Item, st: &State, inner: usize, color: bool) -> Vec<String> {
             let gap = (inner - 2).saturating_sub(px.chars().count() + vis_w(&chg)).max(1);
             out.push(format!("{b}{c}{px}{r}{}{c}{chg}{r}", " ".repeat(gap)));
             out.push(format!("{d}시{r} {:.2} {d}고{r} {:.2} {d}저{r} {:.2}", q.open, q.high, q.low));
-            let vol = if q.volume.is_empty() || q.volume == "-" { "-".to_string() } else { format!("{}{}", q.volume, it.unit) };
+            let vol = if q.volume.is_empty() || q.volume == "-" {
+                "-".to_string()
+            } else {
+                format!("{}{}", q.volume, it.unit)
+            };
             out.push(format!("{d}거래량{r} {vol}"));
             let t = kst_time(&q.at).unwrap_or_else(|| q.at.get(11..19).unwrap_or(&q.at).to_string());
             let state = if q.open_now { "장중" } else { "장 마감" };
-            let delay = if q.delay_min > 0 { Some(format!("{}분 지연", q.delay_min)) } else { it.note.map(str::to_string) };
+            let delay =
+                if q.delay_min > 0 { Some(format!("{}분 지연", q.delay_min)) } else { it.note.map(str::to_string) };
             out.push(match delay {
                 Some(dl) => format!("{d}{t} · {state} · {dl}{r}"),
                 None => format!("{d}{t} · {state}{r}"),
@@ -404,7 +409,8 @@ mod tests {
             assert_eq!(bx.iter().filter(|l| l.contains('┌')).count(), 3);
         }
         let t = b.render(false).join("\n");
-        for s in ["나스닥100 선물", "나스닥 종합", "S&P 500", "25650.75", "4,711계약", "1,557,497천주", "6893.46"] {
+        for s in ["나스닥100 선물", "나스닥 종합", "S&P 500", "25650.75", "4,711계약", "1,557,497천주", "6893.46"]
+        {
             assert!(t.contains(s), "{s} 없음\n{t}");
         }
         // 선물은 KST로 바꾼 시각과 10분 지연, 지수는 지연 표시 없음
