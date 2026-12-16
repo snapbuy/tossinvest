@@ -1,7 +1,7 @@
 //! `toss-ticker histo`: 최근 N거래일 동안 전일 대비 종가 수익률의 분포(히스토그램)와 요약 통계
 //!
-//! 일봉 N+1개(수정주가)를 받아 하루 수익률 N개를 만들고, 0%를 경계로 같은 폭의 구간에 나눠 가로 막대로 그린다.
-//! 같은 평균·표준편차의 정규분포라면 구간마다 몇 번이 기대되는지를 `┆`로 겹쳐 그려 꼬리가 두꺼운지 보이게 한다.
+//! 일봉 N+1개(수정주가)를 받아 하루 수익률 N개를 만들고, 0%를 경계로 같은 폭의 구간에 나눠 세로 막대로 그린다.
+//! 같은 평균·표준편차의 정규분포라면 구간마다 몇 번이 기대되는지를 `─`로 겹쳐 그려 꼬리가 두꺼운지 보이게 한다.
 
 use std::{io::IsTerminal, time::Duration};
 
@@ -14,6 +14,9 @@ const DEFAULT_DAYS: usize = 250;
 const MAX_DAYS: usize = 2000;
 const MAX_BINS: usize = 200;
 const TRADING_DAYS_PER_YEAR: f64 = 252.0;
+const Y_AXIS_W: usize = 6; // y축 숫자 칸 + 공백
+const MAX_COL_W: usize = 6; // 구간 하나의 최대 칸 수 (막대 5 + 간격 1)
+const DEFAULT_HEIGHT: usize = 16;
 
 pub const USAGE: &str = "\
 사용법: toss-ticker histo <종목...> [옵션]
@@ -23,10 +26,12 @@ pub const USAGE: &str = "\
   옵션:
     -n, --days N     최근 N거래일의 전일 대비 종가 수익률 (기본 250, 최대 2000)
     -w, --bin PCT    구간 폭(%p, 예: 0.5). 기본은 데이터에 맞춰 자동 (0.1·0.2·0.25·0.5·1·2·2.5·5…)
-    --no-normal      정규분포 기대 횟수 표시(┆) 숨김
+    -H, --height N   막대 높이(줄) (기본: 터미널 높이에 맞춤, 최대 16줄)
+    --no-normal      정규분포 기대 횟수 표시(─) 숨김
 
-  막대: 상승 구간 빨강, 하락 구간 파랑 (NO_COLOR 환경변수나 파이프 출력이면 색 없음)
-        ┆ 는 같은 평균·표준편차의 정규분포에서 기대되는 횟수, ◀ 는 가장 최근 거래일이 속한 구간
+  세로 막대: x축은 수익률 구간, y축은 횟수. 상승 구간 빨강, 하락 구간 파랑
+        (NO_COLOR 환경변수나 파이프 출력이면 색 없음)
+        ─ 는 같은 평균·표준편차의 정규분포에서 기대되는 횟수, ▲ 는 가장 최근 거래일이 속한 구간
   수정주가 기준이라 액면분할·배당락이 수익률로 잡히지 않습니다. 장중에 실행하면 오늘 봉의 현재가를 종가로 보고 계산합니다.
 
   예: toss-ticker histo 005930
@@ -41,10 +46,11 @@ pub struct Opts {
     pub days: usize,
     pub bin: Option<f64>,
     pub normal: bool,
+    pub height: Option<usize>,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Opts> {
-    let mut o = Opts { symbols: Vec::new(), days: DEFAULT_DAYS, bin: None, normal: true };
+    let mut o = Opts { symbols: Vec::new(), days: DEFAULT_DAYS, bin: None, normal: true, height: None };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = |name: &str| it.next().cloned().ok_or_else(|| anyhow!("{name} 값이 필요합니다\n\n{USAGE}"));
@@ -67,6 +73,10 @@ pub fn parse_args(args: &[String]) -> Result<Opts> {
                     bail!("--bin은 0보다 큰 숫자(%p): {s}");
                 }
                 o.bin = Some(w);
+            }
+            "-H" | "--height" => {
+                let h: usize = value(a)?.parse().map_err(|_| anyhow!("--height는 숫자(줄)"))?;
+                o.height = Some(h.clamp(4, 100));
             }
             "--no-normal" => o.normal = false,
             s if s.starts_with('-') => bail!("알 수 없는 옵션: {s}\n\n{USAGE}"),
@@ -224,6 +234,7 @@ fn norm_cdf(z: f64) -> f64 {
 
 pub struct View {
     pub width: usize,
+    pub height: usize, // 막대 영역 줄 수
     pub color: bool,
     pub normal: bool,
 }
@@ -249,25 +260,22 @@ pub fn render(title: &str, rs: &[Ret], bin: Option<f64>, v: &View) -> String {
     let (red, blue, dim, bold, rst) =
         if v.color { ("\x1b[31m", "\x1b[34m", "\x1b[2m", "\x1b[1m", "\x1b[0m") } else { ("", "", "", "", "") };
     let mut w = bin.unwrap_or_else(|| auto_bin(rs));
+    // 세로 막대: 왼쪽 y축(횟수) 칸을 빼고 구간 하나가 최소 2칸(막대 1 + 간격 1)이 되게
+    let plot_w = v.width.saturating_sub(Y_AXIS_W + 1).max(20);
+    let max_bins = (plot_w / 2).min(MAX_BINS);
     let span = |w: f64| (s.max.pct / w).floor() - (s.min.pct / w).floor() + 1.0;
     let mut widened = false;
-    while span(w) > MAX_BINS as f64 {
+    while span(w) > max_bins as f64 {
         w = nice(w * 1.01);
         widened = true;
     }
     let (lo, counts) = histogram(rs, w);
+    let nb = counts.len();
     let last = rs.last().expect("stats가 있으면 2개 이상");
-    let last_k = (last.pct / w).floor() as i64;
+    let last_i = ((last.pct / w).floor() as i64 - lo) as usize;
 
-    let labels: Vec<String> = (0..counts.len())
-        .map(|i| {
-            let k = lo + i as i64;
-            format!("{} ~ {}%", edge(k as f64 * w, w), edge((k + 1) as f64 * w, w))
-        })
-        .collect();
-    let label_w = labels.iter().map(|l| l.len()).max().unwrap_or(0);
     let max_c = counts.iter().copied().max().unwrap_or(1).max(1);
-    let expected: Vec<f64> = (0..counts.len())
+    let expected: Vec<f64> = (0..nb)
         .map(|i| {
             let k = (lo + i as i64) as f64;
             if s.std > 0.0 {
@@ -279,9 +287,30 @@ pub fn render(title: &str, rs: &[Ret], bin: Option<f64>, v: &View) -> String {
         })
         .collect();
     let top = if v.normal { expected.iter().copied().fold(max_c as f64, f64::max) } else { max_c as f64 };
-    // 줄: 라벨 + 2 + 횟수 4 + 비율 7 + 2 + 막대 + " ◀ 최근 +x.xx%"(최대 22)
-    let bar_w = v.width.saturating_sub(label_w + 2 + 4 + 7 + 2 + 22).clamp(10, 80);
-    let scale = bar_w as f64 / top;
+    let h = v.height.max(4);
+    let cw = (plot_w / nb).clamp(2, MAX_COL_W); // 구간 하나의 칸 수
+    let bw = cw - 1; // 막대 폭 (오른쪽 1칸은 간격)
+                     // 막대 높이를 1/8칸 단위로
+    let eighths: Vec<usize> = counts
+        .iter()
+        .map(|&c| {
+            let e = (c as f64 / top * (h * 8) as f64).round() as usize;
+            if c > 0 {
+                e.max(1)
+            } else {
+                0
+            }
+        })
+        .collect();
+    // 정규분포 기대 횟수가 닿는 줄 (0이 맨 아래)
+    let exp_row: Vec<Option<usize>> = expected
+        .iter()
+        .map(|&e| {
+            let r = (e / top * h as f64).round() as usize;
+            (v.normal && r > 0).then(|| r.min(h) - 1)
+        })
+        .collect();
+    const BLOCKS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
     let mut out = format!("{bold}{title}{rst}\n");
     out += &format!(
@@ -289,30 +318,58 @@ pub fn render(title: &str, rs: &[Ret], bin: Option<f64>, v: &View) -> String {
         rs[0].date,
         last.date,
         s.n,
-        if widened { " (구간이 너무 많아 넓힘)" } else { "" }
+        if widened { " (화면에 맞춰 구간을 넓힘)" } else { "" }
     );
-    for (i, &c) in counts.iter().enumerate() {
-        let k = lo + i as i64;
-        let len = (c as f64 * scale).round() as usize;
-        let len = if c > 0 { len.max(1) } else { 0 };
-        let exp_col = v.normal.then(|| (expected[i] * scale).round() as usize).filter(|&e| e > 0);
-        let col = if k >= 0 { red } else { blue };
-        let mut bar = String::new();
-        let cells = len.max(exp_col.map_or(0, |e| e + 1));
-        for j in 0..cells {
-            if Some(j) == exp_col {
-                bar += &format!("{rst}{dim}┆{rst}");
-            } else if j < len {
-                bar += &format!("{col}█{rst}");
+    let tick_every = (h / 4).max(1);
+    for row in (0..h).rev() {
+        // y축: 맨 위와 tick_every줄마다 횟수
+        let label = if row == h - 1 || (row + 1) % tick_every == 0 {
+            format!("{:.0}", (row + 1) as f64 / h as f64 * top)
+        } else {
+            String::new()
+        };
+        out += &format!("{dim}{label:>w$} ┤{rst}", w = Y_AXIS_W - 1);
+        let mut line = String::new();
+        for i in 0..nb {
+            let col = if lo + i as i64 >= 0 { red } else { blue };
+            let fill = eighths[i].saturating_sub(row * 8).min(8);
+            let cell = if exp_row[i] == Some(row) && fill < 8 {
+                format!("{dim}{}{rst}", "─".repeat(bw))
+            } else if exp_row[i] == Some(row) {
+                format!("{rst}{}", "━".repeat(bw))
+            } else if fill > 0 {
+                format!("{col}{}{rst}", BLOCKS[fill].to_string().repeat(bw))
             } else {
-                bar.push(' ');
-            }
+                " ".repeat(bw)
+            };
+            line += &cell;
+            line.push(' ');
         }
-        let bar = bar.trim_end().to_string();
-        let pct = c as f64 / s.n as f64 * 100.0;
-        let mark = if k == last_k { format!(" {bold}◀ 최근 {}{rst}", signed(last.pct, 2)) } else { String::new() };
-        out += &format!("{col}{:>label_w$}{rst}  {:>4}{:>6.1}%  {bar}{mark}\n", labels[i], c, pct, label_w = label_w);
+        out += line.trim_end();
+        out.push('\n');
     }
+    // x축과 구간 경계 라벨 (겹치지 않는 것만)
+    out += &format!("{dim}{:>w$} └{}{rst}\n", 0, "─".repeat(nb * cw), w = Y_AXIS_W - 1);
+    let mut xl = vec![' '; Y_AXIS_W + 1 + nb * cw + 8];
+    let mut used = vec![false; xl.len()];
+    // 0% 경계를 먼저 놓고, 나머지는 겹치지 않는 것만 (양옆 1칸 여백)
+    let zero = (0..=nb).filter(|&i| lo + i as i64 == 0);
+    for i in zero.chain(0..=nb) {
+        let t: Vec<char> = edge((lo + i as i64) as f64 * w, w).chars().collect();
+        let at = (Y_AXIS_W + 1 + i * cw).saturating_sub(t.len() / 2);
+        let (a, b) = (at.saturating_sub(1), (at + t.len() + 1).min(xl.len()));
+        if at + t.len() <= xl.len() && !used[a..b].iter().any(|&u| u) {
+            xl[at..at + t.len()].copy_from_slice(&t);
+            used[at..at + t.len()].iter_mut().for_each(|u| *u = true);
+        }
+    }
+    out += &format!("{dim}{}{rst}\n", xl.into_iter().collect::<String>().trim_end());
+    let pad = " ".repeat(Y_AXIS_W + 1 + last_i * cw + bw / 2);
+    out += &format!("{pad}{bold}▲ 최근 {} ({}){rst}\n", signed(last.pct, 2), last.date);
+    out += &format!(
+        "{dim}x: 전일 대비 수익률(%), y: 횟수{}{rst}\n",
+        if v.normal { ", ─ 같은 평균·표준편차의 정규분포 기대 횟수" } else { "" }
+    );
 
     let colored = |x: f64, txt: String| {
         let c = if x > 0.0 {
@@ -370,8 +427,10 @@ async fn fetch_name(http: &reqwest::Client, auth: &mut TokenCache, symbol: &str)
 pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
     let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
     let tty = std::io::stdout().is_terminal();
-    let view =
-        View { width: chart::term_size().0, color: tty && std::env::var_os("NO_COLOR").is_none(), normal: o.normal };
+    let (cols, rows) = chart::term_size();
+    // 제목 3줄 + x축·라벨·최근·범례 4줄 + 통계 4줄 + 프롬프트 1줄을 뺀 높이
+    let height = o.height.unwrap_or_else(|| rows.saturating_sub(12).clamp(6, DEFAULT_HEIGHT));
+    let view = View { width: cols, height, color: tty && std::env::var_os("NO_COLOR").is_none(), normal: o.normal };
     for (i, sym) in o.symbols.iter().enumerate() {
         let name = fetch_name(&http, &mut auth, sym).await;
         let cs = toss_ticker::candles::fetch_daily(&http, &mut auth, sym, o.days + 1)
@@ -481,11 +540,13 @@ mod tests {
     #[test]
     fn render_plain() {
         let rs = rets(&[-1.2, -0.3, 0.2, 0.4, 0.7, 1.5, -0.2, 0.1]);
-        let out = render("테스트", &rs, Some(0.5), &View { width: 100, color: false, normal: true });
+        let out = render("테스트", &rs, Some(0.5), &View { width: 100, height: 8, color: false, normal: true });
         assert!(!out.contains('\x1b'));
-        assert!(out.contains("0.0 ~ +0.5%") && out.contains("-0.5 ~ 0.0%"), "{out}");
-        assert!(out.contains("◀ 최근 +0.10%"), "{out}");
+        assert!(out.contains("-0.5") && out.contains(" 0.0 ") && out.contains("+0.5"), "{out}");
+        assert!(out.contains("▲ 최근 +0.10% (d7)"), "{out}");
+        assert!(out.contains(" └"), "{out}");
         assert!(out.contains("상승 5일"), "{out}");
-        assert!(render("x", &rets(&[1.0]), None, &View { width: 80, color: false, normal: false }).contains("부족"));
+        assert!(render("x", &rets(&[1.0]), None, &View { width: 80, height: 8, color: false, normal: false })
+            .contains("부족"));
     }
 }
