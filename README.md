@@ -29,6 +29,13 @@ cargo build --release          # target/release/{toss-ticker,toss-order,toss-mcp
 cargo test                     # 네트워크 없이 도는 단위 테스트
 ```
 
+저장소 루트의 `package.json`은 Rust 애플리케이션 런타임과 무관한 로컬 개발 도구(Claude Code CLI)용입니다.
+필요한 경우 npm으로 설치합니다:
+
+```bash
+npm ci
+```
+
 ## toss-ticker
 
 ```bash
