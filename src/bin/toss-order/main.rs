@@ -1,0 +1,148 @@
+//! 토스증권 주문 CLI (터미널 전용)
+//!
+//!   toss-order buy  <종목> <수량> [-p 가격] [--tif DAY|CLS|OPG]   수량 주문 (가격 있으면 지정가, 없으면 시장가)
+//!   toss-order buy  <종목> --amount <달러>                        미국 시장가 금액 주문
+//!   toss-order sell <종목> <수량> [-p 가격] [--tif ...]           매도 (미국 시장가 매도만 소수점 수량 가능)
+//!   toss-order sell <종목> --amount <달러>
+//!   toss-order buy  <종목> --amount all                          미국: 매수가능 달러 전부로 시장가 매수
+//!   toss-order sell <종목> --amount all                          보유수량 전부 시장가 매도 (국내·미국)
+//!   toss-order list [--closed] [종목] [-n N]                      미체결(기본) / 종료된 주문
+//!   toss-order cancel <주문ID>                                    주문 취소
+//!
+//!   조건주문 (토스 서버가 감시 → 이 프로그램을 켜 둘 필요 없음):
+//!   toss-order buy <종목> <수량> -p 가격 --take-profit 3%          OTO: 지정가 매수 체결 후 +3% 지정가 매도 감시
+//!   toss-order take-profit <종목> 3% [수량|all] [--market] [--base 기준가]
+//!                                                                 보유분 익절: 평균단가(또는 기준가) +3%에 매도
+//!   toss-order list --cond [--closed] [종목]                      조건주문 목록
+//!   toss-order cancel --cond <조건주문ID>                         조건주문 취소 (이미 나간 주문은 그대로)
+//!
+//!   매매 전략 (신호 계산은 src/strategy.rs, 일봉 기준 하루 한 번 직접 실행):
+//!   toss-order signal   [ma-cross] <종목> [--fast 20 --slow 60]       신호만 조회 (주문 없음)
+//!   toss-order strategy [ma-cross] <종목> <수량|--amount A> [-p 가격] [--take-profit R]
+//!                                                                 매수 신호면 미보유일 때만 매수, 매도 신호면 보유분 전량 시장가 매도
+//!   toss-order backtest [ma-cross] <종목> [--days 500] [--fee 0.1]  과거 일봉으로 성과 확인 (주문 없음)
+//!
+//!   공통: --account <accountSeq> (생략 시 첫 계좌), --dry-run (보낼 요청만 출력)
+//!
+//! 안전장치:
+//!   - 주문·취소는 내용을 보여준 뒤 터미널에서 직접 `y`를 입력해야 전송된다.
+//!     표준입력이 터미널이 아니면(파이프, 스크립트, AI 에이전트 등) 거부한다. 확인 생략 옵션은 일부러 두지 않음.
+//!   - clientOrderId(멱등성 키)를 붙인다. 401 재시도는 같은 키로 보낸다. 응답을 못 받은 주문(타임아웃 등)은
+//!     자동으로 다시 보내지 않고, 접수됐을 수 있으니 `list`로 확인하라고 clientOrderId와 함께 안내한다.
+//!   - 지정가가 현재가와 10% 넘게 다르거나 예상금액이 매수가능 금액을 넘으면 확인 화면에 경고를 띄운다.
+//!   - 이 기능은 MCP 서버(toss-mcp)에는 노출하지 않는다.
+//!
+//! 코드 구성:
+//!   cli.rs       인자 파싱·입력 검증(숫자, 주문ID, 만료일)·터미널 확인. 네트워크 없음
+//!   api.rs       주문 API 호출(인증·계좌 헤더, 401 재시도, 에러 메시지, 응답 없는 주문 안내)
+//!   price.rs     호가 단위·익절 감시가 계산
+//!   order.rs     일반 주문 본문·확인 화면·전송, 주문 조회·취소
+//!   cond.rs      조건주문(OTO, 보유분 익절) 본문·확인 화면·전송, 조회·취소
+//!   strategy.rs  signal / strategy / backtest 명령
+//!   인증·토큰은 라이브러리(src/auth.rs), REST 공통은 src/http.rs에 있다.
+
+mod api;
+mod cli;
+mod cond;
+mod order;
+mod price;
+mod strategy;
+
+use anyhow::{bail, Result};
+use toss_ticker::load_credentials;
+
+use crate::{
+    api::{client_order_id, Api},
+    cli::{expire_date, is_all, parse, today_kst, USAGE},
+    cond::{build_oto, cancel_cond, list_cond, place_oto, print_cond_dry_run, take_profit},
+    order::{build_order, cancel, list, place, print_dry_run},
+    strategy::{backtest, build_strategy_buy, fee_rate, periods, signal, strategy, strategy_args},
+};
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let Some(cmd) = argv.first().map(|s| s.to_lowercase()) else {
+        println!("{USAGE}");
+        return Ok(());
+    };
+    let args = parse(&argv[1..])?;
+    if !matches!(
+        cmd.as_str(),
+        "buy" | "sell" | "list" | "ls" | "cancel" | "take-profit" | "tp" | "signal" | "strategy" | "backtest"
+    ) {
+        bail!("알 수 없는 명령: {cmd}\n\n{USAGE}");
+    }
+
+    // 주문 본문은 인증 전에 만들고 검증한다 → 입력 오류는 키 없이도 바로 드러남
+    let oto = match cmd.as_str() {
+        "buy" if args.take_profit.is_some() => {
+            Some(build_oto(&args, &client_order_id(), &expire_date(args.expire.as_deref(), today_kst())?)?)
+        }
+        "sell" if args.take_profit.is_some() => {
+            bail!("--take-profit은 buy에서만 씁니다. 보유분 익절은 `toss-order take-profit <종목> 3%`")
+        }
+        _ => None,
+    };
+    let order = match cmd.as_str() {
+        _ if oto.is_some() => None,
+        "buy" => Some(build_order("BUY", &args, &client_order_id())?),
+        "sell" => Some(build_order("SELL", &args, &client_order_id())?),
+        _ => None,
+    };
+
+    // 전략 명령: 전략 이름을 떼고, 매수 신호에서 낼 주문과 기간·비용 입력을 미리 검증한다
+    let strat = match cmd.as_str() {
+        "signal" | "strategy" | "backtest" => {
+            let s = strategy_args(&args)?;
+            periods(&s)?;
+            fee_rate(&s)?;
+            if cmd == "strategy" {
+                build_strategy_buy(&s)?;
+            } else if s.take_profit.is_some() || s.amount.is_some() || s.price.is_some() {
+                bail!("{cmd}는 조회 전용이라 주문 옵션(-p, --amount, --take-profit)을 받지 않습니다");
+            }
+            Some(s)
+        }
+        _ => None,
+    };
+
+    let (id, secret) = match load_credentials() {
+        Ok(c) => c,
+        // 인증 정보가 없어도 dry-run 주문은 검증된 요청 본문까지는 보여준다
+        Err(e) if args.dry_run && oto.is_some() => {
+            eprintln!("인증 정보를 불러오지 못해 계좌·시세 조회 없이 요청 본문만 출력합니다: {e:#}");
+            return print_cond_dry_run(&oto.unwrap().0);
+        }
+        Err(e) if args.dry_run && order.is_some() => {
+            eprintln!("인증 정보를 불러오지 못해 계좌·시세 조회 없이 요청 본문만 출력합니다: {e:#}");
+            if args.amount.as_deref().is_some_and(is_all) {
+                eprintln!("--amount all: 금액(매수)·수량(매도)은 계좌 조회 후 채워지므로 아래 본문에는 빠져 있습니다");
+            }
+            return print_dry_run(&order.unwrap().0);
+        }
+        Err(e) => return Err(e),
+    };
+    let mut api = Api::new(id, secret)?;
+    match cmd.as_str() {
+        "buy" if oto.is_some() => {
+            let (body, summary) = oto.expect("위에서 확인");
+            place_oto(&mut api, &args, body, summary).await
+        }
+        "take-profit" | "tp" => take_profit(&mut api, &args).await,
+        "signal" => signal(&mut api, strat.as_ref().expect("위에서 만듦")).await,
+        "strategy" => strategy(&mut api, strat.as_ref().expect("위에서 만듦")).await,
+        "backtest" => backtest(&mut api, strat.as_ref().expect("위에서 만듦")).await,
+        "list" | "ls" if args.cond => list_cond(&mut api, &args).await,
+        "cancel" if args.cond => cancel_cond(&mut api, &args).await,
+        "buy" | "sell" => {
+            let (body, summary) = order.expect("buy/sell은 위에서 본문을 만든다");
+            let side = if cmd == "buy" { "BUY" } else { "SELL" };
+            place(&mut api, side, &args, body, summary).await
+        }
+        "list" | "ls" => list(&mut api, &args).await,
+        "cancel" => cancel(&mut api, &args).await,
+        _ => unreachable!(),
+    }
+}
