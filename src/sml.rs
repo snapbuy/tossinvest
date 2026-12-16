@@ -28,7 +28,7 @@ use toss_ticker::{
 };
 
 use crate::{
-    chart::{parse_candles, term_size, Candle},
+    chart::{fmt_price, parse_candles, term_size, Candle},
     quotes, watch,
 };
 
@@ -302,6 +302,8 @@ pub struct Point {
     pub short: bool,            // 시장보다 짧은 기간 (상장 후 기간 등)
     pub periodic: bool,         // 기간이 짧아(MIN_ANNUALIZE_DAYS 미만) 연율화하지 않음
     pub trail: Vec<(f64, f64)>, // 과거 (β, 알파), 오래된 것이 먼저. 지금 위치는 포함하지 않음
+    pub price: f64,             // 현재가 (종목 마지막 봉 종가, 실시간 체결 반영)
+    pub chg: Option<f64>,       // 전일 종가 대비 등락률 (소수). 봉이 하나뿐이면 None
 }
 
 /// 시장 하나의 SML
@@ -363,6 +365,12 @@ pub fn point(code: &str, name: &str, stock: &[Candle], market: &[Candle]) -> std
     } else {
         (annualize(first.0, last.0, n), annualize(first.1, last.1, n))
     };
+    // 현재가·등락률은 분석 기간과 상관없이 종목 자신의 마지막 두 봉으로
+    let price = stock.last().map(|c| c.c).unwrap_or(0.0);
+    let chg = match stock {
+        [.., prev, last] if prev.c > 0.0 => Some(last.c / prev.c - 1.0),
+        _ => None,
+    };
     Ok(Point {
         code: code.to_string(),
         name: name.to_string(),
@@ -374,6 +382,8 @@ pub fn point(code: &str, name: &str, stock: &[Candle], market: &[Candle]) -> std
         short: n + 5 < market.len().saturating_sub(1),
         periodic,
         trail: Vec::new(),
+        price,
+        chg,
     })
 }
 
@@ -414,9 +424,9 @@ fn nice_step(range: f64, ticks: usize) -> f64 {
     f * mag
 }
 
-/// 표시 폭 (한글 등 ASCII 밖 문자는 두 칸으로 셈)
+/// 표시 폭 (한글·CJK만 두 칸. β·² 같은 기호는 한 칸)
 fn disp_w(s: &str) -> usize {
-    s.chars().map(|ch| if ch.is_ascii() { 1 } else { 2 }).sum()
+    quotes::vis_w(s)
 }
 
 /// 왼쪽 정렬, 표시 폭 w까지 공백
@@ -680,7 +690,7 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool) -> (Strin
     // 표
     let graph = std::mem::take(&mut out);
     out += &format!(
-        "{b}{}{}{}{}{}{}{}{}{r}\n",
+        "{b}{}{}{}{}{}{}{}{}{}{}{r}\n",
         padr("", 3),
         padr("종목", 10),
         padr("이름", 16),
@@ -688,6 +698,8 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool) -> (Strin
         padl("R²", 6),
         padl("실현(연)", 10),
         padl("SML기대", 10),
+        padl("현재가", 12),
+        padl("등락률", 9),
         padl("알파", 10)
     );
     for (i, p) in s.points.iter().enumerate() {
@@ -697,14 +709,40 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool) -> (Strin
         let c = if alpha >= 0.0 { col(RED) } else { col(BLUE) };
         let name: String = p.name.chars().take(7).collect();
         let name_cell = padr(&name, 16);
+        let krw = is_kr(&p.code);
+        let price = if p.price > 0.0 {
+            let v = fmt_price(p.price, krw);
+            if krw {
+                v
+            } else {
+                format!("${v}")
+            }
+        } else {
+            "-".to_string()
+        };
+        let (chg, cc) = match p.chg {
+            Some(x) => (
+                format!("{:+.2}%", x * 100.0),
+                if x > 0.0 {
+                    col(RED)
+                } else if x < 0.0 {
+                    col(BLUE)
+                } else {
+                    ""
+                },
+            ),
+            None => ("-".to_string(), ""),
+        };
         out += &format!(
-            "{c}{:<3}{r}{:<10}{name_cell}{:>7.2}{:>6.2}{:>10}{:>10}{c}{:>10}{r}{}\n",
+            "{c}{:<3}{r}{:<10}{name_cell}{:>7.2}{:>6.2}{:>10}{:>10}{:>12}{cc}{:>9}{r}{c}{:>10}{r}{}\n",
             marker(i),
             p.code,
             p.beta,
             p.r2,
             pctf(p.ret),
             pctf(exp),
+            price,
+            chg,
             pctf(alpha),
             if p.short {
                 let unit = if p.periodic { " 기간(연율화 안 함)" } else { "" };
@@ -981,9 +1019,7 @@ fn screen(
         let reserve = 10 + s.points.len() + s.skipped.len();
         let mut h = o.height.unwrap_or_else(|| (th.saturating_sub(2) / n).saturating_sub(reserve).clamp(8, 30));
         let w = tw.min(140);
-        let bx = board
-            .filter(|(m, _)| (*m == watch::Market::Kr) == is_kr(&g.mcode))
-            .map(|(_, b)| b.render(color));
+        let bx = board.filter(|(m, _)| (*m == watch::Market::Kr) == is_kr(&g.mcode)).map(|(_, b)| b.render(color));
         let (mut graph, mut table) = render_parts(&s, w, h, color);
         if let Some(bx) = bx {
             let pair = 1 + s.points.len() + s.skipped.len();
@@ -1398,6 +1434,8 @@ mod tests {
                     short: false,
                     periodic: false,
                     trail: vec![],
+                    price: 55300.0,
+                    chg: Some(0.0123),
                 },
                 Point {
                     code: "035420".into(),
@@ -1410,6 +1448,8 @@ mod tests {
                     short: false,
                     periodic: false,
                     trail: vec![],
+                    price: 0.0,
+                    chg: None,
                 },
             ],
             skipped: vec![("123456".into(), "겹치는 거래일 부족".into())],
@@ -1422,6 +1462,30 @@ mod tests {
         assert!(out.contains("+13.7%") && out.contains("+16.3%"));
         // NAVER: 기대 10.32% → 알파 −15.3%
         assert!(out.contains("-15.3%"));
+        // 현재가·등락률은 SML기대와 알파 사이
+        let row = out.lines().find(|l| l.contains("005930")).unwrap();
+        let (e, pr, ch, al) = (
+            row.find("+13.7%").unwrap(),
+            row.find("55,300").unwrap(),
+            row.find("+1.23%").unwrap(),
+            row.find("+16.3%").unwrap(),
+        );
+        assert!(e < pr && pr < ch && ch < al);
+        let head = out.lines().find(|l| l.contains("SML기대")).unwrap();
+        assert!(head.find("SML기대") < head.find("현재가") && head.find("등락률") < head.find("알파"));
+        // 제목과 값의 오른쪽 끝이 맞음 (숫자 열)
+        let end = |l: &str, k: &str| disp_w(&l[..l.find(k).unwrap() + k.len()]);
+        for (h, v) in [
+            ("β", "1.20"),
+            ("R²", "0.60"),
+            ("실현(연)", "+30.0%"),
+            ("SML기대", "+13.7%"),
+            ("현재가", "55,300"),
+            ("등락률", "+1.23%"),
+            ("알파", "+16.3%"),
+        ] {
+            assert_eq!(end(head, h), end(row, v), "{h} 열 어긋남\n{head}\n{row}");
+        }
         assert!(out.contains("제외: 겹치는 거래일 부족"));
         assert!(!out.contains('\x1b'));
         assert_eq!(marker(0), '1');
@@ -1508,6 +1572,8 @@ mod tests {
             short: days < 245,
             periodic: days < MIN_ANNUALIZE_DAYS,
             trail: vec![],
+            price: 0.0,
+            chg: None,
         }
     }
 
