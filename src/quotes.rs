@@ -300,13 +300,15 @@ fn frame(title: &str, lines: &[String], inner: usize, color: bool) -> Vec<String
     out
 }
 
-/// 표 옆에 상자 붙이기. 표의 앞 `pair`줄(머리줄·종목 행)과 상자를 나란히 두고, 상자가 더 길면 빈 줄을 끼운 뒤
-/// 나머지(각주)를 잇는다. 폭 `max_w`에 안 들어가면 상자를 표 위에 둔다.
+/// 표 옆에 상자 붙이기. 표의 앞 `pair`줄(머리줄·종목 행)과 상자를 머리줄 높이부터 나란히 두고, 상자가 더 길면
+/// 빈 줄을 끼운 뒤 나머지(각주)를 잇는다. 상자는 자기와 같은 줄에 있는 표 줄 바로 뒤(보통 알파 열 뒤)에 붙어,
+/// 상자 아래 행의 긴 꼬리말(짧은 기간 표시 등) 때문에 오른쪽으로 밀리지 않는다.
+/// 폭 `max_w`에 안 들어가면 상자를 표 위에 둔다.
 pub fn beside(table: &str, pair: usize, bx: &[String], max_w: usize) -> String {
     const GAP: usize = 3;
     let lines: Vec<&str> = table.lines().collect();
     let pair = pair.min(lines.len());
-    let left_w = lines[..pair].iter().map(|l| vis_w(l)).max().unwrap_or(0);
+    let left_w = lines[..pair.min(bx.len())].iter().map(|l| vis_w(l)).max().unwrap_or(0);
     let box_w = bx.iter().map(|l| vis_w(l)).max().unwrap_or(0);
     let mut out = String::new();
     if left_w + GAP + box_w > max_w {
@@ -435,6 +437,9 @@ mod tests {
         let t = "head\n1 x\n* note that is long\n";
         let out = beside(t, 2, &bx, 80);
         assert_eq!(out, "head   [a]\n1 x    [b]\n       [c]\n* note that is long\n");
+        // 상자 아래 행의 긴 꼬리말은 상자 위치에 영향 없음
+        let t = "head\n1 x\n2 y\n3 z\n4 w *짧은 기간\n* note\n";
+        assert_eq!(beside(t, 5, &bx, 80), "head   [a]\n1 x    [b]\n2 y    [c]\n3 z\n4 w *짧은 기간\n* note\n");
         // 폭이 모자라면 위에
         assert_eq!(beside(t, 2, &bx, 8), format!("[a]\n[b]\n[c]\n{t}"));
         assert_eq!(vis_w("\x1b[31m삼성\x1b[0m│"), 5);
