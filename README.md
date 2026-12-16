@@ -35,6 +35,8 @@ cargo test                     # 네트워크 없이 도는 단위 테스트
 toss-ticker 005930 AAPL                # 실시간 시세·호가 (생략하면 관심종목)
 toss-ticker watch add 005930 TSLA      # 관심종목 추가 / watch rm, list, clear
 toss-ticker watch                      # 관심종목 실시간 표
+toss-ticker watch kr                   # 위와 같음 (저장해 둔 관심종목)
+toss-ticker watch us                   # 미국 시가총액 상위 20종목 (watch us add/rm으로 수정)
 toss-ticker chart 005930               # 가격 차트 (-m 분봉)
 toss-ticker sml 005930 AAPL            # 증권시장선(베타 vs 수익률)
 toss-ticker --rank KR gainers          # 시장 순위

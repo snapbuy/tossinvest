@@ -17,7 +17,7 @@
 //! 증권시장선: toss-ticker sml [종목...] [-n 거래일] [--rf PCT] [--rm PCT] [--once]
 //!   (베타 vs 실현수익률, CAPM. 실시간 체결로 수익률·알파 갱신. 자세한 옵션은 toss-ticker sml --help)
 //!
-//! 관심종목: toss-ticker watch [add|rm|list|clear] [종목...] [-s rate] [--once]
+//! 관심종목: toss-ticker watch [kr|us] [add|rm|list|clear] [종목...] [-s rate] [--once]
 //!   (자세한 옵션은 toss-ticker watch --help)
 //!   종목코드 없이 실행하면 저장된 관심종목을 실시간으로 구독합니다 (비어 있으면 삼성전자).
 
@@ -587,14 +587,15 @@ async fn main() -> Result<()> {
     }
 
     if matches!(args.first().map(String::as_str), Some("watch" | "--watch" | "watchlist")) {
-        let cmd = watch::parse_args(&args[1..])?;
-        if watch::run_local(&cmd)? {
+        let (market, rest) = watch::split_market(&args[1..]);
+        let cmd = watch::parse_args(rest)?;
+        if watch::run_local(&cmd, market)? {
             return Ok(());
         }
         let (client_id, client_secret) = load_credentials()?;
         let auth = TokenCache::new(client_id, client_secret);
         return tokio::select! {
-            r = watch::run(cmd, auth) => { print!("\x1b[?25h"); r }
+            r = watch::run(cmd, market, auth) => { print!("\x1b[?25h"); r }
             _ = tokio::signal::ctrl_c() => { println!("\x1b[?25h\n종료합니다."); Ok(()) }
         };
     }
