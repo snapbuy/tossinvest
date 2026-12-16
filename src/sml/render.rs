@@ -100,12 +100,13 @@ pub(super) fn arrow(dx: isize, dy: isize) -> char {
 /// SML 그래프 + 표. width·height는 그래프 영역(축 라벨 포함) 크기
 #[cfg(test)]
 pub fn render(s: &Sml, width: usize, height: usize, color: bool) -> String {
-    let (graph, table) = render_parts(s, width, height, color);
+    let (graph, table, _) = render_parts(s, width, height, color);
     graph + &table
 }
 
-/// (그래프·범례, 종목 표). 표는 머리줄 1줄 + 종목마다 1줄 + 제외 종목마다 1줄 + 각주
-pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool) -> (String, String) {
+/// (그래프·범례, 종목 표, 그래프 x축(β축) 오른쪽 끝의 표시 폭).
+/// 표는 머리줄 1줄 + 종목마다 1줄 + 제외 종목마다 1줄 + 각주
+pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool) -> (String, String, usize) {
     let (b, d, r) = if color { (BOLD, DIM, RST) } else { ("", "", "") };
     let col = |c: &'static str| if color { c } else { "" };
     let mut out = String::new();
@@ -390,5 +391,5 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool) -> (Strin
             "{d}  {MIN_ANNUALIZE_DAYS}거래일 미만은 연율화하지 않고 그 기간의 수익률·알파를 그대로 표시 (그래프에선 SML에서 기간 알파만큼 떨어진 곳){r}\n"
         );
     }
-    (graph, out)
+    (graph, out, lw + 2 + pw)
 }

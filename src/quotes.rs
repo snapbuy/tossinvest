@@ -302,8 +302,9 @@ fn frame(title: &str, lines: &[String], inner: usize, color: bool) -> Vec<String
 
 /// 표 옆에 상자 붙이기. 표의 앞 `pair`줄(머리줄·종목 행)과 상자를 나란히 두되, 상자의 마지막 줄을 표의
 /// 마지막 종목 행에 맞춘다. 상자가 더 길면 머리줄부터 두고 빈 줄을 끼운 뒤 나머지(각주)를 잇는다.
+/// 상자의 오른쪽 끝은 `right`(그래프 β축 끝)에 맞추되, 표와 겹치면 표 바로 옆에 둔다.
 /// 폭 `max_w`에 안 들어가면 상자를 표 위에 둔다.
-pub fn beside(table: &str, pair: usize, bx: &[String], max_w: usize) -> String {
+pub fn beside(table: &str, pair: usize, bx: &[String], max_w: usize, right: usize) -> String {
     const GAP: usize = 3;
     let lines: Vec<&str> = table.lines().collect();
     let pair = pair.min(lines.len());
@@ -319,10 +320,11 @@ pub fn beside(table: &str, pair: usize, bx: &[String], max_w: usize) -> String {
         return out;
     }
     let top = pair.saturating_sub(bx.len());
+    let col = (left_w + GAP).max(right.saturating_sub(box_w)).min(max_w - box_w);
     for i in 0..pair.max(bx.len()) {
         let left = lines.get(i).filter(|_| i < pair).copied().unwrap_or("");
         match i.checked_sub(top).and_then(|j| bx.get(j)) {
-            Some(b) => out += &format!("{left}{}{b}\n", " ".repeat(left_w - vis_w(left) + GAP)),
+            Some(b) => out += &format!("{left}{}{b}\n", " ".repeat(col - vis_w(left))),
             None => out += &format!("{left}\n"),
         }
     }
@@ -435,13 +437,16 @@ mod tests {
     fn places_box_beside_or_above_table() {
         let bx: Vec<String> = vec!["[a]".into(), "[b]".into(), "[c]".into()];
         let t = "head\n1 x\n* note that is long\n";
-        let out = beside(t, 2, &bx, 80);
+        let out = beside(t, 2, &bx, 80, 0);
         assert_eq!(out, "head   [a]\n1 x    [b]\n       [c]\n* note that is long\n");
         // 표가 더 길면 상자 끝을 표의 마지막 종목 행에 맞춤
         let t = "head\n1 x\n2 y\n3 z\n4 w\n* note\n";
-        assert_eq!(beside(t, 5, &bx, 80), "head\n1 x\n2 y    [a]\n3 z    [b]\n4 w    [c]\n* note\n");
+        assert_eq!(beside(t, 5, &bx, 80, 0), "head\n1 x\n2 y    [a]\n3 z    [b]\n4 w    [c]\n* note\n");
+        // 오른쪽 끝을 그래프 β축 끝(15칸)에 맞춤. 폭을 넘으면 폭 안에서
+        assert_eq!(beside(t, 5, &bx, 80, 15), "head\n1 x\n2 y         [a]\n3 z         [b]\n4 w         [c]\n* note\n");
+        assert_eq!(beside(t, 5, &bx, 13, 15), "head\n1 x\n2 y       [a]\n3 z       [b]\n4 w       [c]\n* note\n");
         // 폭이 모자라면 위에
-        assert_eq!(beside(t, 2, &bx, 8), format!("[a]\n[b]\n[c]\n{t}"));
+        assert_eq!(beside(t, 2, &bx, 8, 0), format!("[a]\n[b]\n[c]\n{t}"));
         assert_eq!(vis_w("\x1b[31m삼성\x1b[0m│"), 5);
     }
 }
