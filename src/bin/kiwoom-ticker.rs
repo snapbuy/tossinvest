@@ -19,21 +19,14 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
+use toss_ticker::book_box::{self, draw, now_hms, term_size, BoxView, BOLD, DIM, RST};
 use toss_ticker::kiwoom::{Config, Event, Realtime, TokenManager};
-use toss_ticker::with_commas;
 
 const FRAME_MS: u64 = 250; // 호가가 몰려도 화면은 초당 4번까지만
 const MAX_DEPTH: usize = 10;
 const GRP: &str = "1";
 /// REST 연속 호출 간격 (키움은 초당 호출 수 제한이 있음)
 const REST_GAP: Duration = Duration::from_millis(250);
-
-const RED: &str = "\x1b[31m"; // 한국식: 상승·매수 빨강
-const BLUE: &str = "\x1b[34m"; // 하락·매도 파랑
-const DIM: &str = "\x1b[2m";
-const BOLD: &str = "\x1b[1m";
-const REV: &str = "\x1b[7m";
-const RST: &str = "\x1b[0m";
 
 // ───────────────────────── 값 해석 ─────────────────────────
 
@@ -50,10 +43,6 @@ fn num(s: &str) -> Option<i64> {
 
 fn fnum(s: &str) -> Option<f64> {
     s.trim().trim_start_matches('+').replace(',', "").parse().ok()
-}
-
-fn commas(v: i64) -> String {
-    with_commas(&v.to_string()).unwrap_or_else(|| v.to_string())
 }
 
 /// "093102" → "09:31:02"
@@ -204,19 +193,6 @@ impl Book {
         self.high = n("high_pric").map(i64::abs).filter(|p| *p > 0).or(self.high);
         self.low = n("low_pric").map(i64::abs).filter(|p| *p > 0).or(self.low);
     }
-
-    /// 가격 색: 기준가보다 높으면 빨강, 낮으면 파랑
-    fn color(&self, price: i64) -> &'static str {
-        match self.base {
-            Some(b) if price > b => RED,
-            Some(b) if price < b && price > 0 => BLUE,
-            _ => "",
-        }
-    }
-
-    fn rate_of(&self, price: i64) -> Option<f64> {
-        self.base.filter(|b| *b > 0 && price > 0).map(|b| (price - b) as f64 / b as f64 * 100.0)
-    }
 }
 
 /// `ka10004` 주식호가 응답을 `0D`와 같은 FID 맵으로 바꾼다
@@ -254,265 +230,40 @@ fn snapshot_fids(v: &Value) -> Fids {
 
 // ───────────────────────── 화면 ─────────────────────────
 
-/// 한글 등 넓은 글자는 2칸 (색 코드는 0칸)
-fn vis_w(s: &str) -> usize {
-    let mut w = 0;
-    let mut esc = false;
-    for ch in s.chars() {
-        if esc {
-            esc = !ch.is_ascii_alphabetic();
-            continue;
+impl Book {
+    /// 공용 호가 상자(`book_box`)에 넘길 값
+    fn view(&self) -> BoxView {
+        let f = |x: Option<i64>| x.map(|v| v as f64);
+        let lv = |l: &Level| book_box::Level { price: l.price as f64, qty: l.qty as f64, delta: l.delta as f64 };
+        BoxView {
+            title: if self.name.is_empty() { self.code.clone() } else { format!("{}({})", self.name, self.code) },
+            decimals: 0,
+            base: f(self.base),
+            cur: f(self.cur),
+            change: f(self.change),
+            rate: self.rate,
+            tick: self.tick,
+            volume: f(self.volume),
+            last_qty: f(self.last_qty),
+            neutral_qty: false,
+            trade_time: self.trade_time.clone(),
+            strength: self.strength,
+            expected: f(self.expected),
+            open: f(self.open),
+            high: f(self.high),
+            low: f(self.low),
+            asks: self.asks.iter().map(lv).collect(),
+            bids: self.bids.iter().map(lv).collect(),
+            ask_total: f(self.ask_total),
+            bid_total: f(self.bid_total),
+            book_time: self.book_time.clone(),
         }
-        if ch == '\x1b' {
-            esc = true;
-            continue;
-        }
-        let c = ch as u32;
-        let wide = (0x1100..=0x115F).contains(&c)
-            || (0x2E80..=0xA4CF).contains(&c)
-            || (0xAC00..=0xD7A3).contains(&c)
-            || (0xF900..=0xFAFF).contains(&c)
-            || (0xFF00..=0xFF60).contains(&c);
-        w += if wide { 2 } else { 1 };
-    }
-    w
-}
-
-/// 표시 폭 w로 오른쪽 채움 (넘치면 그대로)
-fn pad(s: &str, w: usize) -> String {
-    format!("{s}{}", " ".repeat(w.saturating_sub(vis_w(s))))
-}
-
-/// 표시 폭 w로 왼쪽 채움 (오른쪽 맞춤)
-fn rpad(s: &str, w: usize) -> String {
-    format!("{}{s}", " ".repeat(w.saturating_sub(vis_w(s))))
-}
-
-/// 색 없는 문자열을 표시 폭 w까지 자르기
-fn clip(s: &str, w: usize) -> String {
-    let mut out = String::new();
-    for ch in s.chars() {
-        let mut buf = [0u8; 4];
-        if vis_w(&out) + vis_w(ch.encode_utf8(&mut buf)) > w {
-            break;
-        }
-        out.push(ch);
-    }
-    out
-}
-
-// 호가 줄: 대비 7 │ 매도잔량 10 │ 호가 9 + 등락률 7 │ 매수잔량 10 │ 대비 7
-const W_DELTA: usize = 7;
-const W_QTY: usize = 10;
-const W_PRICE: usize = 9;
-const W_RATE: usize = 7;
-/// 상자 폭
-const BOX_W: usize = W_DELTA + 1 + W_QTY + 3 + W_PRICE + W_RATE + 3 + W_QTY + 1 + W_DELTA;
-const SEP: &str = " │ ";
-
-fn delta_cell(d: i64) -> String {
-    if d == 0 {
-        " ".repeat(W_DELTA)
-    } else {
-        format!("{DIM}{}{RST}", rpad(&format!("{d:+}"), W_DELTA))
     }
 }
 
-/// 호가 칸 (가격 + 등락률). 현재가와 같은 호가는 반전
-fn price_cell(b: &Book, price: i64) -> String {
-    if price <= 0 {
-        return " ".repeat(W_PRICE + W_RATE);
-    }
-    let c = b.color(price);
-    let hl = if b.cur == Some(price) { REV } else { "" };
-    let rate = b.rate_of(price).map(|r| format!("{r:+.2}")).unwrap_or_default();
-    format!("{c}{hl}{BOLD}{}{RST}{c}{}{RST}", rpad(&commas(price), W_PRICE), rpad(&rate, W_RATE))
-}
-
-fn qty_cell(q: i64, color: &str) -> String {
-    if q <= 0 {
-        " ".repeat(W_QTY)
-    } else {
-        format!("{color}{}{RST}", rpad(&commas(q), W_QTY))
-    }
-}
-
-/// 종목 하나의 호가 상자 (줄마다 표시 폭 BOX_W)
-fn book_box(b: &Book, depth: usize) -> Vec<String> {
-    let mut lines = Vec::with_capacity(depth * 2 + 6);
-    let title = if b.name.is_empty() { b.code.clone() } else { format!("{}({})", b.name, b.code) };
-
-    // 1줄: 종목명 ……… 현재가 ▲대비 등락률
-    let head_r = match b.cur {
-        Some(p) => {
-            let c = b.color(p);
-            let arrow = match b.change.map(i64::signum) {
-                Some(1) => "▲",
-                Some(-1) => "▼",
-                _ => " ",
-            };
-            let chg = b.change.map(|c| commas(c.abs())).unwrap_or_default();
-            let rate = b.rate.or_else(|| b.rate_of(p)).map(|r| format!("{r:+.2}%")).unwrap_or_default();
-            let tick = match b.tick {
-                1 => format!("{RED}↑{RST}"),
-                -1 => format!("{BLUE}↓{RST}"),
-                _ => " ".into(),
-            };
-            format!("{c}{BOLD}{}{RST}{tick} {c}{arrow}{chg} {rate}{RST}", commas(p))
-        }
-        None => format!("{DIM}시세 기다리는 중{RST}"),
-    };
-    let title = clip(&title, BOX_W.saturating_sub(vis_w(&head_r) + 1));
-    lines.push(format!("{BOLD}{}{RST}{}", title, rpad(&head_r, BOX_W - vis_w(&title))));
-
-    // 2줄: 거래량 · 체결강도 · 마지막 체결
-    let mut info = Vec::new();
-    if let Some(v) = b.volume {
-        info.push(format!("거래량 {}", commas(v)));
-    }
-    if let Some(s) = b.strength {
-        info.push(format!("체결강도 {s:.2}"));
-    }
-    if let Some(e) = b.expected {
-        info.push(format!("예상체결 {}{}{RST}", b.color(e), commas(e)));
-    }
-    let mut line2 = info.join("  ");
-    if let Some(q) = b.last_qty {
-        let c = if q > 0 {
-            RED
-        } else if q < 0 {
-            BLUE
-        } else {
-            ""
-        };
-        let tail = format!("{c}{}{RST} {DIM}{}{RST}", commas(q), b.trade_time);
-        line2 = format!("{}{}", pad(&line2, BOX_W - vis_w(&tail)), tail);
-    }
-    lines.push(pad(&line2, BOX_W));
-
-    // 3줄: OHLC
-    let ohlc = [("시", b.open), ("고", b.high), ("저", b.low)]
-        .iter()
-        .filter_map(|(k, v)| v.map(|p| format!("{DIM}{k}{RST} {}{}{RST}", b.color(p), commas(p))))
-        .collect::<Vec<_>>()
-        .join("  ");
-    let base = b.base.map(|p| format!("{DIM}기준{RST} {}", commas(p))).unwrap_or_default();
-    lines.push(format!("{}{}", pad(&ohlc, BOX_W - vis_w(&base)), base));
-
-    let rule_l = "─".repeat(W_DELTA + 1 + W_QTY + 1);
-    let rule_m = "─".repeat(W_PRICE + W_RATE + 2);
-    let rule_r = "─".repeat(W_QTY + 1 + W_DELTA + 1);
-    lines.push(format!("{DIM}{rule_l}┼{rule_m}┼{rule_r}{RST}"));
-
-    // 매도 depth..1 (위가 비싼 호가)
-    let blank_side = " ".repeat(W_QTY + 1 + W_DELTA);
-    for lv in b.asks[..depth].iter().rev() {
-        lines.push(format!(
-            "{} {}{SEP}{}{SEP}{}",
-            delta_cell(lv.delta),
-            qty_cell(lv.qty, BLUE),
-            price_cell(b, lv.price),
-            blank_side
-        ));
-    }
-    // 매수 1..depth
-    for lv in &b.bids[..depth] {
-        lines.push(format!(
-            "{}{SEP}{}{SEP}{} {}",
-            " ".repeat(W_DELTA + 1 + W_QTY),
-            price_cell(b, lv.price),
-            qty_cell(lv.qty, RED),
-            delta_cell(lv.delta)
-        ));
-    }
-    lines.push(format!("{DIM}{rule_l}┼{rule_m}┼{rule_r}{RST}"));
-
-    // 총잔량 + 호가 시각 + 매수비율
-    let at = b.ask_total.map(|v| qty_cell(v, BLUE)).unwrap_or_else(|| " ".repeat(W_QTY));
-    let bt = b.bid_total.map(|v| qty_cell(v, RED)).unwrap_or_else(|| " ".repeat(W_QTY));
-    let mid = if b.book_time.is_empty() { String::new() } else { format!("{DIM}{}{RST}", b.book_time) };
-    let ratio = match (b.ask_total, b.bid_total) {
-        (Some(a), Some(bb)) if a + bb > 0 => format!("{DIM}{:.0}%{RST}", bb as f64 / (a + bb) as f64 * 100.0),
-        _ => String::new(),
-    };
-    lines.push(format!(
-        "{} {at}{SEP}{}{SEP}{bt} {}",
-        rpad("총", W_DELTA),
-        rpad(&mid, W_PRICE + W_RATE - 1) + " ",
-        rpad(&ratio, W_DELTA)
-    ));
-    lines.into_iter().map(|l| pad(&l, BOX_W)).collect()
-}
-
-/// 상자들을 터미널 폭에 맞춰 여러 열로 배치
 fn screen(books: &[Book], depth: usize, status: &str, cols: usize) -> String {
-    let gap = 3;
-    let per_row = ((cols.saturating_sub(1) + gap) / (BOX_W + gap)).max(1);
-    let mut out = String::new();
-    out.push_str(status);
-    out.push('\n');
-    for chunk in books.chunks(per_row) {
-        out.push('\n');
-        let boxes: Vec<Vec<String>> = chunk.iter().map(|b| book_box(b, depth)).collect();
-        let h = boxes.iter().map(Vec::len).max().unwrap_or(0);
-        for i in 0..h {
-            let row: Vec<String> =
-                boxes.iter().map(|bx| bx.get(i).cloned().unwrap_or_else(|| " ".repeat(BOX_W))).collect();
-            out.push_str(row.join(&" ".repeat(gap)).trim_end());
-            out.push('\n');
-        }
-    }
-    out
-}
-
-fn term_size() -> (usize, usize) {
-    let env = |k: &str| std::env::var(k).ok().and_then(|s| s.parse::<usize>().ok());
-    let stty = std::fs::File::open("/dev/tty").ok().and_then(|tty| {
-        let out = std::process::Command::new("stty").arg("size").stdin(tty).output().ok()?;
-        let s = String::from_utf8(out.stdout).ok()?;
-        let mut it = s.split_whitespace().map(|x| x.parse::<usize>().ok());
-        let (rows, cols) = (it.next()??, it.next()??);
-        (rows > 0 && cols > 0).then_some((cols, rows))
-    });
-    let (c, r) = stty.unwrap_or((120, 40));
-    (env("COLUMNS").unwrap_or(c), env("LINES").unwrap_or(r))
-}
-
-/// 한 프레임을 터미널 크기에 맞춰 그림: 넘치는 줄은 잘라 자동 줄바꿈·스크롤로 깜박이지 않게
-fn draw(body: &str, (cols, rows): (usize, usize)) {
-    let max_w = cols.saturating_sub(1).max(1);
-    let mut s = String::new();
-    for (i, line) in body.trim_end_matches('\n').split('\n').take(rows.max(1)).enumerate() {
-        if i > 0 {
-            s.push('\n');
-        }
-        let mut w = 0;
-        let mut esc = false;
-        for ch in line.chars() {
-            if esc {
-                esc = !ch.is_ascii_alphabetic();
-                s.push(ch);
-                continue;
-            }
-            if ch == '\x1b' {
-                esc = true;
-                s.push(ch);
-                continue;
-            }
-            let mut buf = [0u8; 4];
-            let cw = vis_w(ch.encode_utf8(&mut buf));
-            if w + cw > max_w {
-                s.push_str(RST);
-                break;
-            }
-            w += cw;
-            s.push(ch);
-        }
-        s.push_str("\x1b[K");
-    }
-    let mut out = std::io::stdout().lock();
-    let _ = write!(out, "\x1b[?2026h\x1b[H{s}\x1b[J\x1b[?2026l");
-    let _ = out.flush();
+    let boxes: Vec<Vec<String>> = books.iter().map(|b| book_box::book_box(&b.view(), depth)).collect();
+    book_box::screen(&boxes, status, cols)
 }
 
 // ───────────────────────── 실행 ─────────────────────────
@@ -590,13 +341,6 @@ async fn fetch_initial(tokens: TokenManager, codes: Vec<String>, tx: mpsc::Unbou
         }
         tokio::time::sleep(REST_GAP).await;
     }
-}
-
-fn now_hms() -> String {
-    // KST (UTC+9) 기준 시:분:초
-    let s =
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) + 9 * 3600;
-    format!("{:02}:{:02}:{:02}", s / 3600 % 24, s / 60 % 60, s % 60)
 }
 
 async fn run(opts: Opts) -> Result<()> {
@@ -745,8 +489,6 @@ mod tests {
         assert_eq!(b.last_qty, Some(7));
         b.apply_trade(&fids(&[("10", "-69900"), ("15", "-3")]));
         assert_eq!(b.tick, -1);
-        assert_eq!(b.color(69900), BLUE);
-        assert_eq!(b.color(70100), RED);
     }
 
     #[test]
@@ -792,17 +534,17 @@ mod tests {
             ("21", "093102"),
         ]));
         b.last_qty = Some(-12);
-        let lines = book_box(&b, 5);
+        let lines = book_box::book_box(&b.view(), 5);
         assert_eq!(lines.len(), 5 * 2 + 6);
         for l in &lines {
-            assert_eq!(vis_w(l), BOX_W, "{:?}", plain(l));
+            assert_eq!(book_box::vis_w(l), book_box::BOX_W, "{:?}", plain(l));
         }
         let all = lines.iter().map(|l| plain(l)).collect::<Vec<_>>().join("\n");
         assert!(all.contains("삼성전자(005930)"), "{all}");
         assert!(all.contains("70,100"), "{all}");
         assert!(all.contains("+0.14"), "{all}");
         // 현재가 호가는 반전 표시
-        assert!(lines.iter().any(|l| l.contains(&format!("{REV}{BOLD}"))));
+        assert!(lines.iter().any(|l| l.contains(&format!("{}{BOLD}", book_box::REV))));
     }
 
     #[test]

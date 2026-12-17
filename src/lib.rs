@@ -9,6 +9,7 @@
 //! 자주 쓰는 항목은 루트에서 다시 내보내므로 `toss_ticker::api_get`처럼 바로 쓸 수 있다.
 
 pub mod auth;
+pub mod book_box;
 pub mod candles;
 pub mod http;
 pub mod hub;
