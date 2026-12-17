@@ -50,7 +50,7 @@ pub async fn run(o: prob::Opts, mut auth: TokenCache) -> Result<()> {
         if i > 0 {
             println!();
         }
-        print!("{}", prob::render(&title, &cs, &o.targets, o.hold, fee, &View { krw, color }));
+        print!("{}", prob::render(&title, &cs, &o.targets, &o.stops, o.hold, fee, &View { krw, color }));
     }
     Ok(())
 }
