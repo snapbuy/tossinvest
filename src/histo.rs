@@ -6,7 +6,7 @@
 use std::{io::IsTerminal, time::Duration};
 
 use anyhow::{anyhow, bail, Result};
-use toss_ticker::{candles::Candle, is_kr, normalize_code, with_commas, TokenCache};
+use toss_ticker::{candles::Candle, is_kr, normalize_code, prob::norm_cdf, with_commas, TokenCache};
 
 use crate::{chart, watch};
 
@@ -222,19 +222,6 @@ pub fn histogram(rs: &[Ret], w: f64) -> (i64, Vec<usize>) {
         counts[(k(r.pct) - lo) as usize] += 1;
     }
     (lo, counts)
-}
-
-/// 표준정규 누적분포 (Abramowitz–Stegun 7.1.26, 오차 < 1.5e-7)
-pub fn norm_cdf(z: f64) -> f64 {
-    let x = z.abs() / std::f64::consts::SQRT_2;
-    let t = 1.0 / (1.0 + 0.3275911 * x);
-    let poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
-    let erf = 1.0 - poly * (-x * x).exp();
-    if z >= 0.0 {
-        0.5 * (1.0 + erf)
-    } else {
-        0.5 * (1.0 - erf)
-    }
 }
 
 // ───────────────────────── 화면 ─────────────────────────
