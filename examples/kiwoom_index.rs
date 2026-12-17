@@ -9,8 +9,10 @@ use toss_ticker::kiwoom::{Config, Event, Realtime, TokenManager};
 async fn main() -> anyhow::Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cfg = Config::from_env()?;
-    let tokens = TokenManager::new(cfg.clone());
-    let (rt, mut rx) = Realtime::spawn(tokens.clone(), cfg.ws_url());
+    // 키를 먼저 확인 (KIWOOM_MOCK이 없으면 키에 맞는 서버를 찾음)
+    let tokens = TokenManager::start(cfg).await?;
+    eprintln!("[서버] {}", if tokens.config().mock { "모의투자" } else { "실전" });
+    let (rt, mut rx) = Realtime::spawn(tokens.clone(), tokens.config().ws_url());
     rt.register("1", &["001", "101", "201"], &["0J"]);
 
     loop {

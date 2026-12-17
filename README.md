@@ -58,7 +58,7 @@ toss-ticker --rank KR gainers          # 시장 순위
 
 ```bash
 export KIWOOM_APP_KEY=... KIWOOM_SECRET_KEY=...
-export KIWOOM_MOCK=1                     # 모의투자 키면 (mockapi.kiwoom.com)
+export KIWOOM_MOCK=1                     # 모의투자 (0이면 실전, 없으면 키에 맞는 서버를 자동으로 찾음)
 cargo run --release --bin kiwoom-ticker -- 005930 000660    # 생략하면 005930
 kiwoom-ticker 005930 -n 5                # 5호가까지만
 kiwoom-ticker 005930_NX                  # 넥스트레이드 (_AL은 통합)
