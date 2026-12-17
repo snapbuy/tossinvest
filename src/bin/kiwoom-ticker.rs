@@ -6,11 +6,15 @@
 //!   export KIWOOM_MOCK=1          # 모의투자 서버 (없으면 키에 맞는 서버를 자동으로 찾음)
 //!   kiwoom-ticker 005930 000660   # 종목코드 생략 시 삼성전자
 //!   kiwoom-ticker 005930 -n 5     # 5호가까지만
+//!   kiwoom-ticker NVDA NY:IBM     # 미국주식 (거래소는 자동으로 찾음, ND:/NY:/NA:로 지정 가능)
 //!
 //! 키움 웹소켓에 `0D`(주식호가잔량)와 `0B`(주식체결)를 등록해 10호가 잔량·직전대비, 총잔량, 현재가·체결을
 //! 실시간으로 그린다. 시작할 때 REST로 종목명·기준가(`ka10001`)와 현재 호가(`ka10004`)를 받아 장이 쉬는
 //! 동안에도 화면이 비지 않게 한다. 연결이 끊기면 알아서 다시 접속하고 등록을 복구한다 (`kiwoom.rs`).
 //! 코드 뒤에 `_NX`(넥스트레이드)·`_AL`(통합)을 붙이면 그 시장 호가를 본다.
+//!
+//! 미국주식은 `/api/us/websocket`에 `FE`(체결)·`FT`(10호가)를 등록한다. 시작할 때 `usa20101`(10호가)을
+//! 나스닥 → 뉴욕 → 아멕스 순서로 물어 거래소를 찾고, 그 응답으로 종목명·현재가·호가를 먼저 채운다.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -20,7 +24,7 @@ use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use toss_ticker::book_box::{self, draw, now_hms, term_size, BoxView, BOLD, DIM, RST};
-use toss_ticker::kiwoom::{Config, Event, Realtime, TokenManager};
+use toss_ticker::kiwoom::{us_item, Config, Event, Realtime, TokenManager};
 
 const FRAME_MS: u64 = 250; // 호가가 몰려도 화면은 초당 4번까지만
 const MAX_DEPTH: usize = 10;
@@ -30,19 +34,14 @@ const REST_GAP: Duration = Duration::from_millis(250);
 
 // ───────────────────────── 값 해석 ─────────────────────────
 
-/// 키움 숫자 문자열 ("+70000", "-1,234", " 0") → 부호 있는 정수
-fn num(s: &str) -> Option<i64> {
+/// 키움 숫자 문자열 ("+70000", "-1,234", "+187.25", " 0") → 부호 있는 수
+fn num(s: &str) -> Option<f64> {
     let s: String = s.trim().chars().filter(|c| *c != ',').collect();
-    let (neg, digits) = match s.strip_prefix('-') {
-        Some(r) => (true, r),
-        None => (false, s.strip_prefix('+').unwrap_or(&s)),
-    };
-    let v: i64 = digits.parse().ok()?;
-    Some(if neg { -v } else { v })
+    s.strip_prefix('+').unwrap_or(&s).parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 fn fnum(s: &str) -> Option<f64> {
-    s.trim().trim_start_matches('+').replace(',', "").parse().ok()
+    num(s)
 }
 
 /// "093102" → "09:31:02"
@@ -59,38 +58,40 @@ fn hms(s: &str) -> String {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 struct Level {
-    price: i64,
-    qty: i64,
+    price: f64,
+    qty: f64,
     /// 잔량 직전대비
-    delta: i64,
+    delta: f64,
 }
 
 #[derive(Debug, Default)]
 struct Book {
     code: String,
+    /// 미국주식 거래소 (`ND`·`NY`·`NA`). 국내면 None, 미국인데 아직 못 찾았으면 Some("")
+    us_exch: Option<String>,
     name: String,
     /// 기준가 (전일 종가). 상승·하락 색과 등락률 기준
-    base: Option<i64>,
-    cur: Option<i64>,
-    change: Option<i64>,
+    base: Option<f64>,
+    cur: Option<f64>,
+    change: Option<f64>,
     rate: Option<f64>,
-    open: Option<i64>,
-    high: Option<i64>,
-    low: Option<i64>,
-    volume: Option<i64>,
+    open: Option<f64>,
+    high: Option<f64>,
+    low: Option<f64>,
+    volume: Option<f64>,
     /// 마지막 체결량 (+ 매수체결, - 매도체결)
-    last_qty: Option<i64>,
+    last_qty: Option<f64>,
     trade_time: String,
     strength: Option<f64>,
     /// 직전 체결 대비 (1 오름, -1 내림)
     tick: i8,
     asks: [Level; MAX_DEPTH],
     bids: [Level; MAX_DEPTH],
-    ask_total: Option<i64>,
-    bid_total: Option<i64>,
+    ask_total: Option<f64>,
+    bid_total: Option<f64>,
     book_time: String,
     /// 예상체결가 (동시호가 때만 0이 아님)
-    expected: Option<i64>,
+    expected: Option<f64>,
     /// 실시간 체결·호가를 한 번이라도 받았나 (그 뒤엔 REST 스냅샷으로 덮지 않음)
     got_trade: bool,
     got_book: bool,
@@ -100,14 +101,19 @@ type Fids = BTreeMap<String, String>;
 
 impl Book {
     fn new(code: &str) -> Self {
-        Self { code: code.to_string(), ..Default::default() }
+        let us_exch = (!is_kr_code(code)).then(String::new);
+        Self { code: code.to_string(), us_exch, ..Default::default() }
+    }
+
+    fn is_us(&self) -> bool {
+        self.us_exch.is_some()
     }
 
     /// `0D` 주식호가잔량 (또는 같은 FID로 바꾼 REST 스냅샷)
     fn apply_book(&mut self, v: &Fids) {
         let g = |fid: usize| v.get(&fid.to_string()).and_then(|s| num(s));
         for i in 0..MAX_DEPTH {
-            let set = |lv: &mut Level, p: Option<i64>, q: Option<i64>, d: Option<i64>| {
+            let set = |lv: &mut Level, p: Option<f64>, q: Option<f64>, d: Option<f64>| {
                 if let Some(p) = p {
                     lv.price = p.abs();
                 }
@@ -128,7 +134,7 @@ impl Book {
             self.bid_total = Some(t.abs());
         }
         if let Some(e) = g(23) {
-            self.expected = Some(e.abs()).filter(|e| *e > 0);
+            self.expected = Some(e.abs()).filter(|e| *e > 0.0);
         }
         if let Some(t) = v.get("21") {
             self.book_time = hms(t);
@@ -138,9 +144,15 @@ impl Book {
     /// `0B` 주식체결
     fn apply_trade(&mut self, v: &Fids) {
         let g = |k: &str| v.get(k).and_then(|s| num(s));
-        if let Some(p) = g("10").map(i64::abs) {
+        if let Some(p) = g("10").map(f64::abs) {
             if let Some(prev) = self.cur {
-                self.tick = (p - prev).signum() as i8;
+                self.tick = if p > prev {
+                    1
+                } else if p < prev {
+                    -1
+                } else {
+                    0
+                };
             }
             self.cur = Some(p);
         }
@@ -179,19 +191,19 @@ impl Book {
         if !s("stk_nm").trim().is_empty() {
             self.name = s("stk_nm").trim().to_string();
         }
-        if let Some(b) = n("base_pric").map(i64::abs).filter(|b| *b > 0) {
+        if let Some(b) = n("base_pric").map(f64::abs).filter(|b| *b > 0.0) {
             self.base = Some(b);
         }
         if self.got_trade {
             return;
         }
-        self.cur = n("cur_prc").map(i64::abs).filter(|p| *p > 0).or(self.cur);
+        self.cur = n("cur_prc").map(f64::abs).filter(|p| *p > 0.0).or(self.cur);
         self.change = n("pred_pre").or(self.change);
         self.rate = fnum(s("flu_rt")).or(self.rate);
-        self.volume = n("trde_qty").map(i64::abs).or(self.volume);
-        self.open = n("open_pric").map(i64::abs).filter(|p| *p > 0).or(self.open);
-        self.high = n("high_pric").map(i64::abs).filter(|p| *p > 0).or(self.high);
-        self.low = n("low_pric").map(i64::abs).filter(|p| *p > 0).or(self.low);
+        self.volume = n("trde_qty").map(f64::abs).or(self.volume);
+        self.open = n("open_pric").map(f64::abs).filter(|p| *p > 0.0).or(self.open);
+        self.high = n("high_pric").map(f64::abs).filter(|p| *p > 0.0).or(self.high);
+        self.low = n("low_pric").map(f64::abs).filter(|p| *p > 0.0).or(self.low);
     }
 }
 
@@ -228,34 +240,72 @@ fn snapshot_fids(v: &Value) -> Fids {
     m
 }
 
+/// `usa20101` 미국주식 10호가 응답을 `FT`(= `0D`)와 같은 FID 맵으로 바꾼다
+fn us_snapshot_fids(v: &Value) -> Fids {
+    let mut m = Fids::new();
+    let mut put = |fid: usize, key: &str| {
+        if let Some(s) = v[key].as_str().filter(|s| !s.trim().is_empty()) {
+            m.insert(fid.to_string(), s.to_string());
+        }
+    };
+    for lv in 1..=MAX_DEPTH {
+        let i = lv - 1;
+        put(41 + i, &format!("sel_{lv}bid"));
+        put(61 + i, &format!("sel_{lv}bid_req"));
+        put(81 + i, &format!("sel_{lv}bid_jub_pre"));
+        put(51 + i, &format!("buy_{lv}bid"));
+        put(71 + i, &format!("buy_{lv}bid_req"));
+        put(91 + i, &format!("buy_{lv}bid_jub_pre"));
+    }
+    put(121, "tot_sel_req");
+    put(125, "tot_buy_req");
+    put(21, "bid_tm");
+    m
+}
+
+/// `usa20101` 응답에 종목이 들어 있나 (없는 거래소로 물으면 빈 값이 온다)
+fn us_snapshot_found(v: &Value) -> bool {
+    let has = |k: &str| v[k].as_str().is_some_and(|s| !s.trim().is_empty());
+    has("stk_nm") || v["cur_prc"].as_str().and_then(num).is_some_and(|p| p != 0.0)
+}
+
 // ───────────────────────── 화면 ─────────────────────────
 
 impl Book {
     /// 공용 호가 상자(`book_box`)에 넘길 값
     fn view(&self) -> BoxView {
-        let f = |x: Option<i64>| x.map(|v| v as f64);
-        let lv = |l: &Level| book_box::Level { price: l.price as f64, qty: l.qty as f64, delta: l.delta as f64 };
+        let lv = |l: &Level| book_box::Level { price: l.price, qty: l.qty, delta: l.delta };
+        // 미국주식은 센트(1달러 미만은 0.0001달러) 단위
+        let decimals = match (&self.us_exch, self.cur) {
+            (None, _) => 0,
+            (Some(_), Some(p)) if p > 0.0 && p < 1.0 => 4,
+            (Some(_), _) => 2,
+        };
+        let code = match (self.us_exch.as_deref(), us_sym(self)) {
+            (Some(x), Some(sym)) if !x.is_empty() => format!("{x}:{sym}"),
+            _ => self.code.clone(),
+        };
         BoxView {
-            title: if self.name.is_empty() { self.code.clone() } else { format!("{}({})", self.name, self.code) },
-            decimals: 0,
-            base: f(self.base),
-            cur: f(self.cur),
-            change: f(self.change),
+            title: if self.name.is_empty() { code } else { format!("{}({code})", self.name) },
+            decimals,
+            base: self.base,
+            cur: self.cur,
+            change: self.change,
             rate: self.rate,
             tick: self.tick,
-            volume: f(self.volume),
-            last_qty: f(self.last_qty),
+            volume: self.volume,
+            last_qty: self.last_qty,
             neutral_qty: false,
             trade_time: self.trade_time.clone(),
             strength: self.strength,
-            expected: f(self.expected),
-            open: f(self.open),
-            high: f(self.high),
-            low: f(self.low),
+            expected: self.expected,
+            open: self.open,
+            high: self.high,
+            low: self.low,
             asks: self.asks.iter().map(lv).collect(),
             bids: self.bids.iter().map(lv).collect(),
-            ask_total: f(self.ask_total),
-            bid_total: f(self.bid_total),
+            ask_total: self.ask_total,
+            bid_total: self.bid_total,
             book_time: self.book_time.clone(),
         }
     }
@@ -269,6 +319,7 @@ fn screen(books: &[Book], depth: usize, status: &str, cols: usize) -> String {
 // ───────────────────────── 실행 ─────────────────────────
 
 struct Opts {
+    /// 국내 6자리 코드(뒤에 _NX/_AL) 또는 미국 티커(앞에 ND:/NY:/NA: 가능)
     codes: Vec<String>,
     depth: usize,
 }
@@ -276,13 +327,41 @@ struct Opts {
 const HELP: &str = "\
 키움 실시간 호가 뷰어
 
-사용법: kiwoom-ticker [종목코드...] [-n 호가수]
+사용법: kiwoom-ticker [종목...] [-n 호가수]
 
-  종목코드   6자리 코드 (예: 005930). _NX(넥스트레이드)·_AL(통합)을 붙일 수 있음. 생략하면 005930
+  종목       국내: 6자리 코드 (예: 005930). _NX(넥스트레이드)·_AL(통합)을 붙일 수 있음
+             미국: 티커 (예: NVDA, BRK.B). 거래소는 자동으로 찾고, ND:/NY:/NA:로 정할 수도 있음
+             생략하면 005930
   -n N       위아래로 보일 호가 수 (1~10, 기본 10)
 
 환경변수: KIWOOM_APP_KEY, KIWOOM_SECRET_KEY, KIWOOM_MOCK=1(모의투자)/0(실전), 없으면 자동
 종료: Ctrl-C";
+
+/// 미국주식 거래소 (나스닥 → 뉴욕 → 아멕스 순서로 찾는다)
+const US_EXCHANGES: [&str; 3] = ["ND", "NY", "NA"];
+
+/// 국내 종목코드 (6자리, 뒤에 _NX/_AL)
+fn is_kr_code(code: &str) -> bool {
+    let (base, suffix) = code.split_once('_').map_or((code, ""), |(b, x)| (b, x));
+    base.len() == 6
+        && base.bytes().next().is_some_and(|b| b.is_ascii_digit())
+        && base.bytes().all(|b| b.is_ascii_alphanumeric())
+        && ["", "NX", "AL"].contains(&suffix)
+}
+
+/// "NVDA" → (None, "NVDA"), "NY:IBM" → (Some("NY"), "IBM")
+fn split_us(arg: &str) -> Option<(Option<&str>, &str)> {
+    let (exch, sym) = match arg.split_once(':') {
+        Some((x, s)) if US_EXCHANGES.contains(&x) => (Some(x), s),
+        Some(_) => return None,
+        None => (None, arg),
+    };
+    let ok = !sym.is_empty()
+        && sym.len() <= 12
+        && sym.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+        && sym.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    ok.then_some((exch, sym))
+}
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Opts>> {
     let mut codes = Vec::new();
@@ -301,12 +380,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Opts>> {
             s if s.starts_with('-') => bail!("모르는 옵션: {s} (--help 참고)"),
             s => {
                 let code = s.trim().to_uppercase();
-                let (base, suffix) = code.split_once('_').map_or((code.as_str(), ""), |(b, x)| (b, x));
-                if base.len() != 6
-                    || !base.bytes().all(|b| b.is_ascii_alphanumeric())
-                    || !["", "NX", "AL"].contains(&suffix)
-                {
-                    bail!("종목코드는 6자리(뒤에 _NX/_AL 가능): {s}");
+                if !is_kr_code(&code) && split_us(&code).is_none() {
+                    bail!("종목은 국내 6자리 코드(뒤에 _NX/_AL 가능) 또는 미국 티커(앞에 ND:/NY:/NA: 가능): {s}");
                 }
                 if !codes.contains(&code) {
                     codes.push(code);
@@ -323,24 +398,73 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Opts>> {
 enum Rest {
     Info(String, Value),
     Snapshot(String, Value),
+    /// 미국주식: 찾은 거래소와 10호가 응답 (종목명·현재가 포함)
+    Us(String, String, Value),
     Error(String),
 }
 
-/// 종목명·기준가와 현재 호가를 차례로 받아 보낸다 (실패해도 실시간은 계속)
+/// 종목명·기준가와 현재 호가를 차례로 받아 보낸다 (실패해도 실시간은 계속).
+/// 미국주식은 거래소를 모르면 나스닥·뉴욕·아멕스 순서로 물어 찾는다
 async fn fetch_initial(tokens: TokenManager, codes: Vec<String>, tx: mpsc::UnboundedSender<Rest>) {
-    for code in codes {
-        let body = json!({ "stk_cd": code });
-        match tokens.request("ka10001", "/api/dostk/stkinfo", &body).await {
-            Ok(v) => drop(tx.send(Rest::Info(code.clone(), v))),
-            Err(e) => drop(tx.send(Rest::Error(format!("{code} 기본정보: {e:#}")))),
+    for arg in codes {
+        if is_kr_code(&arg) {
+            let body = json!({ "stk_cd": arg });
+            match tokens.request("ka10001", "/api/dostk/stkinfo", &body).await {
+                Ok(v) => drop(tx.send(Rest::Info(arg.clone(), v))),
+                Err(e) => drop(tx.send(Rest::Error(format!("{arg} 기본정보: {e:#}")))),
+            }
+            tokio::time::sleep(REST_GAP).await;
+            match tokens.request("ka10004", "/api/dostk/mrkcond", &body).await {
+                Ok(v) => drop(tx.send(Rest::Snapshot(arg.clone(), v))),
+                Err(e) => drop(tx.send(Rest::Error(format!("{arg} 호가: {e:#}")))),
+            }
+            tokio::time::sleep(REST_GAP).await;
+            continue;
         }
-        tokio::time::sleep(REST_GAP).await;
-        match tokens.request("ka10004", "/api/dostk/mrkcond", &body).await {
-            Ok(v) => drop(tx.send(Rest::Snapshot(code.clone(), v))),
-            Err(e) => drop(tx.send(Rest::Error(format!("{code} 호가: {e:#}")))),
+        let Some((fixed, sym)) = split_us(&arg) else { continue };
+        let tries: Vec<&str> = fixed.map_or(US_EXCHANGES.to_vec(), |x| vec![x]);
+        let mut last_err = None;
+        let mut found = false;
+        for x in tries {
+            let body = json!({ "stex_tp": x, "stk_cd": sym });
+            let r = tokens.request("usa20101", "/api/us/mrkcond", &body).await;
+            tokio::time::sleep(REST_GAP).await;
+            match r {
+                Ok(v) if us_snapshot_found(&v) || fixed.is_some() => {
+                    let _ = tx.send(Rest::Us(arg.clone(), x.to_string(), v));
+                    found = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) => last_err = Some(e),
+            }
         }
-        tokio::time::sleep(REST_GAP).await;
+        if !found {
+            let why = last_err.map(|e| format!("{e:#}")).unwrap_or_else(|| "나스닥·뉴욕·아멕스 어디에도 없음".into());
+            let _ = tx.send(Rest::Error(format!("{sym} 미국 호가: {why}")));
+        }
     }
+}
+
+/// 실시간 데이터의 종목 → 화면 상자 번호. 미국주식은 거래소가 붙어 올 수도 있어 느슨하게 맞춘다
+fn find_book(books: &[Book], item: &str) -> Option<usize> {
+    let item = item.trim();
+    if let Some(i) = books.iter().position(|b| b.code == item || us_sym(b) == Some(item)) {
+        return Some(i);
+    }
+    let hits: Vec<usize> = books
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| us_sym(b).is_some_and(|s| item.ends_with(s) || item.starts_with(s)))
+        .map(|(i, _)| i)
+        .collect();
+    (hits.len() == 1).then(|| hits[0])
+}
+
+/// 미국주식 상자의 티커 (거래소 접두어 없이)
+fn us_sym(b: &Book) -> Option<&str> {
+    b.us_exch.as_ref()?;
+    split_us(&b.code).map(|(_, s)| s)
 }
 
 async fn run(opts: Opts) -> Result<()> {
@@ -351,46 +475,86 @@ async fn run(opts: Opts) -> Result<()> {
     let server = if cfg.mock { "모의투자" } else { "실전" };
 
     let mut books: Vec<Book> = opts.codes.iter().map(|c| Book::new(c)).collect();
-    let idx = |books: &[Book], code: &str| books.iter().position(|b| b.code == code);
+    let kr: Vec<String> = books.iter().filter(|b| !b.is_us()).map(|b| b.code.clone()).collect();
+    let has_us = books.iter().any(Book::is_us);
 
-    let (rt, mut rx) = Realtime::spawn(tokens.clone(), cfg.ws_url());
-    rt.register(GRP, &opts.codes, &["0B", "0D"]);
+    // 국내(0B·0D)와 미국(FE·FT)은 웹소켓 주소가 달라 연결을 따로 둔다. 미국은 거래소를 찾은 뒤 등록
+    // 쓰지 않는 쪽은 연결하지 않는다 (빈 수신기는 송신기를 쥐고 있어 닫히지 않음)
+    let spawn = |on: bool, url: &str| {
+        if on {
+            let (rt, rx) = Realtime::spawn(tokens.clone(), url);
+            (Some(rt), rx, None)
+        } else {
+            let (tx, rx) = mpsc::unbounded_channel::<Event>();
+            (None, rx, Some(tx))
+        }
+    };
+    let (kr_rt, mut kr_rx, _kr_idle) = spawn(!kr.is_empty(), cfg.ws_url());
+    let (us_rt, mut us_rx, _us_idle) = spawn(has_us, cfg.us_ws_url());
+    if let Some(rt) = &kr_rt {
+        rt.register(GRP, &kr, &["0B", "0D"]);
+    }
 
     let (rest_tx, mut rest_rx) = mpsc::unbounded_channel();
     tokio::spawn(fetch_initial(tokens.clone(), opts.codes.clone(), rest_tx));
 
     print!("\x1b[?1049h\x1b[?25l\x1b[2J");
-    let mut conn = "접속 중".to_string();
+    let mut kr_conn = if kr.is_empty() { String::new() } else { "접속 중".to_string() };
+    let mut us_conn = if has_us { "미국 거래소 찾는 중".to_string() } else { String::new() };
     let mut notice = String::new();
     let mut dirty = true;
     let mut size = term_size();
     let mut frame = tokio::time::interval(Duration::from_millis(FRAME_MS));
     let mut size_check = tokio::time::interval(Duration::from_secs(1));
 
+    let on_real = |books: &mut Vec<Book>, r: toss_ticker::kiwoom::RealData| -> bool {
+        let Some(i) = find_book(books, &r.item) else { return false };
+        let b = &mut books[i];
+        match r.kind.as_str() {
+            "0D" | "FT" => {
+                b.apply_book(&r.values);
+                b.got_book = true;
+            }
+            "0B" | "FE" => {
+                b.apply_trade(&r.values);
+                b.got_trade = true;
+            }
+            _ => return false,
+        }
+        true
+    };
+
     let result = loop {
         tokio::select! {
-            ev = rx.recv() => match ev {
-                Some(Event::Connected) => { conn = "연결됨".into(); dirty = true; }
-                Some(Event::Disconnected(r)) => { conn = format!("끊김, 다시 접속 중 ({r})"); dirty = true; }
+            ev = kr_rx.recv() => match ev {
+                Some(Event::Connected) => { kr_conn = "연결됨".into(); dirty = true; }
+                Some(Event::Disconnected(r)) => { kr_conn = format!("끊김, 다시 접속 중 ({r})"); dirty = true; }
                 Some(Event::Notice(n)) => { notice = n; dirty = true; }
-                Some(Event::Real(r)) => {
-                    if let Some(i) = idx(&books, &r.item) {
-                        let b = &mut books[i];
-                        match r.kind.as_str() {
-                            "0D" => { b.apply_book(&r.values); b.got_book = true; }
-                            "0B" => { b.apply_trade(&r.values); b.got_trade = true; }
-                            _ => {}
-                        }
-                        dirty = true;
-                    }
-                }
+                Some(Event::Real(r)) => dirty |= on_real(&mut books, r),
+                None => break Ok(()),
+            },
+            ev = us_rx.recv() => match ev {
+                Some(Event::Connected) => { us_conn = "연결됨".into(); dirty = true; }
+                Some(Event::Disconnected(r)) => { us_conn = format!("끊김, 다시 접속 중 ({r})"); dirty = true; }
+                Some(Event::Notice(n)) => { notice = format!("미국: {n}"); dirty = true; }
+                Some(Event::Real(r)) => dirty |= on_real(&mut books, r),
                 None => break Ok(()),
             },
             Some(m) = rest_rx.recv() => {
                 match m {
-                    Rest::Info(code, v) => if let Some(i) = idx(&books, &code) { books[i].apply_info(&v) },
-                    Rest::Snapshot(code, v) => if let Some(i) = idx(&books, &code) {
+                    Rest::Info(code, v) => if let Some(i) = books.iter().position(|b| b.code == code) { books[i].apply_info(&v) },
+                    Rest::Snapshot(code, v) => if let Some(i) = books.iter().position(|b| b.code == code) {
                         if !books[i].got_book { books[i].apply_book(&snapshot_fids(&v)) }
+                    },
+                    Rest::Us(code, exch, v) => if let Some(i) = books.iter().position(|b| b.code == code) {
+                        let b = &mut books[i];
+                        b.us_exch = Some(exch.clone());
+                        b.apply_info(&v);
+                        if !b.got_book { b.apply_book(&us_snapshot_fids(&v)) }
+                        if let (Some(rt), Some(sym)) = (&us_rt, us_sym(b)) {
+                            rt.register(GRP, &[us_item(&exch, sym)], &["FE", "FT"]);
+                        }
+                        if us_conn.starts_with("미국 거래소") { us_conn = "접속 중".into(); }
                     },
                     Rest::Error(e) => notice = e,
                 }
@@ -402,6 +566,11 @@ async fn run(opts: Opts) -> Result<()> {
             }
             _ = frame.tick() => if dirty {
                 dirty = false;
+                let conn = match (kr_conn.is_empty(), us_conn.is_empty()) {
+                    (false, true) => kr_conn.clone(),
+                    (true, false) => format!("미국 {us_conn}"),
+                    _ => format!("국내 {kr_conn} · 미국 {us_conn}"),
+                };
                 let mut status = format!("{BOLD}키움 실시간 호가{RST} {DIM}({server}) · {conn} · {} · Ctrl-C 종료{RST}", now_hms());
                 if !notice.is_empty() { status.push_str(&format!("  {DIM}{notice}{RST}")); }
                 draw(&screen(&books, opts.depth, &status, size.0), size);
@@ -412,7 +581,9 @@ async fn run(opts: Opts) -> Result<()> {
 
     print!("\x1b[?25h\x1b[?1049l");
     let _ = std::io::stdout().flush();
-    rt.shutdown();
+    for rt in kr_rt.iter().chain(us_rt.iter()) {
+        rt.shutdown();
+    }
     if let Err(e) = tokens.revoke().await {
         eprintln!("토큰 폐기 실패: {e:#}");
     }
@@ -454,9 +625,9 @@ mod tests {
 
     #[test]
     fn parses_signed_numbers() {
-        assert_eq!(num("+70000"), Some(70000));
-        assert_eq!(num("-69,900"), Some(-69900));
-        assert_eq!(num(" 0 "), Some(0));
+        assert_eq!(num("+70000"), Some(70000.0));
+        assert_eq!(num("-69,900"), Some(-69900.0));
+        assert_eq!(num(" 0 "), Some(0.0));
         assert_eq!(num(""), None);
         assert_eq!(fnum("+2.15"), Some(2.15));
         assert_eq!(hms("093102"), "09:31:02");
@@ -477,16 +648,16 @@ mod tests {
             ("125", "200000"),
             ("23", "0"),
         ]));
-        assert_eq!(b.asks[0], Level { price: 70100, qty: 1234, delta: 12 });
-        assert_eq!(b.bids[0], Level { price: 70000, qty: 5678, delta: -3 });
-        assert_eq!((b.ask_total, b.bid_total), (Some(100000), Some(200000)));
+        assert_eq!(b.asks[0], Level { price: 70100.0, qty: 1234.0, delta: 12.0 });
+        assert_eq!(b.bids[0], Level { price: 70000.0, qty: 5678.0, delta: -3.0 });
+        assert_eq!((b.ask_total, b.bid_total), (Some(100000.0), Some(200000.0)));
         assert_eq!(b.book_time, "09:31:02");
         assert_eq!(b.expected, None);
 
         b.apply_trade(&fids(&[("10", "+70100"), ("11", "+100"), ("12", "+0.14"), ("15", "+7"), ("20", "093103")]));
-        assert_eq!(b.cur, Some(70100));
-        assert_eq!(b.base, Some(70000)); // 현재가 - 전일대비
-        assert_eq!(b.last_qty, Some(7));
+        assert_eq!(b.cur, Some(70100.0));
+        assert_eq!(b.base, Some(70000.0)); // 현재가 - 전일대비
+        assert_eq!(b.last_qty, Some(7.0));
         b.apply_trade(&fids(&[("10", "-69900"), ("15", "-3")]));
         assert_eq!(b.tick, -1);
     }
@@ -502,10 +673,10 @@ mod tests {
         });
         let mut b = Book::new("005930");
         b.apply_book(&snapshot_fids(&v));
-        assert_eq!(b.asks[0], Level { price: 70100, qty: 1234, delta: 5 });
-        assert_eq!(b.asks[1].price, 70200);
-        assert_eq!(b.bids[0], Level { price: 70000, qty: 777, delta: 0 });
-        assert_eq!(b.bids[2], Level { price: 69800, qty: 55, delta: 0 });
+        assert_eq!(b.asks[0], Level { price: 70100.0, qty: 1234.0, delta: 5.0 });
+        assert_eq!(b.asks[1].price, 70200.0);
+        assert_eq!(b.bids[0], Level { price: 70000.0, qty: 777.0, delta: 0.0 });
+        assert_eq!(b.bids[2], Level { price: 69800.0, qty: 55.0, delta: 0.0 });
         assert_eq!(b.book_time, "15:30:00");
     }
 
@@ -516,8 +687,8 @@ mod tests {
         b.got_trade = true;
         b.apply_info(&json!({"stk_nm": "삼성전자", "base_pric": "70000", "cur_prc": "+70500"}));
         assert_eq!(b.name, "삼성전자");
-        assert_eq!(b.cur, Some(71000));
-        assert_eq!(b.base, Some(70000));
+        assert_eq!(b.cur, Some(71000.0));
+        assert_eq!(b.base, Some(70000.0));
     }
 
     #[test]
@@ -533,7 +704,7 @@ mod tests {
             ("125", "11"),
             ("21", "093102"),
         ]));
-        b.last_qty = Some(-12);
+        b.last_qty = Some(-12.0);
         let lines = book_box::book_box(&b.view(), 5);
         assert_eq!(lines.len(), 5 * 2 + 6);
         for l in &lines {
@@ -555,5 +726,43 @@ mod tests {
         assert!(parse_args(["-n".into(), "11".into()]).is_err());
         assert!(parse_args(["12345".into()]).is_err());
         assert_eq!(parse_args(Vec::<String>::new()).unwrap().unwrap().codes, ["005930"]);
+    }
+
+    #[test]
+    fn us_args_and_book() {
+        let o = parse_args(["nvda".into(), "ny:ibm".into(), "BRK.B".into(), "005930".into()]).unwrap().unwrap();
+        assert_eq!(o.codes, ["NVDA", "NY:IBM", "BRK.B", "005930"]);
+        assert!(parse_args(["XX:NVDA".into()]).is_err());
+        assert!(is_kr_code("005930_NX") && !is_kr_code("NVDA") && !is_kr_code("ABCDEF"));
+
+        let mut books = vec![Book::new("005930"), Book::new("NVDA"), Book::new("NY:IBM")];
+        assert!(!books[0].is_us() && books[1].is_us() && books[2].is_us());
+        assert_eq!(find_book(&books, "NVDA"), Some(1));
+        assert_eq!(find_book(&books, "IBM"), Some(2));
+        assert_eq!(find_book(&books, "NDNVDA"), Some(1));
+        assert_eq!(find_book(&books, "005930"), Some(0));
+
+        let v = json!({
+            "stk_nm": "엔비디아", "base_pric": "180.00", "cur_prc": "+187.25", "pred_pre": "+7.25", "flu_rt": "+4.03",
+            "sel_1bid": "+187.26", "sel_1bid_req": "300", "sel_1bid_jub_pre": "+10",
+            "buy_1bid": "+187.25", "buy_1bid_req": "120", "buy_2bid": "+187.24", "buy_2bid_req": "50",
+            "tot_sel_req": "3000", "tot_buy_req": "2500", "bid_tm": "103015",
+        });
+        assert!(us_snapshot_found(&v));
+        assert!(!us_snapshot_found(&json!({"stk_nm": "", "cur_prc": "0"})));
+        let b = &mut books[1];
+        b.us_exch = Some("ND".into());
+        b.apply_info(&v);
+        b.apply_book(&us_snapshot_fids(&v));
+        assert_eq!(b.asks[0], Level { price: 187.26, qty: 300.0, delta: 10.0 });
+        assert_eq!(b.bids[1].price, 187.24);
+        assert_eq!(b.base, Some(180.0));
+        b.apply_trade(&fids(&[("10", "+187.30"), ("15", "+5")]));
+        assert_eq!(b.tick, 1);
+        let view = b.view();
+        assert_eq!(view.title, "엔비디아(ND:NVDA)");
+        assert_eq!(view.decimals, 2);
+        let all: String = book_box::book_box(&view, 3).iter().map(|l| plain(l)).collect::<Vec<_>>().join("\n");
+        assert!(all.contains("187.30") && all.contains("187.26"), "{all}");
     }
 }

@@ -54,7 +54,7 @@ toss-ticker --rank KR gainers          # 시장 순위
 
 ## kiwoom-ticker (키움 실시간 호가)
 
-키움증권 REST API 웹소켓으로 10호가 잔량·직전대비, 총잔량, 현재가·체결량·체결강도를 실시간으로 봅니다.
+키움증권 REST API 웹소켓으로 국내·미국 주식의 10호가 잔량·직전대비, 총잔량, 현재가·체결량·체결강도를 실시간으로 봅니다.
 
 ```bash
 export KIWOOM_APP_KEY=... KIWOOM_SECRET_KEY=...
@@ -62,6 +62,7 @@ export KIWOOM_MOCK=1                     # 모의투자 (0이면 실전, 없으�
 cargo run --release --bin kiwoom-ticker -- 005930 000660    # 생략하면 005930
 kiwoom-ticker 005930 -n 5                # 5호가까지만
 kiwoom-ticker 005930_NX                  # 넥스트레이드 (_AL은 통합)
+kiwoom-ticker NVDA NY:IBM                # 미국주식 (거래소 자동, ND:/NY:/NA:로 지정 가능)
 ```
 
 연결이 끊기면 알아서 다시 접속하고 등록을 복구합니다. 종료(Ctrl-C) 때 토큰을 폐기합니다.
