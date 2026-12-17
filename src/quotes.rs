@@ -2,7 +2,8 @@
 //!
 //! 토스증권 Open API에는 지수·선물 시세가 없어서 네이버 금융의 공개 시세를 쓴다.
 //!   kr: 코스피·코스피200 지수·코스피200 최근월 연결 선물 (거래소 사정으로 지연 시세)·코스닥 지수
-//!   us: 나스닥100 E-mini 연결 선물(CME, 10분 지연. 2026-12부터 비로그인은 가격만)·나스닥 종합·S&P 500 지수
+//!   us: 나스닥100 E-mini 연결 선물(CME, 10분 지연. 야후 NQ=F를 먼저 보고, 안 되면 네이버.
+//!       네이버는 2026-12부터 비로그인에 가격만 준다)·나스닥 종합·S&P 500 지수
 //!   us 아래: 원/달러 환율 (토스 Open API `GET /api/v1/exchange-rate`, 1분마다 갱신되는 참고용 환율)
 //! 상자마다 체결 시각(KST)과 지연 여부를 함께 적는다.
 
@@ -33,6 +34,8 @@ pub struct Item {
     /// `url`이 빈 시세를 주면 대신 볼 네이버 종목 기본 정보(`api.stock.naver.com/.../basic`).
     /// CME 선물은 2026년 12월부터 로그인해야 실시간 시세를 주고, 비로그인에는 가격 한 개만 준다
     pub fallback: Option<&'static str>,
+    /// 네이버보다 먼저 볼 야후 파이낸스 심볼 (예: "NQ=F"). 실패하면 네이버로 넘어감
+    pub yahoo: Option<&'static str>,
 }
 
 pub const KR: &[Item] = &[
@@ -42,6 +45,7 @@ pub const KR: &[Item] = &[
         unit: "",
         note: None,
         fallback: None,
+        yahoo: None,
     },
     Item {
         title: "코스피200 지수",
@@ -49,6 +53,7 @@ pub const KR: &[Item] = &[
         unit: "",
         note: None,
         fallback: None,
+        yahoo: None,
     },
     Item {
         title: "코스피200 선물",
@@ -56,6 +61,7 @@ pub const KR: &[Item] = &[
         unit: "계약",
         note: Some("지연 시세"),
         fallback: None,
+        yahoo: None,
     },
     Item {
         title: "코스닥 지수",
@@ -63,6 +69,7 @@ pub const KR: &[Item] = &[
         unit: "",
         note: None,
         fallback: None,
+        yahoo: None,
     },
 ];
 
@@ -73,6 +80,7 @@ pub const US: &[Item] = &[
         unit: "계약",
         note: None,
         fallback: Some("https://api.stock.naver.com/futures/NQcv1/basic"),
+        yahoo: Some("NQ=F"),
     },
     Item {
         title: "나스닥 종합",
@@ -80,6 +88,7 @@ pub const US: &[Item] = &[
         unit: "",
         note: None,
         fallback: None,
+        yahoo: None,
     },
     Item {
         title: "S&P 500",
@@ -87,6 +96,7 @@ pub const US: &[Item] = &[
         unit: "",
         note: None,
         fallback: None,
+        yahoo: None,
     },
 ];
 
@@ -104,6 +114,8 @@ pub struct Quote {
     pub delay_min: u64, // 거래소 규정 지연(분)
     /// 가격만 있음 (등락·시고저·거래량 없음, 네이버 비로그인 선물 시세)
     pub limited: bool,
+    /// 네이버가 아닌 출처 이름 (시각 줄 끝에 붙임). 네이버면 ""
+    pub source: &'static str,
 }
 
 /// 상자에 그릴 상태: 마지막으로 받은 시세와 가장 최근 조회 오류
@@ -256,6 +268,7 @@ pub fn parse(v: &Value) -> Option<Quote> {
         open_now: d["marketStatus"].as_str() == Some("OPEN"),
         delay_min: d["stockExchangeType"]["delayTime"].as_u64().unwrap_or(0),
         limited: false,
+        source: "",
     })
 }
 
@@ -274,6 +287,7 @@ pub fn parse_basic(v: &Value) -> Option<Quote> {
         open_now: v["marketStatus"].as_str() == Some("OPEN"),
         delay_min: v["stockExchangeType"]["delayTime"].as_u64().unwrap_or(0),
         limited: true,
+        source: "",
     })
 }
 
@@ -281,7 +295,104 @@ pub fn client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder().timeout(Duration::from_secs(5)).user_agent("toss-ticker").build()?)
 }
 
+/// 유닉스 초 + UTC 오프셋(초) → "2026-12-17T06:05:00-06:00"
+fn iso_local(ts: i64, off: i64) -> String {
+    let t = ts + off;
+    let (days, secs) = (t.div_euclid(86400), t.rem_euclid(86400));
+    // Howard Hinnant의 civil_from_days
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    let (sign, a) = if off < 0 { ('-', -off) } else { ('+', off) };
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}{sign}{:02}:{:02}",
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60,
+        a / 3600,
+        a / 60 % 60
+    )
+}
+
+/// 야후 파이낸스 차트 응답(`/v8/finance/chart/{sym}?range=1d&interval=1m`) → 시세.
+/// 가격·고저·거래량은 meta, 시가는 1분봉 첫 값, 등락은 전 정산가(chartPreviousClose) 대비.
+/// `now`(유닉스 초)가 currentTradingPeriod.regular 안이면 장중
+pub fn parse_yahoo(v: &Value, now: i64) -> Option<Quote> {
+    let r = v["chart"]["result"].as_array()?.first()?;
+    let m = &r["meta"];
+    let price = m["regularMarketPrice"].as_f64()?;
+    let prev = m["chartPreviousClose"].as_f64().or_else(|| m["previousClose"].as_f64());
+    let change = prev.map_or(0.0, |p| price - p);
+    let rate = prev.filter(|p| *p != 0.0).map_or(0.0, |p| change / p * 100.0);
+    let open =
+        r["indicators"]["quote"][0]["open"].as_array().and_then(|a| a.iter().find_map(Value::as_f64)).unwrap_or(0.0);
+    let vol = m["regularMarketVolume"].as_u64().map(|n| {
+        let s = n.to_string();
+        let mut out = String::new();
+        for (i, ch) in s.chars().enumerate() {
+            if i > 0 && (s.len() - i) % 3 == 0 {
+                out.push(',');
+            }
+            out.push(ch);
+        }
+        out
+    });
+    let reg = &m["currentTradingPeriod"]["regular"];
+    let open_now = match (reg["start"].as_i64(), reg["end"].as_i64()) {
+        (Some(a), Some(b)) => (a..b).contains(&now),
+        _ => false,
+    };
+    let at = m["regularMarketTime"].as_i64().map(|t| iso_local(t, m["gmtoffset"].as_i64().unwrap_or(0)));
+    Some(Quote {
+        price,
+        change,
+        rate,
+        open,
+        high: m["regularMarketDayHigh"].as_f64().unwrap_or(0.0),
+        low: m["regularMarketDayLow"].as_f64().unwrap_or(0.0),
+        volume: vol.unwrap_or_default(),
+        at: at.unwrap_or_default(),
+        open_now,
+        delay_min: 10, // CME 선물은 비전문가에게 10분 지연 (야후도 같음)
+        limited: false,
+        source: "야후",
+    })
+}
+
+async fn fetch_yahoo(http: &reqwest::Client, sym: &str) -> Result<Quote> {
+    let url = format!("https://query1.finance.yahoo.com/v8/finance/chart/{sym}");
+    // 야후는 낯선 User-Agent에 429를 주곤 해서 브라우저 UA를 씀
+    let resp = http
+        .get(url)
+        .query(&[("range", "1d"), ("interval", "1m")])
+        .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
+        .send()
+        .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(anyhow!("야후 HTTP {status}"));
+    }
+    let v: Value = resp.json().await?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    parse_yahoo(&v, now).ok_or_else(|| anyhow!("야후 응답 형식이 바뀜"))
+}
+
+/// 야후 심볼이 있으면 야후 먼저, 안 되면 네이버. 둘 다 안 되면 두 오류를 함께
 pub async fn fetch(http: &reqwest::Client, it: &Item) -> Result<Quote> {
+    let Some(sym) = it.yahoo else { return fetch_naver(http, it).await };
+    match fetch_yahoo(http, sym).await {
+        Ok(q) => Ok(q),
+        Err(ey) => fetch_naver(http, it).await.map_err(|en| anyhow!("{ey:#} / {en:#}")),
+    }
+}
+
+async fn fetch_naver(http: &reqwest::Client, it: &Item) -> Result<Quote> {
     let resp = http.get(it.url).send().await?;
     let status = resp.status();
     if !status.is_success() {
@@ -459,9 +570,10 @@ fn body(it: &Item, st: &State, inner: usize, color: bool) -> Vec<String> {
             let state = if q.open_now { "장중" } else { "장 마감" };
             let delay =
                 if q.delay_min > 0 { Some(format!("{}분 지연", q.delay_min)) } else { it.note.map(str::to_string) };
+            let src = if q.source.is_empty() { String::new() } else { format!(" · {}", q.source) };
             out.push(match delay {
-                Some(dl) => format!("{d}{t} · {state} · {dl}{r}"),
-                None => format!("{d}{t} · {state}{r}"),
+                Some(dl) => format!("{d}{t} · {state} · {dl}{src}{r}"),
+                None => format!("{d}{t} · {state}{src}{r}"),
             });
             if st.error.is_some() {
                 out.push(format!("{d}갱신 실패 — 이전 시세{r}"));
@@ -748,6 +860,36 @@ mod tests {
         let t = b.render(false).join("\n");
         assert!(t.contains("26752.00") && t.contains("로그인 전용") && t.contains("21:05:00 가격"), "{t}");
         assert!(!t.contains("시세 조회 실패"), "{t}");
+    }
+
+    #[test]
+    fn nasdaq_futures_from_yahoo_chart() {
+        // query1.finance.yahoo.com/v8/finance/chart/NQ=F?range=1d&interval=1m 꼴 (값은 예시)
+        let v = serde_json::json!({"chart":{"result":[{
+            "meta":{"currency":"USD","symbol":"NQ=F","exchangeName":"CME","gmtoffset":-21600,
+                "exchangeTimezoneName":"America/Chicago","regularMarketPrice":26752.0,
+                "regularMarketTime":1797509100_i64,"regularMarketDayHigh":26810.25,"regularMarketDayLow":26480.5,
+                "regularMarketVolume":123456,"chartPreviousClose":26500.0,
+                "currentTradingPeriod":{"regular":{"start":1797462000_i64,"end":1797544800_i64}}},
+            "timestamp":[1797462000_i64,1797462060_i64],
+            "indicators":{"quote":[{"open":[null,26510.5],"close":[26511.0,26512.0]}]}
+        }],"error":null}});
+        let q = parse_yahoo(&v, 1797510000).unwrap();
+        assert_eq!((q.price, q.change, q.open, q.high, q.low), (26752.0, 252.0, 26510.5, 26810.25, 26480.5));
+        assert!((q.rate - 0.950_943).abs() < 1e-4, "{}", q.rate);
+        assert_eq!(q.volume, "123,456");
+        assert_eq!(q.at, "2026-12-17T06:05:00-06:00");
+        assert!(q.open_now && !q.limited && q.delay_min == 10);
+        assert!(!parse_yahoo(&v, 1797544800).unwrap().open_now);
+        assert!(parse_yahoo(&serde_json::json!({"chart":{"result":null,"error":{"code":"Not Found"}}}), 0).is_none());
+
+        let mut b = board(US, vec![serde_json::json!({}), serde_json::json!({}), serde_json::json!({})]);
+        b.states[0].update(Ok(q));
+        let t = b.render(false).join("\n");
+        assert!(t.contains("▲252.00 +0.95%") && t.contains("123,456계약"), "{t}");
+        assert!(t.contains("21:05:00 · 장중 · 10분 지연 · 야후"), "{t}");
+        assert_eq!(iso_local(0, 32400), "1970-01-01T09:00:00+09:00");
+        assert_eq!(iso_local(951_782_400, 0), "2000-02-29T00:00:00+00:00");
     }
 
     #[test]
