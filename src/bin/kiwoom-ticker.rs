@@ -176,6 +176,11 @@ impl Book {
                 *slot = Some(x.abs());
             }
         }
+        // 고가·저가는 체결가를 넘지 않게 (모의투자 서버는 시고저가 갱신되지 않고 전일 종가로 올 때가 있음)
+        if let Some(p) = self.cur.filter(|p| *p > 0.0) {
+            self.high = Some(self.high.map_or(p, |h| h.max(p)));
+            self.low = Some(self.low.filter(|l| *l > 0.0).map_or(p, |l| l.min(p)));
+        }
         if let Some(s) = v.get("228").and_then(|s| fnum(s)) {
             self.strength = Some(s);
         }
@@ -423,11 +428,22 @@ async fn fetch_initial(tokens: TokenManager, codes: Vec<String>, tx: mpsc::Unbou
         }
         let Some((fixed, sym)) = split_us(&arg) else { continue };
         let tries: Vec<&str> = fixed.map_or(US_EXCHANGES.to_vec(), |x| vec![x]);
-        let mut last_err = None;
+        // 거래소마다 결과: Some(Ok) 찾음, Some(Err(msg)) 오류, None 없음(1903 등)
+        let mut tried = Vec::new();
         let mut found = false;
         for x in tries {
             let body = json!({ "stex_tp": x, "stk_cd": sym });
-            let r = tokens.request("usa20101", "/api/us/mrkcond", &body).await;
+            let mut r = tokens.request("usa20101", "/api/us/mrkcond", &body).await;
+            // 초당 호출 한도에 걸리면 조금 쉬었다가 다시
+            for wait in [1, 2, 3] {
+                match &r {
+                    Err(e) if is_rate_limited(&format!("{e:#}")) => {
+                        tokio::time::sleep(Duration::from_secs(wait)).await;
+                        r = tokens.request("usa20101", "/api/us/mrkcond", &body).await;
+                    }
+                    _ => break,
+                }
+            }
             tokio::time::sleep(REST_GAP).await;
             match r {
                 Ok(v) if us_snapshot_found(&v) || fixed.is_some() => {
@@ -435,15 +451,48 @@ async fn fetch_initial(tokens: TokenManager, codes: Vec<String>, tx: mpsc::Unbou
                     found = true;
                     break;
                 }
-                Ok(_) => {}
-                Err(e) => last_err = Some(e),
+                Ok(_) => tried.push((x, None)),
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    tried.push((x, (!is_no_symbol(&msg)).then_some(msg)));
+                }
             }
         }
-        if !found {
-            let why = last_err.map(|e| format!("{e:#}")).unwrap_or_else(|| "나스닥·뉴욕·아멕스 어디에도 없음".into());
-            let _ = tx.send(Rest::Error(format!("{sym} 미국 호가: {why}")));
+        if found {
+            continue;
         }
+        // 호가 조회는 못 했어도 '없음'이 아닌 거래소가 있으면 거기로 실시간은 등록해 본다
+        if let Some((x, _)) = tried.iter().find(|(_, e)| e.is_some()) {
+            let _ = tx.send(Rest::Us(arg.clone(), x.to_string(), Value::Null));
+        }
+        let why = tried
+            .iter()
+            .map(|(x, e)| match e {
+                Some(msg) => format!("{x} {}", short_err(msg)),
+                None => format!("{x} 없음"),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = tx.send(Rest::Error(format!("{sym} 미국 호가 조회 실패: {why}")));
     }
+}
+
+/// 키움 오류 메시지의 `[코드:설명]`만 (없으면 앞부분)
+fn short_err(msg: &str) -> String {
+    match (msg.rfind('['), msg.rfind(']')) {
+        (Some(a), Some(b)) if a < b => msg[a + 1..b].to_string(),
+        _ => msg.chars().take(60).collect(),
+    }
+}
+
+/// 1903: 종목 정보 없음 (그 거래소에 없는 종목)
+fn is_no_symbol(msg: &str) -> bool {
+    msg.contains("1903")
+}
+
+/// 1700: 허용된 요청 개수 초과
+fn is_rate_limited(msg: &str) -> bool {
+    msg.contains("1700") || msg.contains("초과")
 }
 
 /// 실시간 데이터의 종목 → 화면 상자 번호. 미국주식은 거래소가 붙어 올 수도 있어 느슨하게 맞춘다
@@ -556,7 +605,7 @@ async fn run(opts: Opts) -> Result<()> {
                         }
                         if us_conn.starts_with("미국 거래소") { us_conn = "접속 중".into(); }
                     },
-                    Rest::Error(e) => notice = e,
+                    Rest::Error(e) => notice = if notice.is_empty() { e } else { format!("{notice} | {e}") },
                 }
                 dirty = true;
             }
@@ -764,5 +813,20 @@ mod tests {
         assert_eq!(view.decimals, 2);
         let all: String = book_box::book_box(&view, 3).iter().map(|l| plain(l)).collect::<Vec<_>>().join("\n");
         assert!(all.contains("187.30") && all.contains("187.26"), "{all}");
+    }
+
+    #[test]
+    fn us_errors_and_high_low() {
+        let m = "키움 usa20101 실패 (7): 서비스를 처리하는 중에 오류가 발생했습니다[1903:종목 정보가 없습니다]";
+        assert!(is_no_symbol(m) && !is_rate_limited(m));
+        assert_eq!(short_err(m), "1903:종목 정보가 없습니다");
+        assert!(is_rate_limited("키움 usa20101 실패 (5): [1700:허용된 요청 개수를 초과하였습니다]"));
+
+        let mut b = Book::new("NVDA");
+        b.apply_info(
+            &json!({"base_pric": "123.28", "open_pric": "123.28", "high_pric": "123.28", "low_pric": "123.28"}),
+        );
+        b.apply_trade(&fids(&[("10", "+129.52"), ("16", "123.28"), ("17", "123.28"), ("18", "123.28")]));
+        assert_eq!((b.open, b.high, b.low), (Some(123.28), Some(129.52), Some(123.28)));
     }
 }
