@@ -69,6 +69,8 @@ pub struct Config {
     pub secret_key: String,
     /// 모의투자 서버 사용
     pub mock: bool,
+    /// `KIWOOM_MOCK`이 없어서 서버를 정하지 않음: [`TokenManager::start`]가 키에 맞는 서버를 찾는다
+    pub detect_server: bool,
 }
 
 impl std::fmt::Debug for Config {
@@ -83,8 +85,14 @@ impl Config {
         let app_key = var(&["KIWOOM_APP_KEY", "KIWOOM_APPKEY"]).context("KIWOOM_APP_KEY 환경변수가 없습니다")?;
         let secret_key =
             var(&["KIWOOM_SECRET_KEY", "KIWOOM_SECRETKEY"]).context("KIWOOM_SECRET_KEY 환경변수가 없습니다")?;
-        let mock = var(&["KIWOOM_MOCK"]).is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on"));
-        Ok(Self { app_key: app_key.trim().to_string(), secret_key: secret_key.trim().to_string(), mock })
+        let mock_var = var(&["KIWOOM_MOCK"]);
+        let mock = mock_var.as_deref().is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on"));
+        Ok(Self {
+            app_key: app_key.trim().to_string(),
+            secret_key: secret_key.trim().to_string(),
+            mock,
+            detect_server: mock_var.is_none(),
+        })
     }
 
     pub fn rest_base(&self) -> &'static str {
@@ -162,12 +170,21 @@ pub fn parse_expires_dt(s: &str) -> Option<u64> {
 fn parse_token_response(v: &Value, now: u64) -> Result<Token> {
     let rc = return_code(v);
     if rc != 0 {
-        bail!("키움 토큰 발급 실패 ({rc}): {}", return_msg(v));
+        let msg = return_msg(v);
+        if is_wrong_server(msg) {
+            bail!("키움 토큰 발급 실패 ({rc}): {msg} (모의투자 키면 KIWOOM_MOCK=1, 실전 키면 KIWOOM_MOCK=0)");
+        }
+        bail!("키움 토큰 발급 실패 ({rc}): {msg}");
     }
     let token = v["token"].as_str().filter(|t| !t.is_empty()).context("토큰 응답에 token이 없습니다")?;
     // 만료시각을 못 읽으면 보수적으로 6시간짜리로 본다
     let expires_at = v["expires_dt"].as_str().and_then(parse_expires_dt).unwrap_or(now + 6 * 3600);
     Ok(Token { token: token.to_string(), expires_at })
+}
+
+/// 8030: 키의 투자구분(실전/모의)과 접속한 서버가 다름
+fn is_wrong_server(msg: &str) -> bool {
+    msg.contains("8030")
 }
 
 /// 토큰 관리자. 복제해서 여러 작업이 같이 쓴다 (발급은 한 번에 하나만).
@@ -184,6 +201,22 @@ impl TokenManager {
     pub fn new(cfg: Config) -> Self {
         let http = reqwest::Client::builder().timeout(Duration::from_secs(15)).build().unwrap_or_default();
         Self { cfg, http, cur: Arc::new(Mutex::new(None)) }
+    }
+
+    /// 토큰을 하나 받아 키를 확인하고 시작한다. `KIWOOM_MOCK`을 정하지 않았으면(`detect_server`)
+    /// 실전 서버에서 8030(실전/모의 불일치)이 오면 모의투자 서버로 바꿔서 다시 받는다.
+    /// 웹소켓 주소는 돌려받은 관리자의 `config().ws_url()`을 쓸 것
+    pub async fn start(cfg: Config) -> Result<Self> {
+        let m = Self::new(cfg.clone());
+        match m.get().await {
+            Ok(_) => Ok(m),
+            Err(e) if cfg.detect_server && is_wrong_server(&format!("{e:#}")) => {
+                let m = Self::new(Config { mock: !cfg.mock, detect_server: false, ..cfg });
+                m.get().await?;
+                Ok(m)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub fn config(&self) -> &Config {
@@ -619,6 +652,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wrong_server_error_gets_hint() {
+        let v = json!({"return_code": 2, "return_msg": "입력 값 오류입니다[8030:투자구분(실전/모의)이 달라서 Appkey를 사용할수가 없습니다]"});
+        let e = format!("{:#}", parse_token_response(&v, 0).unwrap_err());
+        assert!(is_wrong_server(&e) && e.contains("KIWOOM_MOCK=1"), "{e}");
+    }
+
+    #[test]
     fn expires_dt_is_kst() {
         // 2024-11-07 08:37:13 KST = 2024-11-06 23:37:13 UTC
         assert_eq!(parse_expires_dt("20241107083713"), Some(1_730_936_233));
@@ -651,7 +691,8 @@ mod tests {
 
     #[tokio::test]
     async fn invalidate_only_drops_the_matching_token() {
-        let m = TokenManager::new(Config { app_key: "k".into(), secret_key: "s".into(), mock: true });
+        let m =
+            TokenManager::new(Config { app_key: "k".into(), secret_key: "s".into(), mock: true, detect_server: false });
         *m.cur.lock().await = Some(Token { token: "new".into(), expires_at: unix_now() + 3600 });
         m.invalidate("old").await;
         assert_eq!(m.get().await.unwrap().token, "new", "다른 작업이 받은 새 토큰은 유지, 네트워크 안 탐");
@@ -742,7 +783,8 @@ mod tests {
             }
         });
 
-        let m = TokenManager::new(Config { app_key: "k".into(), secret_key: "s".into(), mock: true });
+        let m =
+            TokenManager::new(Config { app_key: "k".into(), secret_key: "s".into(), mock: true, detect_server: false });
         *m.cur.lock().await = Some(Token { token: "tok".into(), expires_at: unix_now() + 3600 });
         let (rt, mut rx) = Realtime::spawn(m, &url);
         rt.register("1", &["001", "101"], &["0J"]);
@@ -769,7 +811,8 @@ mod tests {
 
     #[test]
     fn config_debug_hides_secrets() {
-        let c = Config { app_key: "APPKEY123".into(), secret_key: "SECRET456".into(), mock: false };
+        let c =
+            Config { app_key: "APPKEY123".into(), secret_key: "SECRET456".into(), mock: false, detect_server: false };
         let s = format!("{c:?}");
         assert!(!s.contains("APPKEY123") && !s.contains("SECRET456"));
     }

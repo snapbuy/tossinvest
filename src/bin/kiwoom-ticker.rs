@@ -3,7 +3,7 @@
 //! 사용법:
 //!   export KIWOOM_APP_KEY=...
 //!   export KIWOOM_SECRET_KEY=...
-//!   export KIWOOM_MOCK=1          # 모의투자 키면 (mockapi.kiwoom.com)
+//!   export KIWOOM_MOCK=1          # 모의투자 서버 (없으면 키에 맞는 서버를 자동으로 찾음)
 //!   kiwoom-ticker 005930 000660   # 종목코드 생략 시 삼성전자
 //!   kiwoom-ticker 005930 -n 5     # 5호가까지만
 //!
@@ -530,7 +530,7 @@ const HELP: &str = "\
   종목코드   6자리 코드 (예: 005930). _NX(넥스트레이드)·_AL(통합)을 붙일 수 있음. 생략하면 005930
   -n N       위아래로 보일 호가 수 (1~10, 기본 10)
 
-환경변수: KIWOOM_APP_KEY, KIWOOM_SECRET_KEY, KIWOOM_MOCK=1(모의투자 서버)
+환경변수: KIWOOM_APP_KEY, KIWOOM_SECRET_KEY, KIWOOM_MOCK=1(모의투자)/0(실전), 없으면 자동
 종료: Ctrl-C";
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Opts>> {
@@ -601,10 +601,10 @@ fn now_hms() -> String {
 
 async fn run(opts: Opts) -> Result<()> {
     let cfg = Config::from_env()?;
+    // 토큰을 먼저 받아 키 문제를 화면 전에 바로 알린다 (KIWOOM_MOCK이 없으면 키에 맞는 서버를 찾음)
+    let tokens = TokenManager::start(cfg).await?;
+    let cfg = tokens.config().clone();
     let server = if cfg.mock { "모의투자" } else { "실전" };
-    let tokens = TokenManager::new(cfg.clone());
-    // 토큰을 먼저 받아 키 문제를 화면 전에 바로 알린다
-    tokens.get().await?;
 
     let mut books: Vec<Book> = opts.codes.iter().map(|c| Book::new(c)).collect();
     let idx = |books: &[Book], code: &str| books.iter().position(|b| b.code == code);
