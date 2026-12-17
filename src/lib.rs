@@ -3,6 +3,7 @@
 //! - [`auth`]: 자격증명·토큰 발급·프로세스 간 토큰 공유
 //! - [`http`]: REST 호출, 에러 판별, 재시도
 //! - [`ws`]: 웹소켓 구독 선언·에러 프레임 분류
+//! - [`kiwoom`]: 키움증권 REST 토큰 관리·실시간 웹소켓 클라이언트
 //! - [`symbol`]: 종목코드 정규화·숫자 표기
 //!
 //! 자주 쓰는 항목은 루트에서 다시 내보내므로 `toss_ticker::api_get`처럼 바로 쓸 수 있다.
@@ -11,6 +12,7 @@ pub mod auth;
 pub mod candles;
 pub mod http;
 pub mod hub;
+pub mod kiwoom;
 pub mod strategy;
 pub mod symbol;
 pub mod ws;

@@ -1,0 +1,742 @@
+//! 키움증권 REST API: 토큰 관리([`TokenManager`])와 실시간 웹소켓 클라이언트([`Realtime`])
+//!
+//! 자격증명은 환경변수에서 읽는다 ([`Config::from_env`]):
+//!   - `KIWOOM_APP_KEY` (또는 `KIWOOM_APPKEY`)
+//!   - `KIWOOM_SECRET_KEY` (또는 `KIWOOM_SECRETKEY`)
+//!   - `KIWOOM_MOCK=1`이면 모의투자 서버(`mockapi.kiwoom.com`)
+//!
+//! 실시간 흐름: 접속 → `{"trnm":"LOGIN","token":..}` → 응답 확인 → `REG` 재등록 → 수신.
+//! 서버가 보내는 `PING`은 받은 그대로 돌려보낸다. 연결이 끊기면(오류·close·무수신) 지수 백오프로
+//! 다시 접속하고, 등록해 둔 종목을 모두 다시 `REG`한다 (서버는 끊기면 등록을 잊는다).
+//! 토큰은 만료 [`TOKEN_REFRESH_MARGIN`] 전에 미리 다시 받고, 로그인이 8005(토큰 무효)로 실패하면
+//! 버리고 새로 받는다.
+//!
+//! ```no_run
+//! # async fn demo() -> anyhow::Result<()> {
+//! use toss_ticker::kiwoom::{Config, Event, Realtime, TokenManager};
+//! let _ = rustls::crypto::ring::default_provider().install_default();
+//! let cfg = Config::from_env()?;
+//! let tokens = TokenManager::new(cfg.clone());
+//! let (rt, mut rx) = Realtime::spawn(tokens, cfg.ws_url());
+//! rt.register("1", &["001", "101"], &["0J"]); // 코스피·코스닥 업종지수
+//! while let Some(ev) = rx.recv().await {
+//!     if let Event::Real(r) = ev {
+//!         println!("{} {} {:?}", r.kind, r.item, r.values.get("10"));
+//!     }
+//! }
+//! # Ok(()) }
+//! ```
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::sync::{mpsc, Mutex};
+use tokio::time::{timeout, Instant};
+use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+use crate::auth::unix_now;
+use crate::http::read_body;
+
+pub const REST_BASE: &str = "https://api.kiwoom.com";
+pub const MOCK_REST_BASE: &str = "https://mockapi.kiwoom.com";
+pub const WS_URL: &str = "wss://api.kiwoom.com:10000/api/dostk/websocket";
+pub const MOCK_WS_URL: &str = "wss://mockapi.kiwoom.com:10000/api/dostk/websocket";
+
+/// 만료 이만큼 전에 토큰을 새로 받는다
+pub const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(10 * 60);
+/// 이 시간 동안 아무것도(REAL·PING 포함) 오지 않으면 끊긴 것으로 보고 다시 접속
+const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
+const BACKOFF_MIN: Duration = Duration::from_secs(1);
+const BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// 이만큼 버틴 연결 뒤의 재접속은 백오프를 처음부터
+const STABLE_AFTER: Duration = Duration::from_secs(60);
+/// REG/REMOVE 한 번에 보내는 종목 수
+const ITEMS_PER_REQUEST: usize = 100;
+/// 토큰 무효 (만료·폐기)
+const RC_TOKEN_INVALID: i64 = 8005;
+
+// ───────────────────────── 설정 ─────────────────────────
+
+#[derive(Clone)]
+pub struct Config {
+    pub app_key: String,
+    pub secret_key: String,
+    /// 모의투자 서버 사용
+    pub mock: bool,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config").field("app_key", &"***").field("secret_key", &"***").field("mock", &self.mock).finish()
+    }
+}
+
+impl Config {
+    pub fn from_env() -> Result<Self> {
+        let var = |names: &[&str]| names.iter().find_map(|n| std::env::var(n).ok().filter(|s| !s.trim().is_empty()));
+        let app_key = var(&["KIWOOM_APP_KEY", "KIWOOM_APPKEY"]).context("KIWOOM_APP_KEY 환경변수가 없습니다")?;
+        let secret_key =
+            var(&["KIWOOM_SECRET_KEY", "KIWOOM_SECRETKEY"]).context("KIWOOM_SECRET_KEY 환경변수가 없습니다")?;
+        let mock = var(&["KIWOOM_MOCK"]).is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on"));
+        Ok(Self { app_key: app_key.trim().to_string(), secret_key: secret_key.trim().to_string(), mock })
+    }
+
+    pub fn rest_base(&self) -> &'static str {
+        if self.mock {
+            MOCK_REST_BASE
+        } else {
+            REST_BASE
+        }
+    }
+
+    pub fn ws_url(&self) -> &'static str {
+        if self.mock {
+            MOCK_WS_URL
+        } else {
+            WS_URL
+        }
+    }
+}
+
+// ───────────────────────── 토큰 ─────────────────────────
+
+#[derive(Clone, PartialEq)]
+pub struct Token {
+    pub token: String,
+    /// 만료 시각 (유닉스 초)
+    pub expires_at: u64,
+}
+
+impl std::fmt::Debug for Token {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Token").field("token", &"***").field("expires_at", &self.expires_at).finish()
+    }
+}
+
+/// 키움 응답의 `return_code` (숫자 또는 문자열). 없으면 0(정상)으로 본다
+fn return_code(v: &Value) -> i64 {
+    match &v["return_code"] {
+        Value::Number(n) => n.as_i64().unwrap_or(-1),
+        Value::String(s) => s.trim().parse().unwrap_or(-1),
+        _ => 0,
+    }
+}
+
+fn return_msg(v: &Value) -> &str {
+    v["return_msg"].as_str().unwrap_or("").trim()
+}
+
+/// 1970-01-01부터 지난 날 수 (그레고리력)
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// `expires_dt`(`YYYYMMDDhhmmss`, 한국시간) → 유닉스 초
+pub fn parse_expires_dt(s: &str) -> Option<u64> {
+    let s = s.trim();
+    if s.len() != 14 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| s[r].parse::<i64>().ok();
+    let (y, mo, d, h, mi, se) = (n(0..4)?, n(4..6)?, n(6..8)?, n(8..10)?, n(10..12)?, n(12..14)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 60 {
+        return None;
+    }
+    let kst = days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + se;
+    u64::try_from(kst - 9 * 3600).ok()
+}
+
+/// 토큰 발급 응답 해석
+fn parse_token_response(v: &Value, now: u64) -> Result<Token> {
+    let rc = return_code(v);
+    if rc != 0 {
+        bail!("키움 토큰 발급 실패 ({rc}): {}", return_msg(v));
+    }
+    let token = v["token"].as_str().filter(|t| !t.is_empty()).context("토큰 응답에 token이 없습니다")?;
+    // 만료시각을 못 읽으면 보수적으로 6시간짜리로 본다
+    let expires_at = v["expires_dt"].as_str().and_then(parse_expires_dt).unwrap_or(now + 6 * 3600);
+    Ok(Token { token: token.to_string(), expires_at })
+}
+
+/// 토큰 관리자. 복제해서 여러 작업이 같이 쓴다 (발급은 한 번에 하나만).
+///
+/// [`get`](Self::get)은 만료 [`TOKEN_REFRESH_MARGIN`] 전까지 캐시된 토큰을 주고, 그 뒤엔 새로 받는다.
+#[derive(Clone)]
+pub struct TokenManager {
+    cfg: Config,
+    http: reqwest::Client,
+    cur: Arc<Mutex<Option<Token>>>,
+}
+
+impl TokenManager {
+    pub fn new(cfg: Config) -> Self {
+        let http = reqwest::Client::builder().timeout(Duration::from_secs(15)).build().unwrap_or_default();
+        Self { cfg, http, cur: Arc::new(Mutex::new(None)) }
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
+    /// 유효한 토큰. 필요하면 발급한다
+    pub async fn get(&self) -> Result<Token> {
+        let mut cur = self.cur.lock().await;
+        if let Some(t) = cur.as_ref().filter(|t| fresh(t, unix_now())) {
+            return Ok(t.clone());
+        }
+        let t = self.issue().await?;
+        *cur = Some(t.clone());
+        Ok(t)
+    }
+
+    /// 지금 가진 토큰 (발급하지 않음)
+    pub async fn current(&self) -> Option<Token> {
+        self.cur.lock().await.clone()
+    }
+
+    /// 서버가 무효라고 한 토큰을 버린다. 그사이 다른 작업이 새로 받았으면 그대로 둔다
+    pub async fn invalidate(&self, token: &str) {
+        let mut cur = self.cur.lock().await;
+        if cur.as_ref().is_some_and(|t| t.token == token) {
+            *cur = None;
+        }
+    }
+
+    async fn issue(&self) -> Result<Token> {
+        let resp = self
+            .http
+            .post(format!("{}/oauth2/token", self.cfg.rest_base()))
+            .header("Content-Type", "application/json;charset=UTF-8")
+            .json(&json!({
+                "grant_type": "client_credentials",
+                "appkey": self.cfg.app_key,
+                "secretkey": self.cfg.secret_key,
+            }))
+            .send()
+            .await
+            .context("키움 토큰 요청 실패")?;
+        let status = resp.status();
+        let body = read_body(resp).await;
+        if !status.is_success() {
+            bail!("키움 토큰 발급 실패: {status} {body}");
+        }
+        let v: Value = serde_json::from_str(&body).with_context(|| format!("키움 토큰 응답 파싱 실패: {body}"))?;
+        parse_token_response(&v, unix_now())
+    }
+
+    /// 지금 토큰을 폐기한다 (프로그램 종료 때 등)
+    pub async fn revoke(&self) -> Result<()> {
+        let Some(t) = self.cur.lock().await.take() else { return Ok(()) };
+        let resp = self
+            .http
+            .post(format!("{}/oauth2/revoke", self.cfg.rest_base()))
+            .header("Content-Type", "application/json;charset=UTF-8")
+            .json(&json!({"appkey": self.cfg.app_key, "secretkey": self.cfg.secret_key, "token": t.token}))
+            .send()
+            .await
+            .context("키움 토큰 폐기 요청 실패")?;
+        let status = resp.status();
+        let body = read_body(resp).await;
+        if !status.is_success() {
+            bail!("키움 토큰 폐기 실패: {status} {body}");
+        }
+        let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        match return_code(&v) {
+            0 => Ok(()),
+            rc => bail!("키움 토큰 폐기 실패 ({rc}): {}", return_msg(&v)),
+        }
+    }
+}
+
+fn fresh(t: &Token, now: u64) -> bool {
+    t.expires_at > now + TOKEN_REFRESH_MARGIN.as_secs()
+}
+
+/// 이 토큰을 미리 갱신할 시각까지 남은 시간
+fn until_refresh(t: &Token, now: u64) -> Duration {
+    Duration::from_secs(t.expires_at.saturating_sub(now + TOKEN_REFRESH_MARGIN.as_secs()))
+}
+
+// ───────────────────────── 실시간 ─────────────────────────
+
+/// 실시간 데이터 한 건 (`REAL` 메시지의 `data[]` 한 줄)
+#[derive(Debug, Clone, PartialEq)]
+pub struct RealData {
+    /// 실시간 항목 (`0J` 업종지수, `0B` 주식체결 등)
+    pub kind: String,
+    /// 항목 이름 (`업종지수` 등)
+    pub name: String,
+    /// 종목·업종 코드
+    pub item: String,
+    /// FID → 값 (`"10"`: 현재가 등, 부호 포함 문자열 그대로)
+    pub values: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Event {
+    /// 로그인과 재등록까지 끝남 (재접속 때마다 옴)
+    Connected,
+    /// 연결이 끊김. 알아서 다시 접속한다
+    Disconnected(String),
+    /// 서버가 거절한 요청 등 알려둘 일 (연결은 유지)
+    Notice(String),
+    Real(RealData),
+}
+
+enum Cmd {
+    Register { grp: String, items: Vec<String>, types: Vec<String> },
+    Remove { grp: String, items: Vec<String>, types: Vec<String> },
+    Shutdown,
+}
+
+/// 등록 상태: 그룹 → 실시간 항목 → 종목들. 재접속 때 이걸 다시 보낸다
+type Subs = BTreeMap<String, BTreeMap<String, BTreeSet<String>>>;
+
+fn subs_add(subs: &mut Subs, grp: &str, items: &[String], types: &[String]) {
+    let g = subs.entry(grp.to_string()).or_default();
+    for t in types {
+        g.entry(t.clone()).or_default().extend(items.iter().cloned());
+    }
+}
+
+fn subs_remove(subs: &mut Subs, grp: &str, items: &[String], types: &[String]) {
+    let Some(g) = subs.get_mut(grp) else { return };
+    for t in types {
+        if let Some(set) = g.get_mut(t) {
+            for i in items {
+                set.remove(i);
+            }
+        }
+    }
+    g.retain(|_, set| !set.is_empty());
+    if g.is_empty() {
+        subs.remove(grp);
+    }
+}
+
+/// REG/REMOVE 메시지들 (종목이 많으면 나눠서)
+fn requests(trnm: &str, grp: &str, items: &[String], types: &[String]) -> Vec<String> {
+    items
+        .chunks(ITEMS_PER_REQUEST)
+        .map(|chunk| {
+            let mut m = json!({"trnm": trnm, "grp_no": grp, "data": [{"item": chunk, "type": types}]});
+            if trnm == "REG" {
+                m["refresh"] = json!("1"); // 기존 등록 유지
+            }
+            m.to_string()
+        })
+        .collect()
+}
+
+/// 지금 등록 상태 전체를 다시 등록하는 메시지들
+fn reregister_requests(subs: &Subs) -> Vec<String> {
+    let mut out = Vec::new();
+    for (grp, by_type) in subs {
+        for (t, items) in by_type {
+            let items: Vec<String> = items.iter().cloned().collect();
+            out.extend(requests("REG", grp, &items, std::slice::from_ref(t)));
+        }
+    }
+    out
+}
+
+fn parse_real(v: &Value) -> Vec<RealData> {
+    let Some(rows) = v["data"].as_array() else { return Vec::new() };
+    rows.iter()
+        .map(|r| RealData {
+            kind: r["type"].as_str().unwrap_or("").to_string(),
+            name: r["name"].as_str().unwrap_or("").to_string(),
+            item: r["item"].as_str().unwrap_or("").to_string(),
+            values: r["values"]
+                .as_object()
+                .map(|o| {
+                    o.iter()
+                        .map(|(k, v)| (k.clone(), v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// 실시간 클라이언트 핸들. 등록·해제는 연결이 끊긴 사이에도 받아 두었다가 다시 접속하면 반영된다.
+/// 핸들을 모두 버리면 백그라운드 작업도 끝난다.
+#[derive(Clone)]
+pub struct Realtime {
+    cmd: mpsc::UnboundedSender<Cmd>,
+}
+
+impl Realtime {
+    /// 백그라운드 작업을 띄우고 이벤트 수신기를 돌려준다
+    pub fn spawn(tokens: TokenManager, url: &str) -> (Self, mpsc::UnboundedReceiver<Event>) {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        tokio::spawn(run(tokens, url.to_string(), cmd_rx, ev_tx));
+        (Self { cmd: cmd_tx }, ev_rx)
+    }
+
+    /// 실시간 등록. `grp`는 그룹 번호(4자 이내), `types`는 `0J`·`0B` 같은 실시간 항목
+    pub fn register<S: AsRef<str>, T: AsRef<str>>(&self, grp: &str, items: &[S], types: &[T]) {
+        let _ = self.cmd.send(Cmd::Register { grp: grp.to_string(), items: owned(items), types: owned(types) });
+    }
+
+    pub fn remove<S: AsRef<str>, T: AsRef<str>>(&self, grp: &str, items: &[S], types: &[T]) {
+        let _ = self.cmd.send(Cmd::Remove { grp: grp.to_string(), items: owned(items), types: owned(types) });
+    }
+
+    /// 연결을 닫고 작업을 끝낸다 (토큰 폐기는 [`TokenManager::revoke`])
+    pub fn shutdown(&self) {
+        let _ = self.cmd.send(Cmd::Shutdown);
+    }
+}
+
+fn owned<S: AsRef<str>>(v: &[S]) -> Vec<String> {
+    v.iter().map(|s| s.as_ref().trim().to_string()).filter(|s| !s.is_empty()).collect()
+}
+
+enum End {
+    Shutdown,
+    Dropped(String),
+}
+
+async fn run(
+    tokens: TokenManager,
+    url: String,
+    mut cmd_rx: mpsc::UnboundedReceiver<Cmd>,
+    ev: mpsc::UnboundedSender<Event>,
+) {
+    let mut subs = Subs::new();
+    let mut backoff = BACKOFF_MIN;
+    loop {
+        let started = Instant::now();
+        let reason = match session(&tokens, &url, &mut subs, &mut cmd_rx, &ev).await {
+            Ok(End::Shutdown) => return,
+            Ok(End::Dropped(r)) => r,
+            Err(e) => format!("{e:#}"),
+        };
+        if ev.send(Event::Disconnected(reason)).is_err() {
+            return; // 받는 쪽이 없음
+        }
+        if started.elapsed() >= STABLE_AFTER {
+            backoff = BACKOFF_MIN;
+        }
+        // 기다리는 동안 들어온 등록·해제는 상태에만 반영 (다음 접속 때 한꺼번에 보냄)
+        let wake = Instant::now() + backoff;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(wake) => break,
+                c = cmd_rx.recv() => match c {
+                    None | Some(Cmd::Shutdown) => return,
+                    Some(Cmd::Register { grp, items, types }) => subs_add(&mut subs, &grp, &items, &types),
+                    Some(Cmd::Remove { grp, items, types }) => subs_remove(&mut subs, &grp, &items, &types),
+                },
+            }
+        }
+        backoff = (backoff * 2).min(BACKOFF_MAX);
+    }
+}
+
+async fn session(
+    tokens: &TokenManager,
+    url: &str,
+    subs: &mut Subs,
+    cmd_rx: &mut mpsc::UnboundedReceiver<Cmd>,
+    ev: &mpsc::UnboundedSender<Event>,
+) -> Result<End> {
+    let token = tokens.get().await?;
+    let (mut ws, _) = timeout(CONNECT_TIMEOUT, connect_async(url))
+        .await
+        .map_err(|_| anyhow!("웹소켓 접속 시간 초과"))?
+        .context("웹소켓 접속 실패")?;
+
+    // 로그인
+    ws.send(Message::Text(json!({"trnm": "LOGIN", "token": token.token}).to_string().into())).await?;
+    let deadline = Instant::now() + LOGIN_TIMEOUT;
+    loop {
+        let msg = timeout(deadline.saturating_duration_since(Instant::now()), ws.next())
+            .await
+            .map_err(|_| anyhow!("로그인 응답 시간 초과"))?;
+        let txt = match msg {
+            Some(Ok(Message::Text(t))) => t,
+            Some(Ok(Message::Close(f))) => bail!("로그인 중 연결 닫힘: {f:?}"),
+            Some(Ok(_)) => continue,
+            Some(Err(e)) => return Err(e).context("로그인 중 수신 오류"),
+            None => bail!("로그인 중 연결 끊김"),
+        };
+        let v: Value = serde_json::from_str(txt.as_str()).unwrap_or(Value::Null);
+        match v["trnm"].as_str().unwrap_or("") {
+            "PING" => ws.send(Message::Text(txt)).await?,
+            "LOGIN" => {
+                let rc = return_code(&v);
+                if rc == 0 {
+                    break;
+                }
+                if rc == RC_TOKEN_INVALID {
+                    tokens.invalidate(&token.token).await;
+                }
+                bail!("로그인 실패 ({rc}): {}", return_msg(&v));
+            }
+            _ => {}
+        }
+    }
+
+    // 끊기기 전 등록을 모두 복구
+    for m in reregister_requests(subs) {
+        ws.send(Message::Text(m.into())).await?;
+    }
+    let _ = ev.send(Event::Connected);
+
+    // 토큰 미리 갱신 (갱신은 따로 돌려 수신이 멈추지 않게)
+    let mut refresh_at = Instant::now() + until_refresh(&token, unix_now());
+    let mut refreshing: Option<tokio::task::JoinHandle<Result<Token>>> = None;
+
+    loop {
+        tokio::select! {
+            msg = timeout(IDLE_TIMEOUT, ws.next()) => {
+                let txt = match msg {
+                    Err(_) => return Ok(End::Dropped(format!("{}초 동안 수신 없음", IDLE_TIMEOUT.as_secs()))),
+                    Ok(None) => return Ok(End::Dropped("연결 끊김".into())),
+                    Ok(Some(Err(e))) => return Ok(End::Dropped(format!("수신 오류: {e}"))),
+                    Ok(Some(Ok(Message::Close(f)))) => return Ok(End::Dropped(format!("서버가 연결을 닫음: {f:?}"))),
+                    Ok(Some(Ok(Message::Text(t)))) => t,
+                    Ok(Some(Ok(_))) => continue, // 프로토콜 Ping/Pong은 tungstenite가 처리
+                };
+                let v: Value = match serde_json::from_str(txt.as_str()) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                match v["trnm"].as_str().unwrap_or("") {
+                    "REAL" => {
+                        for r in parse_real(&v) {
+                            if ev.send(Event::Real(r)).is_err() {
+                                let _ = ws.close(None).await;
+                                return Ok(End::Shutdown);
+                            }
+                        }
+                    }
+                    "PING" => ws.send(Message::Text(txt)).await.context("PING 응답 실패")?,
+                    trnm => {
+                        let rc = return_code(&v);
+                        if rc == RC_TOKEN_INVALID {
+                            tokens.invalidate(&token.token).await;
+                            return Ok(End::Dropped(format!("토큰 무효 ({trnm}): {}", return_msg(&v))));
+                        }
+                        if rc != 0 {
+                            let _ = ev.send(Event::Notice(format!("{trnm} 실패 ({rc}): {}", return_msg(&v))));
+                        }
+                    }
+                }
+            }
+            c = cmd_rx.recv() => match c {
+                None | Some(Cmd::Shutdown) => {
+                    let _ = ws.close(None).await;
+                    return Ok(End::Shutdown);
+                }
+                Some(Cmd::Register { grp, items, types }) => {
+                    subs_add(subs, &grp, &items, &types);
+                    for m in requests("REG", &grp, &items, &types) {
+                        ws.send(Message::Text(m.into())).await?;
+                    }
+                }
+                Some(Cmd::Remove { grp, items, types }) => {
+                    subs_remove(subs, &grp, &items, &types);
+                    for m in requests("REMOVE", &grp, &items, &types) {
+                        ws.send(Message::Text(m.into())).await?;
+                    }
+                }
+            },
+            _ = tokio::time::sleep_until(refresh_at), if refreshing.is_none() => {
+                let t = tokens.clone();
+                refreshing = Some(tokio::spawn(async move { t.get().await }));
+            }
+            r = async { refreshing.as_mut().unwrap().await }, if refreshing.is_some() => {
+                refreshing = None;
+                refresh_at = match r {
+                    // 연결은 그대로 두고, 다음 재접속부터 새 토큰을 쓴다
+                    Ok(Ok(t)) => Instant::now() + until_refresh(&t, unix_now()).max(Duration::from_secs(30)),
+                    Ok(Err(e)) => {
+                        let _ = ev.send(Event::Notice(format!("토큰 갱신 실패, 30초 뒤 다시: {e:#}")));
+                        Instant::now() + Duration::from_secs(30)
+                    }
+                    Err(e) => {
+                        let _ = ev.send(Event::Notice(format!("토큰 갱신 작업 실패: {e}")));
+                        Instant::now() + Duration::from_secs(30)
+                    }
+                };
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expires_dt_is_kst() {
+        // 2024-11-07 08:37:13 KST = 2024-11-06 23:37:13 UTC
+        assert_eq!(parse_expires_dt("20241107083713"), Some(1_730_936_233));
+        assert_eq!(parse_expires_dt("19700101090000"), Some(0));
+        assert_eq!(parse_expires_dt("2024110708371"), None);
+        assert_eq!(parse_expires_dt("2024131708371x"), None);
+        assert_eq!(parse_expires_dt("20241307083713"), None);
+    }
+
+    #[test]
+    fn token_response() {
+        let v = json!({"expires_dt": "20241107083713", "token_type": "bearer", "token": "abc", "return_code": 0, "return_msg": "정상"});
+        assert_eq!(parse_token_response(&v, 0).unwrap(), Token { token: "abc".into(), expires_at: 1_730_936_233 });
+        let bad = json!({"return_code": 3, "return_msg": "앱키 오류"});
+        assert!(parse_token_response(&bad, 0).unwrap_err().to_string().contains("앱키 오류"));
+        // 만료시각이 없으면 6시간으로
+        let no_exp = json!({"token": "x", "return_code": "0"});
+        assert_eq!(parse_token_response(&no_exp, 100).unwrap().expires_at, 100 + 6 * 3600);
+    }
+
+    #[test]
+    fn refresh_timing() {
+        let t = Token { token: "x".into(), expires_at: 10_000 };
+        let m = TOKEN_REFRESH_MARGIN.as_secs();
+        assert!(fresh(&t, 10_000 - m - 1));
+        assert!(!fresh(&t, 10_000 - m));
+        assert_eq!(until_refresh(&t, 10_000 - m - 5), Duration::from_secs(5));
+        assert_eq!(until_refresh(&t, 20_000), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn invalidate_only_drops_the_matching_token() {
+        let m = TokenManager::new(Config { app_key: "k".into(), secret_key: "s".into(), mock: true });
+        *m.cur.lock().await = Some(Token { token: "new".into(), expires_at: unix_now() + 3600 });
+        m.invalidate("old").await;
+        assert_eq!(m.get().await.unwrap().token, "new", "다른 작업이 받은 새 토큰은 유지, 네트워크 안 탐");
+        m.invalidate("new").await;
+        assert!(m.current().await.is_none());
+    }
+
+    #[test]
+    fn subscriptions_survive_reconnect() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let mut subs = Subs::new();
+        subs_add(&mut subs, "1", &s(&["001", "101"]), &s(&["0J"]));
+        subs_add(&mut subs, "2", &s(&["005930"]), &s(&["0B", "0D"]));
+        subs_remove(&mut subs, "2", &s(&["005930"]), &s(&["0D"]));
+        let msgs: Vec<Value> = reregister_requests(&subs).iter().map(|m| serde_json::from_str(m).unwrap()).collect();
+        assert_eq!(
+            msgs,
+            vec![
+                json!({"trnm": "REG", "grp_no": "1", "refresh": "1", "data": [{"item": ["001", "101"], "type": ["0J"]}]}),
+                json!({"trnm": "REG", "grp_no": "2", "refresh": "1", "data": [{"item": ["005930"], "type": ["0B"]}]}),
+            ]
+        );
+        subs_remove(&mut subs, "2", &s(&["005930"]), &s(&["0B"]));
+        assert!(!subs.contains_key("2"));
+    }
+
+    #[test]
+    fn large_registrations_are_split() {
+        let items: Vec<String> = (0..250).map(|i| format!("{i:06}")).collect();
+        let msgs = requests("REG", "1", &items, &["0B".to_string()]);
+        assert_eq!(msgs.len(), 3);
+        let rm = requests("REMOVE", "1", &items[..1], &["0B".to_string()]);
+        assert!(!rm[0].contains("refresh"));
+    }
+
+    #[test]
+    fn real_messages() {
+        let v = json!({"trnm": "REAL", "data": [
+            {"type": "0J", "name": "업종지수", "item": "001", "values": {"10": "-2450.12", "11": "-12.30", "20": "101500"}}
+        ]});
+        let r = parse_real(&v);
+        assert_eq!(r.len(), 1);
+        assert_eq!((r[0].kind.as_str(), r[0].item.as_str()), ("0J", "001"));
+        assert_eq!(r[0].values["10"], "-2450.12");
+        assert!(parse_real(&json!({"trnm": "REAL"})).is_empty());
+    }
+
+    /// 가짜 키움 서버: 로그인 확인 → PING 에코 확인 → REG 확인 → REAL 전송 → 첫 연결은 끊음.
+    /// 재접속 때 같은 등록이 다시 오는지 본다.
+    #[tokio::test]
+    async fn reconnects_and_reregisters_against_fake_server() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (seen_tx, mut seen_rx) = mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            for round in 0..2 {
+                let (sock, _) = listener.accept().await.unwrap();
+                let mut ws = accept_async(sock).await.unwrap();
+                let login: Value = serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+                assert_eq!(login, json!({"trnm": "LOGIN", "token": "tok"}));
+                ws.send(Message::Text(json!({"trnm": "LOGIN", "return_code": 0, "return_msg": ""}).to_string().into()))
+                    .await
+                    .unwrap();
+                let ping = json!({"trnm": "PING", "n": round}).to_string();
+                ws.send(Message::Text(ping.clone().into())).await.unwrap();
+                // PING 에코와 REG가 온다 (순서는 상관없음)
+                for _ in 0..2 {
+                    let m = ws.next().await.unwrap().unwrap().to_text().unwrap().to_string();
+                    let v: Value = serde_json::from_str(&m).unwrap();
+                    if v["trnm"] == "PING" {
+                        assert_eq!(m, ping, "PING은 받은 그대로 돌려보낸다");
+                    }
+                    seen_tx.send(v["trnm"].as_str().unwrap().to_string()).unwrap();
+                    if v["trnm"] == "REG" {
+                        seen_tx.send(v["data"][0]["item"].to_string()).unwrap();
+                    }
+                }
+                let real = json!({"trnm": "REAL", "data": [{"type": "0J", "name": "업종지수", "item": "001", "values": {"10": format!("{round}")}}]});
+                ws.send(Message::Text(real.to_string().into())).await.unwrap();
+                if round == 0 {
+                    drop(ws); // 강제로 끊음
+                } else {
+                    let _ = ws.next().await; // 클라이언트가 닫을 때까지
+                }
+            }
+        });
+
+        let m = TokenManager::new(Config { app_key: "k".into(), secret_key: "s".into(), mock: true });
+        *m.cur.lock().await = Some(Token { token: "tok".into(), expires_at: unix_now() + 3600 });
+        let (rt, mut rx) = Realtime::spawn(m, &url);
+        rt.register("1", &["001", "101"], &["0J"]);
+
+        let mut reals = Vec::new();
+        let mut connects = 0;
+        while reals.len() < 2 {
+            match timeout(Duration::from_secs(10), rx.recv()).await.expect("시간 초과").unwrap() {
+                Event::Connected => connects += 1,
+                Event::Real(r) => reals.push(r.values["10"].clone()),
+                Event::Disconnected(_) | Event::Notice(_) => {}
+            }
+        }
+        rt.shutdown();
+        assert_eq!(reals, ["0", "1"]);
+        assert_eq!(connects, 2);
+        let mut seen = Vec::new();
+        while let Ok(s) = seen_rx.try_recv() {
+            seen.push(s);
+        }
+        assert_eq!(seen.iter().filter(|s| *s == "PING").count(), 2);
+        assert_eq!(seen.iter().filter(|s| *s == r#"["001","101"]"#).count(), 2, "재접속 때 다시 등록: {seen:?}");
+    }
+
+    #[test]
+    fn config_debug_hides_secrets() {
+        let c = Config { app_key: "APPKEY123".into(), secret_key: "SECRET456".into(), mock: false };
+        let s = format!("{c:?}");
+        assert!(!s.contains("APPKEY123") && !s.contains("SECRET456"));
+    }
+}
