@@ -53,6 +53,7 @@ pub fn usage(cmd: &str) -> String {
     -d, --hold N       몇 거래일 안에 (기본 1 = 다음 거래일 장 마감까지)
     -n, --days N       과거 몇 거래일의 일봉으로 계산할지 (기본 750 ≈ 3년, 최대 2000)
     -f, --fee PCT      왕복 매매비용(%) (기본 국내 0.23 = 거래세 0.20 + 수수료, 해외 0.2). 0이면 비용 없이
+    --once             한 번만 그리고 끝냄 (toss-ticker는 기본으로 실시간 체결가로 계속 다시 계산)
 
   지금 현재가에 사서 목표 매도가(현재가 × (1+비용) × (1+목표))나 손절가(현재가 × (1+비용) × (1-손절))를
   걸었을 때. 표는 가격 사다리처럼 위에 목표(+), 가운데 현재가, 아래에 손절(-)을 놓습니다:
@@ -63,6 +64,7 @@ pub fn usage(cmd: &str) -> String {
     정규모형   추세 0, 일간 변동성 σ의 랜덤워크가 N일 안에 닿을 확률
   표 오른쪽 막대는 '닿음 전체' 확률(목표 빨강, 손절 파랑, 한 칸 = 100/30%)이고 │ 는 정규모형 확률 위치입니다.
   맨 아래 줄은 N거래일 뒤 종가로 팔면 비용 포함 손실(마이너스 수익률)일 확률입니다.
+    장마감까지 정규장 중에 실시간 체결을 받고 있으면, 남은 장 시간 동안 랜덤워크가 닿을 확률 (toss-ticker)
   고가에 '닿음'은 그 가격에 체결될 수 있었다는 뜻이고, 정확히 고가에 건 지정가는 안 채워질 수도 있습니다.
   과거 분포가 앞으로도 같다는 가정의 참고치입니다.
 
@@ -83,6 +85,8 @@ pub struct Opts {
     /// 손절 폭(%, 양수). 비어 있으면 손절 줄을 안 그림
     pub stops: Vec<f64>,
     pub fee: Option<f64>,
+    /// 한 번만 그리고 끝냄 (toss-ticker는 기본이 실시간 갱신)
+    pub once: bool,
 }
 
 fn pct_arg(s: &str, name: &str) -> Result<f64> {
@@ -121,6 +125,7 @@ pub fn parse_args(args: &[String], cmd: &str) -> Result<Opts> {
         targets: DEFAULT_TARGETS.to_vec(),
         stops: Vec::new(),
         fee: None,
+        once: false,
     };
     let mut stops: Option<Vec<f64>> = None;
     let mut it = args.iter();
@@ -149,6 +154,7 @@ pub fn parse_args(args: &[String], cmd: &str) -> Result<Opts> {
             "-t" | "--target" => o.targets = pct_list(&value(a)?, "--target")?,
             "-s" | "--stop" => stops = Some(pct_list(&value(a)?, "--stop")?),
             "--no-stop" => stops = Some(Vec::new()),
+            "--once" => o.once = true,
             "-f" | "--fee" => o.fee = Some(pct_arg(&value(a)?, "--fee")?),
             s if s.starts_with('-') => bail!("알 수 없는 옵션: {s}\n\n{}", usage(cmd)),
             s => {
@@ -256,6 +262,62 @@ pub fn norm_cdf(z: f64) -> f64 {
     }
 }
 
+// ───────────────────────── 장 시간 ─────────────────────────
+
+/// (년, 월, 일) → 유닉스 일수 (Howard Hinnant의 days_from_civil)
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// 유닉스 일수 → 년
+fn year_of(days: i64) -> i64 {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    yoe + era * 400 + i64::from(mp >= 10)
+}
+
+/// 그 달 n번째 일요일의 유닉스 일수 (1970-01-01은 목요일)
+fn nth_sunday(y: i64, m: i64, n: i64) -> i64 {
+    let first = days_from_civil(y, m, 1);
+    let dow = (first + 4).rem_euclid(7); // 0 = 일요일
+    first + (7 - dow) % 7 + 7 * (n - 1)
+}
+
+/// 미 동부 UTC 오프셋(초): 3월 둘째 일요일 02:00 EST ~ 11월 첫째 일요일 02:00 EDT는 서머타임(-4h)
+fn us_eastern_offset(now: i64) -> i64 {
+    let y = year_of(now.div_euclid(86_400));
+    let start = nth_sunday(y, 3, 2) * 86_400 + 7 * 3600; // 02:00 EST = 07:00 UTC
+    let end = nth_sunday(y, 11, 1) * 86_400 + 6 * 3600; // 02:00 EDT = 06:00 UTC
+    if (start..end).contains(&now) {
+        -4 * 3600
+    } else {
+        -5 * 3600
+    }
+}
+
+/// 정규장 남은 비율 (0, 1]. 장 밖·주말이면 None (휴장일은 모름: 체결이 오는지로 따로 판단)
+/// 국내 09:00~15:30 KST, 미국 09:30~16:00 동부시간
+pub fn session_left(kr: bool, now: i64) -> Option<f64> {
+    let (off, open, close) =
+        if kr { (9 * 3600, 9 * 3600, 15 * 3600 + 1800) } else { (us_eastern_offset(now), 9 * 3600 + 1800, 16 * 3600) };
+    let local = now + off;
+    let dow = (local.div_euclid(86_400) + 4).rem_euclid(7);
+    if dow == 0 || dow == 6 {
+        return None;
+    }
+    let t = local.rem_euclid(86_400);
+    (open..close).contains(&t).then(|| (close - t) as f64 / (close - open) as f64)
+}
+
 // ───────────────────────── 화면 ─────────────────────────
 
 /// 터미널 표시 폭 (한글 등 넓은 글자는 2칸)
@@ -312,6 +374,8 @@ pub fn bar(p: f64, model: f64, color: bool, up: bool) -> String {
 pub struct View {
     pub krw: bool,
     pub color: bool,
+    /// 실시간 장중이면 정규장 남은 비율 → '장마감까지' 열을 보임
+    pub session_left: Option<f64>,
 }
 
 /// cs: 오래된 봉이 먼저인 일봉. 마지막 봉의 종가를 현재가로 본다.
@@ -340,18 +404,21 @@ pub fn render(title: &str, cs: &[Candle], targets: &[f64], stops: &[f64], hold: 
     let recent_from = cs.len().saturating_sub(RECENT + hold);
     let recent_head = format!("최근{RECENT}일");
     let heads = [
-        ("목표·손절", 12),
+        ("수익률", 12),
         ("지정가", 13),
         ("닿음 전체", 11),
         (recent_head.as_str(), 10),
         ("종가", 9),
         ("당일", 9),
         ("정규모형", 10),
+        ("장마감까지", if v.session_left.is_some() { 12 } else { 0 }),
         ("", 2),
     ];
     let mut head = String::new();
     for (i, (name, w)) in heads.iter().enumerate() {
-        head += &if i == 0 { pad(name, *w) } else { lpad(name, *w) };
+        if *w > 0 {
+            head += &if i == 0 { pad(name, *w) } else { lpad(name, *w) };
+        }
     }
     out += &format!("{dim}{}{rst}\n", head.trim_end());
     let row = |t: f64| {
@@ -368,6 +435,10 @@ pub fn render(title: &str, cs: &[Candle], targets: &[f64], stops: &[f64], hold: 
         line += &lpad(&pct_text(if hold == 1 { same_day(cs, m, up).pct() } else { None }), heads[5].1);
         let model = model_touch(sigma, hold, m);
         line += &format!("{dim}{}{rst}", lpad(&format!("{model:.1}%"), heads[6].1));
+        if let Some(left) = v.session_left {
+            let p = model_touch(sigma * left.sqrt(), 1, m);
+            line += &format!("{bold}{}{rst}", lpad(&format!("{p:.1}%"), heads[7].1));
+        }
         line += "  ";
         line += &bar(touch.pct().unwrap_or(0.0), model, v.color, up);
         line + "\n"
@@ -398,12 +469,6 @@ pub fn render(title: &str, cs: &[Candle], targets: &[f64], stops: &[f64], hold: 
         "\n{within} 마감 종가로 팔면 비용 포함 {blue}손실(마이너스 수익률){rst}일 확률: {bold}{}{rst} (최근 {RECENT}거래일 {})\n",
         pct_text(loss(0)),
         pct_text(loss(recent_from))
-    );
-    out += &format!(
-        "{dim}닿음: 과거 어느 날 종가에 샀다면 {within} 고가(손절은 저가)가 지정가에 닿은 비율 (전체 / 최근 {RECENT}거래일)\n\
-         종가: {within} 마감 종가가 목표 이상·손절가 이하 · 당일: 시가에 사서 그날 장중에 닿음 (1거래일일 때만)\n\
-         막대: 닿음 전체 확률 (목표 빨강, 손절 파랑, 끝 ┆ = 100%), │ = 정규모형 확률 · 정규모형: 추세 0 랜덤워크 가정\n\
-         과거 분포가 이어진다는 가정의 참고치입니다. 목표와 손절이 같은 날 모두 닿으면 어느 쪽이 먼저인지는 일봉으로 알 수 없습니다{rst}\n"
     );
     out
 }
@@ -493,6 +558,28 @@ mod tests {
     }
 
     #[test]
+    fn session_clock() {
+        // 2026-12-17(목) 01:00 UTC = 10:00 KST: 국내 장중, 남은 330/390분
+        let t = days_from_civil(2026, 12, 17) * 86_400 + 3600;
+        assert!((session_left(true, t).unwrap() - 330.0 / 390.0).abs() < 1e-9);
+        // 같은 날 07:00 UTC = 16:00 KST: 국내 장 끝
+        assert_eq!(session_left(true, t + 6 * 3600), None);
+        // 12월은 EST(-5h): 15:00 UTC = 10:00 ET, 미국 장중 남은 360/390분
+        let us = days_from_civil(2026, 12, 17) * 86_400 + 15 * 3600;
+        assert!((session_left(false, us).unwrap() - 360.0 / 390.0).abs() < 1e-9);
+        // 7월은 EDT(-4h): 14:00 UTC = 10:00 ET
+        let summer = days_from_civil(2026, 7, 15) * 86_400 + 14 * 3600;
+        assert!((session_left(false, summer).unwrap() - 360.0 / 390.0).abs() < 1e-9);
+        // 2026년 서머타임: 3월 8일 ~ 11월 1일
+        assert_eq!(nth_sunday(2026, 3, 2), days_from_civil(2026, 3, 8));
+        assert_eq!(nth_sunday(2026, 11, 1), days_from_civil(2026, 11, 1));
+        // 토요일은 장 없음 (2026-12-19)
+        assert_eq!(session_left(true, days_from_civil(2026, 12, 19) * 86_400 + 3600), None);
+        assert_eq!(year_of(days_from_civil(2026, 12, 31)), 2026);
+        assert_eq!(year_of(days_from_civil(2027, 1, 1)), 2027);
+    }
+
+    #[test]
     fn bars() {
         let b = bar(50.0, 80.0, false, true);
         assert_eq!(b.chars().filter(|&c| c == '█').count(), 15);
@@ -510,7 +597,8 @@ mod tests {
                 c(base, base * 1.015, base)
             })
             .collect();
-        let out = render("테스트", &cs, &[1.0, 2.0], &[1.0], 1, 0.23, &View { krw: true, color: false });
+        let out =
+            render("테스트", &cs, &[1.0, 2.0], &[1.0], 1, 0.23, &View { krw: true, color: false, session_left: None });
         assert!(!out.contains('\x1b'));
         assert!(out.contains("현재가 1,244"), "{out}");
         assert!(out.contains("+1%") && out.contains("+2%"), "{out}");
@@ -523,8 +611,14 @@ mod tests {
         // 손절가 = 1244 × 1.0023 × 0.99 ≈ 1,234
         assert!(out.contains("1,234"), "{out}");
         assert!(out.contains("손실(마이너스 수익률)일 확률"), "{out}");
-        let no_stop = render("t", &cs, &[1.0], &[], 1, 0.23, &View { krw: true, color: false });
+        assert!(out.contains("수익률") && !out.contains("목표·손절") && !out.contains("닿음:"), "{out}");
+        assert!(!out.contains("장마감까지"), "장중이 아니면 열 숨김: {out}");
+        let live =
+            render("t", &cs, &[1.0], &[1.0], 1, 0.23, &View { krw: true, color: false, session_left: Some(0.5) });
+        assert!(live.contains("장마감까지"), "{live}");
+        let no_stop = render("t", &cs, &[1.0], &[], 1, 0.23, &View { krw: true, color: false, session_left: None });
         assert!(!no_stop.contains("손익분기") && !no_stop.contains("-1%"), "{no_stop}");
-        assert!(render("x", &cs[..5], &[1.0], &[1.0], 1, 0.0, &View { krw: false, color: false }).contains("부족"));
+        assert!(render("x", &cs[..5], &[1.0], &[1.0], 1, 0.0, &View { krw: false, color: false, session_left: None })
+            .contains("부족"));
     }
 }
