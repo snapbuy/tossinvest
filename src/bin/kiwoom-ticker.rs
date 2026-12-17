@@ -49,9 +49,10 @@ fn fnum(s: &str) -> Option<f64> {
     num(s)
 }
 
-/// "093102" → "09:31:02"
+/// "093102" → "09:31:02" (날짜가 붙은 "20261217083615"면 뒤의 시각만)
 fn hms(s: &str) -> String {
     let s = s.trim();
+    let s = if s.len() >= 12 && s.bytes().all(|b| b.is_ascii_digit()) { &s[s.len() - 6..] } else { s };
     if s.len() >= 6 && s.is_char_boundary(6) && s[..6].bytes().all(|b| b.is_ascii_digit()) {
         format!("{}:{}:{}", &s[0..2], &s[2..4], &s[4..6])
     } else {
@@ -189,7 +190,9 @@ impl Book {
         if let Some(s) = v.get("228").and_then(|s| fnum(s)) {
             self.strength = Some(s);
         }
-        if let Some(t) = v.get("20") {
+        // 미국주식(FE)은 51020 현지 체결시간(초 단위)이 따로 온다. 있으면 그걸 쓴다
+        let local = v.get("51020").map(|t| t.trim()).filter(|t| !t.is_empty() && t.bytes().any(|b| b != b'0'));
+        if let Some(t) = local.or(v.get("20").map(String::as_str)) {
             self.trade_time = hms(t);
         }
     }
@@ -1077,5 +1080,16 @@ mod tests {
         );
         b.apply_trade(&fids(&[("10", "+129.52"), ("16", "123.28"), ("17", "123.28"), ("18", "123.28")]));
         assert_eq!((b.open, b.high, b.low), (Some(123.28), Some(129.52), Some(123.28)));
+    }
+
+    #[test]
+    fn us_trade_time_prefers_local_fid() {
+        let mut b = Book::new("NVDA");
+        b.apply_trade(&fids(&[("10", "+128.80"), ("20", "083600"), ("51020", "083615")]));
+        assert_eq!(b.trade_time, "08:36:15");
+        b.apply_trade(&fids(&[("20", "083700"), ("51020", "20261217083742")]));
+        assert_eq!(b.trade_time, "08:37:42");
+        b.apply_trade(&fids(&[("20", "083800"), ("51020", "000000")]));
+        assert_eq!(b.trade_time, "08:38:00");
     }
 }
