@@ -1,4 +1,5 @@
-//! `toss-ticker prob`·`kiwoom-ticker prob` 공용: 지금 현재가에 사면 짧은 기간(기본 1거래일) 안에 비용을 빼고 +N% 수익이 날 확률
+//! `toss-ticker prob`·`kiwoom-ticker prob` 공용: 지금 현재가에 사면 짧은 기간(기본 1거래일) 안에 비용을 빼고 +N% 수익이 날 확률과
+//! -N% 손절가에 닿을 확률
 //!
 //! 일봉(수정주가)의 시가·고가·종가로 목표 수익률마다 과거 비율을 센다.
 //! - 다음 거래일 안에 닿음: 어느 날 종가에 샀다면 이후 h거래일 동안 고가가 목표 매도가 이상이었던 비율
@@ -7,7 +8,9 @@
 //! - 당일: 그날 시가에 샀다면 그날 장중 고가가 목표에 닿은 비율 (밤사이 갭 없이 장중만)
 //! - 정규모형: 로그가격이 추세 0인 브라운 운동이라고 볼 때 h일 안에 목표에 닿을 확률 (반사 원리: 2·(1-Φ(b/σ√h)))
 //!
-//! 목표 매도가 = 매수가 × (1 + 왕복 비용) × (1 + 목표 수익률). 과거 분포가 이어진다는 가정의 참고치이지 예측이 아니다.
+//! 손절은 같은 방식으로 저가가 손절가 이하로 내려간 비율을 센다.
+//!
+//! 목표 매도가 = 매수가 × (1 + 왕복 비용) × (1 + 목표 수익률), 손절가 = 매수가 × (1 + 왕복 비용) × (1 - 손절 폭). 과거 분포가 이어진다는 가정의 참고치이지 예측이 아니다.
 
 use anyhow::{anyhow, bail, Result};
 
@@ -46,22 +49,25 @@ pub fn usage(cmd: &str) -> String {
 
   옵션:
     -t, --target LIST  비용을 뺀 목표 수익률(%), 쉼표로 여러 개 (기본 0.5,1,1.5,2,2.5,3,4,5)
+    -s, --stop LIST    비용 포함 손절 폭(%), 쉼표로 여러 개 (기본 목표와 같음). --no-stop이면 손절 안 보임
     -d, --hold N       몇 거래일 안에 (기본 1 = 다음 거래일 장 마감까지)
     -n, --days N       과거 몇 거래일의 일봉으로 계산할지 (기본 750 ≈ 3년, 최대 2000)
     -f, --fee PCT      왕복 매매비용(%) (기본 국내 0.23 = 거래세 0.20 + 수수료, 해외 0.2). 0이면 비용 없이
 
-  지금 현재가에 사서 목표 매도가(현재가 × (1+비용) × (1+목표))에 지정가 매도를 걸었을 때:
-    닿음       과거 어느 날 종가에 샀다면 이후 N거래일 안에 고가가 목표 매도가에 닿은 비율
+  지금 현재가에 사서 목표 매도가(현재가 × (1+비용) × (1+목표))나 손절가(현재가 × (1+비용) × (1-손절))를
+  걸었을 때. 표는 가격 사다리처럼 위에 목표(+), 가운데 현재가, 아래에 손절(-)을 놓습니다:
+    닿음       과거 어느 날 종가에 샀다면 이후 N거래일 안에 고가(손절은 저가)가 그 가격에 닿은 비율
                (전체 기간 / 최근 60거래일)
-    종가       N거래일 뒤 종가가 목표 매도가 이상이었던 비율 (마감까지 들고 갔을 때)
+    종가       N거래일 뒤 종가가 목표 이상(손절은 손절가 이하)이었던 비율 (마감까지 들고 갔을 때)
     당일       그날 시가에 샀다면 그날 장중에 닿은 비율 (밤사이 갭 없이 장중만)
     정규모형   추세 0, 일간 변동성 σ의 랜덤워크가 N일 안에 닿을 확률
-  표 오른쪽 막대는 '닿음 전체' 확률(█, 한 칸 = 100/30%)이고 │ 는 정규모형 확률 위치입니다.
+  표 오른쪽 막대는 '닿음 전체' 확률(목표 빨강, 손절 파랑, 한 칸 = 100/30%)이고 │ 는 정규모형 확률 위치입니다.
+  맨 아래 줄은 N거래일 뒤 종가로 팔면 비용 포함 손실(마이너스 수익률)일 확률입니다.
   고가에 '닿음'은 그 가격에 체결될 수 있었다는 뜻이고, 정확히 고가에 건 지정가는 안 채워질 수도 있습니다.
   과거 분포가 앞으로도 같다는 가정의 참고치입니다.
 
   예: {cmd} 005930
-      {cmd} NVDA -t 1,2,3 -d 5
+      {cmd} NVDA -t 1,2,3 -s 1,2 -d 5
       {cmd} 005930 000660 --fee 0"
     )
 }
@@ -74,6 +80,8 @@ pub struct Opts {
     pub days: usize,
     pub hold: usize,
     pub targets: Vec<f64>,
+    /// 손절 폭(%, 양수). 비어 있으면 손절 줄을 안 그림
+    pub stops: Vec<f64>,
     pub fee: Option<f64>,
 }
 
@@ -85,9 +93,36 @@ fn pct_arg(s: &str, name: &str) -> Result<f64> {
     Ok(x)
 }
 
+/// "1,2%,0.5" → [0.5, 1, 2] (0보다 큰 %만, 중복 제거, 오름차순)
+fn pct_list(s: &str, name: &str) -> Result<Vec<f64>> {
+    let mut v = Vec::new();
+    for p in s.split(',').filter(|p| !p.trim().is_empty()) {
+        let x = pct_arg(p, name)?;
+        if x <= 0.0 {
+            bail!("{name}는 0보다 커야 합니다: {s}");
+        }
+        if !v.contains(&x) {
+            v.push(x);
+        }
+    }
+    if v.is_empty() {
+        bail!("{name} 값이 비었습니다");
+    }
+    v.sort_by(f64::total_cmp);
+    Ok(v)
+}
+
 /// 종목은 대문자로만 바꿔 모은다 (정규화·검증은 부르는 쪽에서)
 pub fn parse_args(args: &[String], cmd: &str) -> Result<Opts> {
-    let mut o = Opts { symbols: Vec::new(), days: DEFAULT_DAYS, hold: 1, targets: DEFAULT_TARGETS.to_vec(), fee: None };
+    let mut o = Opts {
+        symbols: Vec::new(),
+        days: DEFAULT_DAYS,
+        hold: 1,
+        targets: DEFAULT_TARGETS.to_vec(),
+        stops: Vec::new(),
+        fee: None,
+    };
+    let mut stops: Option<Vec<f64>> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value =
@@ -111,24 +146,9 @@ pub fn parse_args(args: &[String], cmd: &str) -> Result<Opts> {
                 }
                 o.hold = h;
             }
-            "-t" | "--target" => {
-                let s = value(a)?;
-                let mut ts = Vec::new();
-                for p in s.split(',').filter(|p| !p.trim().is_empty()) {
-                    let t = pct_arg(p, "--target")?;
-                    if t <= 0.0 {
-                        bail!("--target은 0보다 커야 합니다: {s}");
-                    }
-                    if !ts.contains(&t) {
-                        ts.push(t);
-                    }
-                }
-                if ts.is_empty() {
-                    bail!("--target 값이 비었습니다");
-                }
-                ts.sort_by(f64::total_cmp);
-                o.targets = ts;
-            }
+            "-t" | "--target" => o.targets = pct_list(&value(a)?, "--target")?,
+            "-s" | "--stop" => stops = Some(pct_list(&value(a)?, "--stop")?),
+            "--no-stop" => stops = Some(Vec::new()),
             "-f" | "--fee" => o.fee = Some(pct_arg(&value(a)?, "--fee")?),
             s if s.starts_with('-') => bail!("알 수 없는 옵션: {s}\n\n{}", usage(cmd)),
             s => {
@@ -141,6 +161,7 @@ pub fn parse_args(args: &[String], cmd: &str) -> Result<Opts> {
             }
         }
     }
+    o.stops = stops.unwrap_or_else(|| o.targets.clone());
     if o.symbols.is_empty() {
         bail!("종목이 필요합니다\n\n{}", usage(cmd));
     }
@@ -160,7 +181,7 @@ pub fn daily_sigma(cs: &[Candle]) -> Option<f64> {
     Some((l.iter().map(|x| (x - mu).powi(2)).sum::<f64>() / (n - 1.0)).sqrt())
 }
 
-/// 목표 매도가 배수: (1+비용)(1+목표)
+/// 목표 매도가(손절가) 배수: (1+비용)(1+목표). 손절은 목표에 음수(-2 = -2%)
 pub fn multiple(target_pct: f64, fee_pct: f64) -> f64 {
     (1.0 + fee_pct / 100.0) * (1.0 + target_pct / 100.0)
 }
@@ -178,9 +199,9 @@ impl Count {
     }
 }
 
-/// 종가에 사서 h거래일 안에 고가가 m배에 닿은 횟수, h거래일 뒤 종가가 m배 이상인 횟수.
-/// 매수일이 `from` 이후인 것만 (최근 구간용)
-pub fn after_close(cs: &[Candle], h: usize, m: f64, from: usize) -> (Count, Count) {
+/// 종가에 사서 h거래일 안에 m배에 닿은 횟수(목표 up: 고가 ≥, 손절: 저가 ≤)와
+/// h거래일 뒤 종가가 m배 이상(손절: 이하)인 횟수. 매수일이 `from` 이후인 것만 (최근 구간용)
+pub fn after_close(cs: &[Candle], h: usize, m: f64, up: bool, from: usize) -> (Count, Count) {
     let (mut touch, mut close) = (Count::default(), Count::default());
     for i in from..cs.len().saturating_sub(h) {
         let base = cs[i].c;
@@ -188,28 +209,34 @@ pub fn after_close(cs: &[Candle], h: usize, m: f64, from: usize) -> (Count, Coun
             continue;
         }
         let goal = base * m;
-        let high = cs[i + 1..=i + h].iter().map(|c| c.h).fold(f64::MIN, f64::max);
+        let path = &cs[i + 1..=i + h];
+        let touched = if up {
+            path.iter().map(|c| c.h).fold(f64::MIN, f64::max) >= goal
+        } else {
+            path.iter().map(|c| c.l).fold(f64::MAX, f64::min) <= goal
+        };
+        let end = cs[i + h].c;
         touch.n += 1;
         close.n += 1;
-        touch.hit += (high >= goal) as usize;
-        close.hit += (cs[i + h].c >= goal) as usize;
+        touch.hit += touched as usize;
+        close.hit += (if up { end >= goal } else { end <= goal }) as usize;
     }
     (touch, close)
 }
 
-/// 시가에 사서 그날 장중 고가가 m배에 닿은 횟수
-pub fn same_day(cs: &[Candle], m: f64) -> Count {
+/// 시가에 사서 그날 장중 m배에 닿은 횟수 (up: 고가 ≥, 손절: 저가 ≤)
+pub fn same_day(cs: &[Candle], m: f64, up: bool) -> Count {
     let mut k = Count::default();
     for c in cs.iter().filter(|c| c.o > 0.0) {
         k.n += 1;
-        k.hit += (c.h >= c.o * m) as usize;
+        k.hit += (if up { c.h >= c.o * m } else { c.l <= c.o * m }) as usize;
     }
     k
 }
 
-/// 추세 0 랜덤워크가 h일 안에 로그거리 ln(m)에 닿을 확률(%) (반사 원리)
+/// 추세 0 랜덤워크가 h일 안에 로그거리 |ln(m)|에 닿을 확률(%) (반사 원리, 위아래 대칭)
 pub fn model_touch(sigma: f64, h: usize, m: f64) -> f64 {
-    let b = m.ln();
+    let b = m.ln().abs();
     if sigma <= 0.0 {
         return if b <= 0.0 { 100.0 } else { 0.0 };
     }
@@ -259,9 +286,13 @@ fn pct_text(p: Option<f64>) -> String {
 }
 
 /// 확률 막대: p%를 BAR_W칸에 1/8칸 단위로, 정규모형 위치에 │
-pub fn bar(p: f64, model: f64, color: bool) -> String {
+pub fn bar(p: f64, model: f64, color: bool, up: bool) -> String {
     const BLOCKS: [char; 9] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
-    let (red, dim, rst) = if color { ("\x1b[31m", "\x1b[2m", "\x1b[0m") } else { ("", "", "") };
+    let (red, dim, rst) = match (color, up) {
+        (false, _) => ("", "", ""),
+        (true, true) => ("\x1b[31m", "\x1b[2m", "\x1b[0m"),
+        (true, false) => ("\x1b[34m", "\x1b[2m", "\x1b[0m"),
+    };
     let eighths = (p.clamp(0.0, 100.0) / 100.0 * (BAR_W * 8) as f64).round() as usize;
     let mark = ((model.clamp(0.0, 100.0) / 100.0 * BAR_W as f64).round() as usize).min(BAR_W - 1);
     let mut out = String::new();
@@ -283,9 +314,11 @@ pub struct View {
     pub color: bool,
 }
 
-/// cs: 오래된 봉이 먼저인 일봉. 마지막 봉의 종가를 현재가로 본다
-pub fn render(title: &str, cs: &[Candle], targets: &[f64], hold: usize, fee: f64, v: &View) -> String {
-    let (dim, bold, rst) = if v.color { ("\x1b[2m", "\x1b[1m", "\x1b[0m") } else { ("", "", "") };
+/// cs: 오래된 봉이 먼저인 일봉. 마지막 봉의 종가를 현재가로 본다.
+/// 위에 목표(큰 것부터), 가운데 현재가, 아래에 손절(작은 것부터) — 가격 사다리 모양
+pub fn render(title: &str, cs: &[Candle], targets: &[f64], stops: &[f64], hold: usize, fee: f64, v: &View) -> String {
+    let (red, blue, dim, bold, rst) =
+        if v.color { ("\x1b[31m", "\x1b[34m", "\x1b[2m", "\x1b[1m", "\x1b[0m") } else { ("", "", "", "", "") };
     let mut out = format!("{bold}{title}{rst}\n");
     let Some(sigma) = daily_sigma(cs).filter(|_| cs.len() > hold + MIN_WINDOWS) else {
         out += "확률을 계산할 일봉이 부족합니다 (상장 직후이거나 거래가 없음)\n";
@@ -305,11 +338,12 @@ pub fn render(title: &str, cs: &[Candle], targets: &[f64], hold: usize, fee: f64
     );
 
     let recent_from = cs.len().saturating_sub(RECENT + hold);
+    let recent_head = format!("최근{RECENT}일");
     let heads = [
-        ("목표(비용 뺀)", 14),
-        ("매도 지정가", 13),
+        ("목표·손절", 12),
+        ("지정가", 13),
         ("닿음 전체", 11),
-        (&*format!("최근{RECENT}일"), 10),
+        (recent_head.as_str(), 10),
         ("종가", 9),
         ("당일", 9),
         ("정규모형", 10),
@@ -320,27 +354,56 @@ pub fn render(title: &str, cs: &[Candle], targets: &[f64], hold: usize, fee: f64
         head += &if i == 0 { pad(name, *w) } else { lpad(name, *w) };
     }
     out += &format!("{dim}{}{rst}\n", head.trim_end());
-    for &t in targets {
+    let row = |t: f64| {
+        let up = t > 0.0;
+        let col = if up { red } else { blue };
         let m = multiple(t, fee);
-        let (touch, close) = after_close(cs, hold, m, 0);
-        let (touch_recent, _) = after_close(cs, hold, m, recent_from);
-        let mut line = pad(&format!("+{t}%"), heads[0].1);
+        let (touch, close) = after_close(cs, hold, m, up, 0);
+        let (touch_recent, _) = after_close(cs, hold, m, up, recent_from);
+        let mut line = format!("{col}{}{rst}", pad(&format!("{t:+}%"), heads[0].1));
         line += &lpad(&price_text(price * m, v.krw), heads[1].1);
         line += &format!("{bold}{}{rst}", lpad(&pct_text(touch.pct()), heads[2].1));
         line += &format!("{bold}{}{rst}", lpad(&pct_text(touch_recent.pct()), heads[3].1));
         line += &lpad(&pct_text(close.pct()), heads[4].1);
-        line += &lpad(&pct_text(if hold == 1 { same_day(cs, m).pct() } else { None }), heads[5].1);
+        line += &lpad(&pct_text(if hold == 1 { same_day(cs, m, up).pct() } else { None }), heads[5].1);
         let model = model_touch(sigma, hold, m);
         line += &format!("{dim}{}{rst}", lpad(&format!("{model:.1}%"), heads[6].1));
         line += "  ";
-        line += &bar(touch.pct().unwrap_or(0.0), model, v.color);
-        out += &line;
-        out.push('\n');
+        line += &bar(touch.pct().unwrap_or(0.0), model, v.color, up);
+        line + "\n"
+    };
+    for &t in targets.iter().rev() {
+        out += &row(t);
     }
+    if !stops.is_empty() {
+        let mid = format!(
+            " 현재가 {} · 손익분기 {} ",
+            price_text(price, v.krw),
+            price_text(price * multiple(0.0, fee), v.krw)
+        );
+        let total: usize = heads.iter().map(|h| h.1).sum::<usize>() + BAR_W + 1;
+        let side = total.saturating_sub(disp_w(&mid)) / 2;
+        out += &format!("{dim}{}{mid}{}{rst}\n", "─".repeat(side), "─".repeat(side));
+        for &t in stops {
+            out += &row(-t);
+        }
+    }
+    // h거래일 뒤 종가로 팔면 비용 포함 손실일 비율 = 1 - (종가 ≥ 손익분기)
+    let be = multiple(0.0, fee);
+    let loss = |from: usize| {
+        let (_, k) = after_close(cs, hold, be, true, from);
+        (k.n >= MIN_WINDOWS).then(|| (k.n - k.hit) as f64 / k.n as f64 * 100.0)
+    };
     out += &format!(
-        "{dim}닿음: 과거 어느 날 종가에 샀다면 {within} 고가가 매도 지정가에 닿은 비율 (전체 / 최근 {RECENT}거래일)\n\
-         종가: {within} 마감 종가가 매도 지정가 이상 · 당일: 시가에 사서 그날 장중에 닿음 (1거래일일 때만)\n\
-         막대: 닿음 전체 확률 (끝 ┆ = 100%), │ = 정규모형 확률 · 정규모형: 추세 0 랜덤워크 가정 · 과거 분포가 이어진다는 가정의 참고치입니다{rst}\n"
+        "\n{within} 마감 종가로 팔면 비용 포함 {blue}손실(마이너스 수익률){rst}일 확률: {bold}{}{rst} (최근 {RECENT}거래일 {})\n",
+        pct_text(loss(0)),
+        pct_text(loss(recent_from))
+    );
+    out += &format!(
+        "{dim}닿음: 과거 어느 날 종가에 샀다면 {within} 고가(손절은 저가)가 지정가에 닿은 비율 (전체 / 최근 {RECENT}거래일)\n\
+         종가: {within} 마감 종가가 목표 이상·손절가 이하 · 당일: 시가에 사서 그날 장중에 닿음 (1거래일일 때만)\n\
+         막대: 닿음 전체 확률 (목표 빨강, 손절 파랑, 끝 ┆ = 100%), │ = 정규모형 확률 · 정규모형: 추세 0 랜덤워크 가정\n\
+         과거 분포가 이어진다는 가정의 참고치입니다. 목표와 손절이 같은 날 모두 닿으면 어느 쪽이 먼저인지는 일봉으로 알 수 없습니다{rst}\n"
     );
     out
 }
@@ -369,7 +432,12 @@ mod tests {
         assert_eq!(o.symbols, vec!["005930", "NVDA"]);
         assert!(usage("kiwoom-ticker prob").contains("kiwoom-ticker prob 005930"));
         assert_eq!(o.targets, vec![1.0, 2.0]);
+        assert_eq!(o.stops, vec![1.0, 2.0], "손절 기본은 목표와 같음");
         assert_eq!((o.hold, o.days, o.fee), (3, 1500, Some(0.3)));
+        let o = parse_args_t(&args("005930 -s 3,1 -t 2")).unwrap();
+        assert_eq!((o.targets.clone(), o.stops.clone()), (vec![2.0], vec![1.0, 3.0]));
+        assert!(parse_args_t(&args("005930 --no-stop")).unwrap().stops.is_empty());
+        assert!(parse_args_t(&args("005930 -s 0")).is_err());
         let o = parse_args_t(&args("005930")).unwrap();
         assert_eq!((o.hold, o.days, o.targets.clone(), o.fee), (1, 750, DEFAULT_TARGETS.to_vec(), None));
         assert!(parse_args_t(&args("-t 1")).is_err(), "종목 없으면 에러");
@@ -392,17 +460,23 @@ mod tests {
         // 종가 100.5에 사면 다음날 고가 101 (+0.5%만), 종가 99
         // 종가 99에 사면 다음날 고가 102 (+3%), 종가 101.5
         let cs = vec![c(100.0, 100.0, 100.0), c(100.0, 101.5, 100.5), c(100.5, 101.0, 99.0), c(99.0, 102.0, 101.5)];
-        let (t, cl) = after_close(&cs, 1, 1.01, 0);
+        let (t, cl) = after_close(&cs, 1, 1.01, true, 0);
         assert_eq!((t.hit, t.n), (2, 3));
         assert_eq!((cl.hit, cl.n), (1, 3));
-        let (t, _) = after_close(&cs, 2, 1.01, 0);
+        let (t, _) = after_close(&cs, 2, 1.01, true, 0);
         assert_eq!((t.hit, t.n), (2, 2));
-        let (t, _) = after_close(&cs, 1, 1.01, 2);
+        let (t, _) = after_close(&cs, 1, 1.01, true, 2);
         assert_eq!((t.hit, t.n), (1, 1));
         // 당일: 시가 대비 고가 +1% 이상은 1번째(+1.5%)와 3번째(+3.03%)
-        let k = same_day(&cs, 1.01);
+        let k = same_day(&cs, 1.01, true);
         assert_eq!((k.hit, k.n), (2, 4));
         assert_eq!(k.pct(), None, "표본이 적으면 표시 안 함");
+        // 손절 -1%: 저가는 min(시가, 종가) → 100.5에 산 다음날 저가 99 (99.5 이하) 한 번,
+        // 종가 기준도 그 한 번
+        let (t, cl) = after_close(&cs, 1, 0.99, false, 0);
+        assert_eq!((t.hit, cl.hit, t.n), (1, 1, 3));
+        // 당일 시가 대비 -1%: 시가 100.5 → 저가 99 한 번
+        assert_eq!(same_day(&cs, 0.99, false).hit, 1);
     }
 
     #[test]
@@ -414,16 +488,18 @@ mod tests {
         assert!(model_touch(0.02, 1, 1.02) < model_touch(0.02, 1, 1.01));
         assert!(model_touch(0.02, 1, 1.02) < model_touch(0.02, 5, 1.02));
         assert_eq!(model_touch(0.0, 1, 1.01), 0.0);
+        // 위아래 대칭
+        assert!((model_touch(0.02, 1, 1.0 / 1.02) - model_touch(0.02, 1, 1.02)).abs() < 1e-9);
     }
 
     #[test]
     fn bars() {
-        let b = bar(50.0, 80.0, false);
+        let b = bar(50.0, 80.0, false, true);
         assert_eq!(b.chars().filter(|&c| c == '█').count(), 15);
         assert_eq!(b.chars().position(|c| c == '│'), Some(24));
         assert!(b.ends_with('┆'));
-        assert_eq!(bar(100.0, 100.0, false).chars().filter(|&c| c == '█').count(), BAR_W);
-        assert_eq!(bar(0.0, 0.0, false).chars().next(), Some('│'));
+        assert_eq!(bar(100.0, 100.0, false, true).chars().filter(|&c| c == '█').count(), BAR_W);
+        assert_eq!(bar(0.0, 0.0, false, false).chars().next(), Some('│'));
     }
 
     #[test]
@@ -434,13 +510,21 @@ mod tests {
                 c(base, base * 1.015, base)
             })
             .collect();
-        let out = render("테스트", &cs, &[1.0, 2.0], 1, 0.23, &View { krw: true, color: false });
+        let out = render("테스트", &cs, &[1.0, 2.0], &[1.0], 1, 0.23, &View { krw: true, color: false });
         assert!(!out.contains('\x1b'));
         assert!(out.contains("현재가 1,244"), "{out}");
         assert!(out.contains("+1%") && out.contains("+2%"), "{out}");
         // 매도 지정가 = 1244 × 1.0023 × 1.01 ≈ 1,259
         assert!(out.contains("1,259"), "{out}");
         assert!(out.contains("│") && out.contains("┆"), "{out}");
-        assert!(render("x", &cs[..5], &[1.0], 1, 0.0, &View { krw: false, color: false }).contains("부족"));
+        // 사다리: +2% 줄이 +1% 위, 그 아래 현재가 구분선, 그 아래 -1%
+        let at = |s: &str| out.find(s).unwrap_or_else(|| panic!("{s} 없음: {out}"));
+        assert!(at("+2%") < at("+1%") && at("+1%") < at("손익분기") && at("손익분기") < at("-1%"), "{out}");
+        // 손절가 = 1244 × 1.0023 × 0.99 ≈ 1,234
+        assert!(out.contains("1,234"), "{out}");
+        assert!(out.contains("손실(마이너스 수익률)일 확률"), "{out}");
+        let no_stop = render("t", &cs, &[1.0], &[], 1, 0.23, &View { krw: true, color: false });
+        assert!(!no_stop.contains("손익분기") && !no_stop.contains("-1%"), "{no_stop}");
+        assert!(render("x", &cs[..5], &[1.0], &[1.0], 1, 0.0, &View { krw: false, color: false }).contains("부족"));
     }
 }

@@ -834,7 +834,7 @@ async fn run_prob(o: prob::Opts) -> Result<()> {
         if i > 0 {
             println!();
         }
-        print!("{}", prob::render(&title, &cs, &o.targets, o.hold, fee, &prob::View { krw, color }));
+        print!("{}", prob::render(&title, &cs, &o.targets, &o.stops, o.hold, fee, &prob::View { krw, color }));
     }
     let _ = tokens.revoke().await;
     result
