@@ -460,7 +460,9 @@ pub fn render(title: &str, cs: &[Candle], targets: &[f64], stops: &[f64], hold: 
         );
         let total: usize = heads.iter().map(|h| h.1).sum::<usize>() + BAR_W + 1;
         let side = total.saturating_sub(disp_w(&mid)) / 2;
-        out += &format!("{dim}{}{mid}{}{rst}\n", "─".repeat(side), "─".repeat(side));
+        // 가운데 현재가·손익분기는 빨간 볼드, 양옆 선은 흐리게
+        let line = "─".repeat(side);
+        out += &format!("{dim}{line}{rst}{bold}{red}{mid}{rst}{dim}{line}{rst}\n");
         for &t in stops {
             out += &row(-t);
         }
