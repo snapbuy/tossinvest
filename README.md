@@ -52,6 +52,20 @@ toss-ticker --rank KR gainers          # 시장 순위
 
 각 모드의 옵션은 `--help`로 볼 수 있습니다.
 
+## kiwoom-ticker (키움 실시간 호가)
+
+키움증권 REST API 웹소켓으로 10호가 잔량·직전대비, 총잔량, 현재가·체결량·체결강도를 실시간으로 봅니다.
+
+```bash
+export KIWOOM_APP_KEY=... KIWOOM_SECRET_KEY=...
+export KIWOOM_MOCK=1                     # 모의투자 키면 (mockapi.kiwoom.com)
+cargo run --release --bin kiwoom-ticker -- 005930 000660    # 생략하면 005930
+kiwoom-ticker 005930 -n 5                # 5호가까지만
+kiwoom-ticker 005930_NX                  # 넥스트레이드 (_AL은 통합)
+```
+
+연결이 끊기면 알아서 다시 접속하고 등록을 복구합니다. 종료(Ctrl-C) 때 토큰을 폐기합니다.
+
 ## toss-order (실제 주문)
 
 ```bash

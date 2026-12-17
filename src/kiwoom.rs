@@ -236,6 +236,40 @@ impl TokenManager {
         parse_token_response(&v, unix_now())
     }
 
+    /// REST TR 한 번 호출 (`api-id` 헤더 + JSON 본문). `return_code`가 0이 아니면 오류.
+    /// 토큰 무효(8005)면 토큰을 버리고 한 번 더 시도한다
+    pub async fn request(&self, api_id: &str, path: &str, body: &Value) -> Result<Value> {
+        for attempt in 0..2 {
+            let t = self.get().await?;
+            let resp = self
+                .http
+                .post(format!("{}{path}", self.cfg.rest_base()))
+                .header("Content-Type", "application/json;charset=UTF-8")
+                .header("authorization", format!("Bearer {}", t.token))
+                .header("api-id", api_id)
+                .json(body)
+                .send()
+                .await
+                .with_context(|| format!("키움 {api_id} 요청 실패"))?;
+            let status = resp.status();
+            let text = read_body(resp).await;
+            let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            let rc = return_code(&v);
+            if rc == RC_TOKEN_INVALID && attempt == 0 {
+                self.invalidate(&t.token).await;
+                continue;
+            }
+            if !status.is_success() || v.is_null() {
+                bail!("키움 {api_id} 실패: {status} {text}");
+            }
+            if rc != 0 {
+                bail!("키움 {api_id} 실패 ({rc}): {}", return_msg(&v));
+            }
+            return Ok(v);
+        }
+        bail!("키움 {api_id} 실패: 토큰 재발급 후에도 무효")
+    }
+
     /// 지금 토큰을 폐기한다 (프로그램 종료 때 등)
     pub async fn revoke(&self) -> Result<()> {
         let Some(t) = self.cur.lock().await.take() else { return Ok(()) };
