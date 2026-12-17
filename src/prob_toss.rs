@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use crate::{chart::term_size, quotes::fit_screen};
 use anyhow::{anyhow, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -163,7 +164,9 @@ pub async fn run(o: prob::Opts, mut auth: TokenCache) -> Result<()> {
     resync.tick().await;
     let mut ping = interval(Duration::from_secs(PING_SECS));
     ping.tick().await;
-    let mut tick_sec = interval(Duration::from_secs(1)); // '장마감까지'는 시간이 흐르면 바뀜
+    let mut tick_sec = interval(Duration::from_secs(1)); // 제목 시각·'장마감까지'는 시간이 흐르면 바뀜
+                                                         // 터미널 크기는 stty를 띄워 읽으므로 1초마다만 확인. 바뀌면 한 번 지우고 다시 그림
+    let mut size = term_size();
     print!("\x1b[?25l\x1b[2J"); // 커서 숨김 (종료 시 main에서 복구)
 
     loop {
@@ -192,15 +195,23 @@ pub async fn run(o: prob::Opts, mut auth: TokenCache) -> Result<()> {
                     if status != "실시간" && !status.starts_with("실시간 연결됨") {
                         s += &format!("\n{d}{status}{r}");
                     }
-                    // 지우고 다시 그리면 깜빡이므로 덮어쓰고 줄 끝만 지운다
-                    let body = s.replace('\n', "\x1b[K\n");
+                    // 덮어쓰기로 다시 그리되, 터미널보다 넓거나 긴 줄은 잘라 자동 줄바꿈·스크롤이 없게 한다.
+                    // 동기화 출력(?2026)을 지원하는 터미널은 한 프레임을 다 받은 뒤 한 번에 그림 (모르면 무시)
+                    let body = fit_screen(&s, size.0, size.1);
                     let mut out = std::io::stdout().lock();
-                    let _ = write!(out, "\x1b[H{body}\x1b[K\x1b[J");
+                    let _ = write!(out, "\x1b[?2026h\x1b[H{body}\x1b[J\x1b[?2026l");
                     let _ = out.flush();
                     dirty = false;
                 }
             }
-            _ = tick_sec.tick() => dirty = true,
+            _ = tick_sec.tick() => {
+                let new = term_size();
+                if new != size {
+                    size = new;
+                    print!("\x1b[2J");
+                }
+                dirty = true;
+            }
             _ = resync.tick() => {
                 for it in items.iter_mut() {
                     match toss_ticker::candles::fetch_daily(&http, &mut auth, &it.sym, o.days).await {
