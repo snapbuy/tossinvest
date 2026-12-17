@@ -39,7 +39,7 @@ npm ci
 ## toss-ticker
 
 ```bash
-toss-ticker 005930 AAPL                # 실시간 시세·호가 (생략하면 관심종목)
+toss-ticker 005930 AAPL                # 실시간 호가 상자, kiwoom-ticker와 같은 양식 (생략하면 관심종목)
 toss-ticker watch add 005930 TSLA      # 관심종목 추가 / watch rm, list, clear
 toss-ticker watch                      # 관심종목 실시간 표 (EPS·PER 포함, 네이버 증권 기준)
 toss-ticker watch kr                   # 위와 같음 (저장해 둔 관심종목)
