@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use tokio::time::interval;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use toss_ticker::{
+    book_box::now_hms,
     candles::{num, Candle},
     hub::Ws,
     is_kr, normalize_code,
@@ -77,6 +78,7 @@ fn now_unix() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
+/// live: 실시간 화면(제목에 지금 시각, 장중이면 '장마감까지' 열)
 fn screen(items: &[Item], o: &prob::Opts, color: bool, live: bool) -> String {
     let mut out = String::new();
     for (i, it) in items.iter().enumerate() {
@@ -85,10 +87,8 @@ fn screen(items: &[Item], o: &prob::Opts, color: bool, live: bool) -> String {
         }
         let fresh = it.last_trade.as_ref().is_some_and(|(_, at)| at.elapsed() < LIVE_STALE);
         let session_left = if live && fresh { prob::session_left(it.krw, now_unix()) } else { None };
-        let mut title = it.title.clone();
-        if let Some((ts, _)) = &it.last_trade {
-            title += &format!(" · 실시간 {}", ts.get(11..19).unwrap_or(ts));
-        }
+        // 실시간 화면이면 ticker 머리글처럼 지금 시각(KST)만
+        let title = if live { format!("{} · {}", it.title, now_hms()) } else { it.title.clone() };
         out += &prob::render(
             &title,
             &it.cs,
@@ -187,9 +187,11 @@ pub async fn run(o: prob::Opts, mut auth: TokenCache) -> Result<()> {
         tokio::select! {
             _ = frame.tick() => {
                 if dirty {
-                    let mut s = screen(&items, &o, color, ws.is_some());
-                    let live = items.iter().any(|i| i.last_trade.is_some());
-                    s += &format!("\n{d}{} {status} · REST 재동기화 {RESYNC_SECS}초 · Ctrl+C 종료{r}", if live { "●" } else { "○" });
+                    let mut s = screen(&items, &o, color, true);
+                    // 정상일 때는 아무것도 안 붙이고, 연결 중·오류일 때만 한 줄
+                    if status != "실시간" && !status.starts_with("실시간 연결됨") {
+                        s += &format!("\n{d}{status}{r}");
+                    }
                     // 지우고 다시 그리면 깜빡이므로 덮어쓰고 줄 끝만 지운다
                     let body = s.replace('\n', "\x1b[K\n");
                     let mut out = std::io::stdout().lock();

@@ -63,7 +63,7 @@ pub fn usage(cmd: &str) -> String {
     당일       그날 시가에 샀다면 그날 장중에 닿은 비율 (밤사이 갭 없이 장중만)
     정규모형   추세 0, 일간 변동성 σ의 랜덤워크가 N일 안에 닿을 확률
   표 오른쪽 막대는 '닿음 전체' 확률(목표 빨강, 손절 파랑, 한 칸 = 100/30%)이고 │ 는 정규모형 확률 위치입니다.
-  맨 아래 줄은 N거래일 뒤 종가로 팔면 비용 포함 손실(마이너스 수익률)일 확률입니다.
+  맨 아래 '손실 확률'은 N거래일 뒤 종가로 팔면 비용 포함 손실(마이너스 수익률)일 확률입니다.
     장마감까지 정규장 중에 실시간 체결을 받고 있으면, 남은 장 시간 동안 랜덤워크가 닿을 확률 (toss-ticker)
   고가에 '닿음'은 그 가격에 체결될 수 있었다는 뜻이고, 정확히 고가에 건 지정가는 안 채워질 수도 있습니다.
   과거 분포가 앞으로도 같다는 가정의 참고치입니다.
@@ -391,7 +391,6 @@ pub fn render(title: &str, cs: &[Candle], targets: &[f64], stops: &[f64], hold: 
     let day = |c: &Candle| c.ts.get(..10).unwrap_or(&c.ts).to_string();
     let last = cs.last().expect("위에서 길이 확인");
     let price = last.c;
-    let within = if hold == 1 { "다음 거래일 안에".to_string() } else { format!("{hold}거래일 안에") };
     out += &format!(
         "현재가 {}  왕복 비용 {fee}%  ·  {} ~ {} 일봉 {}개, 일간 변동성 {:.2}%\n\n",
         price_text(price, v.krw),
@@ -466,7 +465,7 @@ pub fn render(title: &str, cs: &[Candle], targets: &[f64], stops: &[f64], hold: 
         (k.n >= MIN_WINDOWS).then(|| (k.n - k.hit) as f64 / k.n as f64 * 100.0)
     };
     out += &format!(
-        "\n{within} 마감 종가로 팔면 비용 포함 {blue}손실(마이너스 수익률){rst}일 확률: {bold}{}{rst} (최근 {RECENT}거래일 {})\n",
+        "\n{blue}손실{rst} 확률: {bold}{}{rst} (최근 {RECENT}거래일 {})\n",
         pct_text(loss(0)),
         pct_text(loss(recent_from))
     );
@@ -610,7 +609,7 @@ mod tests {
         assert!(at("+2%") < at("+1%") && at("+1%") < at("손익분기") && at("손익분기") < at("-1%"), "{out}");
         // 손절가 = 1244 × 1.0023 × 0.99 ≈ 1,234
         assert!(out.contains("1,234"), "{out}");
-        assert!(out.contains("손실(마이너스 수익률)일 확률"), "{out}");
+        assert!(out.contains("\n손실 확률: "), "{out}");
         assert!(out.contains("수익률") && !out.contains("목표·손절") && !out.contains("닿음:"), "{out}");
         assert!(!out.contains("장마감까지"), "장중이 아니면 열 숨김: {out}");
         let live =
