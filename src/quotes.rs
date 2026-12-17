@@ -1,9 +1,9 @@
 //! 지수·선물 시세 상자 (`toss-ticker sml kr|us`에서 종목 표 옆에 표시)
 //!
 //! 토스증권 Open API에는 지수·선물 시세가 없어서 네이버 금융의 공개 시세를 쓴다.
-//!   kr: 코스피200 최근월 연결 선물 (거래소 사정으로 지연 시세)·코스피200 지수
+//!   kr: 코스피200 최근월 연결 선물 (거래소 사정으로 지연 시세)·코스피·코스피200·코스닥 지수
 //!   us: 나스닥100 E-mini 연결 선물(CME, 10분 지연)·나스닥 종합·S&P 500 지수
-//!   공통: 원/달러 환율 (토스 Open API `GET /api/v1/exchange-rate`, 1분마다 갱신되는 참고용 환율)
+//!   us 아래: 원/달러 환율 (토스 Open API `GET /api/v1/exchange-rate`, 1분마다 갱신되는 참고용 환율)
 //! 상자마다 체결 시각(KST)과 지연 여부를 함께 적는다.
 
 use std::time::Duration;
@@ -40,8 +40,20 @@ pub const KR: &[Item] = &[
         note: Some("지연 시세"),
     },
     Item {
+        title: "코스피 지수",
+        url: "https://polling.finance.naver.com/api/realtime/domestic/index/KOSPI",
+        unit: "",
+        note: None,
+    },
+    Item {
         title: "코스피200 지수",
         url: "https://polling.finance.naver.com/api/realtime/domestic/index/KPI200",
+        unit: "",
+        note: None,
+    },
+    Item {
+        title: "코스닥 지수",
+        url: "https://polling.finance.naver.com/api/realtime/domestic/index/KOSDAQ",
         unit: "",
         note: None,
     },
@@ -557,15 +569,21 @@ mod tests {
         assert!(bx.iter().any(|l| l.contains("742.55") && l.contains("▼17.65 -2.32%")));
         assert!(bx.iter().any(|l| l.contains("09:14:09") && l.contains("지연 시세")));
         assert!(bx.iter().any(|l| l.contains("20,711계약")));
-        // 코스피200 지수 상자 (선물 아래)
+        // 코스피·코스피200 지수 상자 (선물 아래)
         let kpi = serde_json::json!({"datas":[{
             "stockExchangeType":{"delayTime":0},"closePriceRaw":"771.85","compareToPreviousClosePriceRaw":"5.98",
             "fluctuationsRatioRaw":"0.78","openPriceRaw":"744.82","highPriceRaw":"778.68","lowPriceRaw":"741.70",
             "accumulatedTradingVolume":"91,831천주","marketStatus":"CLOSE","localTradedAt":"2026-12-16T16:15:00+09:00"
         }]});
-        let k = board(KR, vec![sample(), kpi]).render(false);
+        let kospi = serde_json::json!({"datas":[{
+            "stockExchangeType":{"delayTime":0},"closePriceRaw":"5139.90","compareToPreviousClosePriceRaw":"100.21",
+            "fluctuationsRatioRaw":"1.99","openPriceRaw":"5192.30","highPriceRaw":"5192.30","lowPriceRaw":"5103.24",
+            "accumulatedTradingVolume":"103,639천주","marketStatus":"OPEN","localTradedAt":"2026-12-17T11:36:27+09:00"
+        }]});
+        let k = board(KR, vec![sample(), kospi, kpi]).render(false);
         let pos = |t: &str| k.iter().position(|l| l.contains(t)).unwrap();
-        assert!(pos("코스피200 선물") < pos("코스피200 지수"));
+        assert!(pos("코스피200 선물") < pos("코스피 지수") && pos("코스피 지수") < pos("코스피200 지수"));
+        assert!(k.iter().any(|l| l.contains("5139.90") && l.contains("▲100.21 +1.99%")));
         assert!(k.iter().any(|l| l.contains("771.85") && l.contains("▲5.98 +0.78%")));
         assert!(k.iter().any(|l| l.contains("91,831천주")));
         let w = vis_w(&bx[0]);
@@ -597,7 +615,7 @@ mod tests {
             let bx = b.render(color);
             let w = vis_w(&bx[0]);
             assert!(bx.iter().all(|l| vis_w(l) == w), "{bx:#?}");
-            assert_eq!(bx.iter().filter(|l| l.contains('┌')).count(), 3);
+            assert_eq!(bx.iter().filter(|l| l.contains('┌')).count(), KR.len() + 1);
         }
         let t = b.render(false).join("\n");
         assert!(t.contains("원/달러 환율") && t.contains("1350.20원") && t.contains("▼ 하락"), "{t}");

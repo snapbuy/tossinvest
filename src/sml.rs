@@ -61,10 +61,11 @@ pub const USAGE: &str = "\
     선:  E(R) = rf + β × (Rm − rf)
     점:  각 종목의 (베타, 같은 기간 실현수익률). 선보다 위면 알파 +, 아래면 알파 −
   종목을 생략하면 관심종목(toss-ticker watch)을 씁니다. 국내·해외가 섞이면 시장별로 따로 그립니다.
-    kr   국내 SML만 (관심종목의 국내 종목). 종목 표 옆에 코스피200 선물·코스피200 지수 시세 상자를 붙입니다
+    kr   국내 SML만 (관심종목의 국내 종목). 종목 표 옆에 코스피200 선물·코스피·
+         코스피200·코스닥 지수 시세 상자를 붙입니다
     us   해외 SML만 (toss-ticker watch us 목록, 기본 미국 시가총액 상위 20). 종목 표 옆에 나스닥100 선물·
          나스닥 종합·S&P 500 지수 시세 상자를 붙입니다
-         kr·us 모두 맨 아래에 토스 원/달러 환율 상자(매매기준율·매수 환율, 1분마다 갱신)를 붙입니다
+         us는 맨 아래에 토스 원/달러 환율 상자(매매기준율·매수 환율, 1분마다 갱신)도 붙입니다
 
   옵션:
     -n, --days N       분석 기간(거래일, 기본 250 ≈ 1년, 30~1000)
@@ -724,17 +725,19 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
 
     // sml kr|us: 표 옆 지수·선물 시세 상자 (네이버 공개 시세, 토스 API에는 지수·선물이 없음)
     let mut board = o.list.map(|m| {
-        let items = match m {
-            watch::Market::Kr => quotes::KR,
-            watch::Market::Us => quotes::US,
+        let board = match m {
+            watch::Market::Kr => quotes::Board::new(quotes::KR),
+            watch::Market::Us => quotes::Board::new(quotes::US).with_fx(), // 환율 상자는 해외만
         };
-        (m, quotes::Board::new(items).with_fx())
+        (m, board)
     });
     let quote_http = if board.is_some() { Some(quotes::client()?) } else { None };
     let mut fx_at = Instant::now();
     if let (Some(h), Some((_, b))) = (&quote_http, board.as_mut()) {
         b.refresh(h).await;
-        b.set_fx(fetch_fx(&http, &mut auth).await);
+        if b.fx.is_some() {
+            b.set_fx(fetch_fx(&http, &mut auth).await);
+        }
     }
 
     let mut groups = load_all(&http, &mut auth, &specs, o.window(), tty).await?;
@@ -835,7 +838,7 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
             _ = quote_tick.tick(), if quote_http.is_some() => {
                 if let (Some(h), Some((_, b))) = (&quote_http, board.as_mut()) {
                     dirty |= b.refresh(h).await;
-                    if fx_at.elapsed() >= Duration::from_secs(quotes::FX_POLL_SECS) {
+                    if b.fx.is_some() && fx_at.elapsed() >= Duration::from_secs(quotes::FX_POLL_SECS) {
                         fx_at = Instant::now();
                         dirty |= b.set_fx(fetch_fx(&http, &mut auth).await);
                     }
