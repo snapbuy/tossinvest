@@ -284,19 +284,35 @@ impl TokenManager {
     /// REST TR 한 번 호출 (`api-id` 헤더 + JSON 본문). `return_code`가 0이 아니면 오류.
     /// 토큰 무효(8005)면 토큰을 버리고 한 번 더 시도한다
     pub async fn request(&self, api_id: &str, path: &str, body: &Value) -> Result<Value> {
+        Ok(self.request_page(api_id, path, body, None).await?.0)
+    }
+
+    /// 연속조회: `next`가 있으면 `cont-yn: Y`·`next-key`를 붙여 다음 페이지를 받는다.
+    /// 응답 헤더가 `cont-yn: Y`면 다음 페이지 키를 함께 돌려준다
+    pub async fn request_page(
+        &self,
+        api_id: &str,
+        path: &str,
+        body: &Value,
+        next: Option<&str>,
+    ) -> Result<(Value, Option<String>)> {
         for attempt in 0..2 {
             let t = self.get().await?;
-            let resp = self
+            let mut req = self
                 .http
                 .post(format!("{}{path}", self.cfg.rest_base()))
                 .header("Content-Type", "application/json;charset=UTF-8")
                 .header("authorization", format!("Bearer {}", t.token))
-                .header("api-id", api_id)
-                .json(body)
-                .send()
-                .await
-                .with_context(|| format!("키움 {api_id} 요청 실패"))?;
+                .header("api-id", api_id);
+            if let Some(k) = next {
+                req = req.header("cont-yn", "Y").header("next-key", k);
+            }
+            let resp = req.json(body).send().await.with_context(|| format!("키움 {api_id} 요청 실패"))?;
             let status = resp.status();
+            let header =
+                |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::trim).map(String::from);
+            let more = header("cont-yn").is_some_and(|v| v.eq_ignore_ascii_case("Y"));
+            let next_key = header("next-key").filter(|k| more && !k.is_empty());
             let text = read_body(resp).await;
             let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
             let rc = return_code(&v);
@@ -310,7 +326,7 @@ impl TokenManager {
             if rc != 0 {
                 bail!("키움 {api_id} 실패 ({rc}): {}", return_msg(&v));
             }
-            return Ok(v);
+            return Ok((v, next_key));
         }
         bail!("키움 {api_id} 실패: 토큰 재발급 후에도 무효")
     }

@@ -64,6 +64,7 @@ cargo run --release --bin kiwoom-ticker -- 005930 000660    # 생략하면 00593
 kiwoom-ticker 005930 -n 5                # 5호가까지만
 kiwoom-ticker 005930_NX                  # 넥스트레이드 (_AL은 통합)
 kiwoom-ticker NVDA NY:IBM                # 미국주식 (거래소 자동, ND:/NY:/NA:로 지정 가능)
+kiwoom-ticker prob 005930 NVDA -t 1,2     # 키움 일봉으로 1거래일 안에 +1%·+2% 수익 낼 확률 (toss-ticker prob와 같은 표)
 ```
 
 연결이 끊기면 알아서 다시 접속하고 등록을 복구합니다. 종료(Ctrl-C) 때 토큰을 폐기합니다.

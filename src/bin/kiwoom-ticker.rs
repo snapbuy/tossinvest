@@ -13,6 +13,9 @@
 //! 동안에도 화면이 비지 않게 한다. 연결이 끊기면 알아서 다시 접속하고 등록을 복구한다 (`kiwoom.rs`).
 //! 코드 뒤에 `_NX`(넥스트레이드)·`_AL`(통합)을 붙이면 그 시장 호가를 본다.
 //!
+//! `kiwoom-ticker prob 005930`: 키움 일봉(`ka10081`, 미국 `usa06012`)으로 지금 사면 1거래일 안에
+//! 비용 빼고 +N% 수익 낼 과거 확률을 표와 막대로 보인다 (계산·화면은 `toss_ticker::prob`, toss-ticker prob와 같음).
+//!
 //! 미국주식은 `/api/us/websocket`에 `FE`(체결)·`FT`(10호가)를 등록한다. 시작할 때 `usa20101`(10호가)을
 //! 나스닥 → 뉴욕 → 아멕스 순서로 물어 거래소를 찾고, 그 응답으로 종목명·현재가·호가를 먼저 채운다.
 
@@ -24,7 +27,9 @@ use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use toss_ticker::book_box::{self, draw, now_hms, term_size, BoxView, BOLD, DIM, RST};
+use toss_ticker::candles::Candle;
 use toss_ticker::kiwoom::{us_item, Config, Event, Realtime, TokenManager};
+use toss_ticker::prob;
 
 const FRAME_MS: u64 = 250; // 호가가 몰려도 화면은 초당 4번까지만
 const MAX_DEPTH: usize = 10;
@@ -333,6 +338,8 @@ const HELP: &str = "\
 키움 실시간 호가 뷰어
 
 사용법: kiwoom-ticker [종목...] [-n 호가수]
+       kiwoom-ticker prob <종목...> [-t 목표%,...] [-d 거래일] [-n 일봉 수] [-f 비용%]
+         지금 사면 N거래일 안에 비용 빼고 +목표% 수익 낼 과거 확률 (키움 일봉, 자세히는 prob --help)
 
   종목       국내: 6자리 코드 (예: 005930). _NX(넥스트레이드)·_AL(통합)을 붙일 수 있음
              미국: 티커 (예: NVDA, BRK.B). 거래소는 자동으로 찾고, ND:/NY:/NA:로 정할 수도 있음
@@ -655,10 +662,196 @@ async fn run(opts: Opts) -> Result<()> {
     result
 }
 
+// ───────────────────────── prob (수익 확률) ─────────────────────────
+
+const PROB_CMD: &str = "kiwoom-ticker prob";
+/// 일봉 연속조회 최대 페이지 (무한 반복 방지)
+const MAX_PAGES: usize = 20;
+
+fn parse_prob_args(args: &[String]) -> Result<prob::Opts> {
+    let o = prob::parse_args(args, PROB_CMD)?;
+    for c in &o.symbols {
+        if !is_kr_code(c) && split_us(c).is_none() {
+            bail!("종목은 국내 6자리 코드(뒤에 _NX/_AL 가능) 또는 미국 티커(앞에 ND:/NY:/NA: 가능): {c}");
+        }
+    }
+    Ok(o)
+}
+
+/// 유닉스 일수 → (년, 월, 일) (그레고리력, Howard Hinnant의 civil_from_days)
+fn civil(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + (m <= 2) as i64, m, d)
+}
+
+/// 한국 시간 기준 오늘에서 back일 전 날짜 "YYYYMMDD"
+fn kst_ymd(back: i64) -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let (y, m, d) = civil((secs + 9 * 3600).div_euclid(86_400) - back);
+    format!("{y:04}{m:02}{d:02}")
+}
+
+/// 키움 일봉 목록 (`ka10081`의 stk_dt_pole_chart_qry, `usa06012`의 result_list) → 봉 (응답 순서 그대로).
+/// 가격 앞의 +/- 부호는 등락 표시라 떼어 낸다
+fn kiwoom_candles(rows: &Value) -> Vec<Candle> {
+    let f = |r: &Value, k: &str| r[k].as_str().and_then(num).map(f64::abs).filter(|v| *v > 0.0);
+    rows.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let dt = r["dt"].as_str()?.trim();
+            if dt.len() != 8 {
+                return None;
+            }
+            let c = f(r, "cur_prc")?;
+            Some(Candle {
+                ts: format!("{}-{}-{}", &dt[0..4], &dt[4..6], &dt[6..8]),
+                o: f(r, "open_pric").unwrap_or(c),
+                h: f(r, "high_pric").unwrap_or(c),
+                l: f(r, "low_pric").unwrap_or(c),
+                c,
+                v: 0.0,
+            })
+        })
+        .collect()
+}
+
+/// 받은 페이지들 → 날짜 순(오래된 것 먼저), 날짜 중복 제거, 최근 count개
+fn tidy_candles(mut cs: Vec<Candle>, count: usize) -> Vec<Candle> {
+    cs.sort_by(|a, b| a.ts.cmp(&b.ts));
+    cs.dedup_by(|a, b| a.ts == b.ts);
+    let n = cs.len();
+    cs.drain(..n.saturating_sub(count));
+    cs
+}
+
+/// 초당 한도(1700)에 걸리면 1·2·3초 쉬며 다시
+async fn request_page_retry(
+    tokens: &TokenManager,
+    api_id: &str,
+    path: &str,
+    body: &Value,
+    next: Option<&str>,
+) -> Result<(Value, Option<String>)> {
+    let mut r = tokens.request_page(api_id, path, body, next).await;
+    for wait in [1, 2, 3] {
+        match &r {
+            Err(e) if is_rate_limited(&format!("{e:#}")) => {
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+                r = tokens.request_page(api_id, path, body, next).await;
+            }
+            _ => break,
+        }
+    }
+    r
+}
+
+/// 연속조회로 일봉을 count개 이상 모을 때까지 받는다
+async fn fetch_pages(
+    tokens: &TokenManager,
+    api_id: &str,
+    path: &str,
+    body: &Value,
+    list: &str,
+    count: usize,
+) -> Result<Vec<Candle>> {
+    let mut out = Vec::new();
+    let mut next: Option<String> = None;
+    for _ in 0..MAX_PAGES {
+        let (v, more) = request_page_retry(tokens, api_id, path, body, next.as_deref()).await?;
+        let page = kiwoom_candles(&v[list]);
+        let empty = page.is_empty();
+        out.extend(page);
+        tokio::time::sleep(REST_GAP).await;
+        if empty || out.len() >= count || more.is_none() {
+            break;
+        }
+        next = more;
+    }
+    Ok(tidy_candles(out, count))
+}
+
+/// 종목 하나의 이름과 일봉. 미국주식은 거래소를 모르면 나스닥 → 뉴욕 → 아멕스 순서로 찾는다
+async fn fetch_prob_data(tokens: &TokenManager, arg: &str, count: usize) -> Result<(String, Vec<Candle>)> {
+    if is_kr_code(arg) {
+        let name = match tokens.request("ka10001", "/api/dostk/stkinfo", &json!({ "stk_cd": arg })).await {
+            Ok(v) => v["stk_nm"].as_str().unwrap_or("").trim().to_string(),
+            Err(_) => String::new(),
+        };
+        tokio::time::sleep(REST_GAP).await;
+        let body = json!({ "stk_cd": arg, "base_dt": kst_ymd(0), "upd_stkpc_tp": "1" });
+        let cs = fetch_pages(tokens, "ka10081", "/api/dostk/chart", &body, "stk_dt_pole_chart_qry", count).await?;
+        return Ok((name, cs));
+    }
+    let (fixed, sym) = split_us(arg).ok_or_else(|| anyhow::anyhow!("미국 티커가 아님: {arg}"))?;
+    // 거래일 count개 ≈ 달력일 count × 7/5, 휴장일 여유를 더 둔다
+    let start = kst_ymd((count as i64 * 7 / 5) + 20);
+    let mut why = Vec::new();
+    for x in fixed.map_or(US_EXCHANGES.to_vec(), |x| vec![x]) {
+        let body = json!({ "stex_tp": x, "stk_cd": sym, "strt_dt": start, "upd_stkpc_tp": "1", "exrt_appl_tp": "0" });
+        match fetch_pages(tokens, "usa06012", "/api/us/chart", &body, "result_list", count).await {
+            Ok(cs) if !cs.is_empty() => return Ok((format!("{x}:{sym}"), cs)),
+            Ok(_) => why.push(format!("{x} 없음")),
+            Err(e) => {
+                let msg = format!("{e:#}");
+                why.push(if is_no_symbol(&msg) { format!("{x} 없음") } else { format!("{x} {}", short_err(&msg)) });
+            }
+        }
+    }
+    bail!("{sym} 미국 일봉 조회 실패: {}", why.join(", "))
+}
+
+async fn run_prob(o: prob::Opts) -> Result<()> {
+    let cfg = Config::from_env()?;
+    let tokens = TokenManager::start(cfg).await?;
+    let server = if tokens.config().mock { "모의투자" } else { "실전" };
+    let color = std::io::IsTerminal::is_terminal(&std::io::stdout()) && std::env::var_os("NO_COLOR").is_none();
+    let mut result = Ok(());
+    for (i, arg) in o.symbols.iter().enumerate() {
+        let krw = is_kr_code(arg);
+        let fee = o.fee.unwrap_or(prob::default_fee(krw));
+        let (name, cs) = match fetch_prob_data(&tokens, arg, o.days).await {
+            Ok(r) => r,
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        };
+        let within = format!("{}거래일", o.hold);
+        let label = if name.is_empty() || name.contains(':') { name.clone() } else { format!("{name} ") };
+        let title = if name.contains(':') {
+            format!("{label} · 지금 사면 {within} 안에 수익 낼 확률 (키움 {server})")
+        } else {
+            format!("{label}{arg} · 지금 사면 {within} 안에 수익 낼 확률 (키움 {server})")
+        };
+        if i > 0 {
+            println!();
+        }
+        print!("{}", prob::render(&title, &cs, &o.targets, o.hold, fee, &prob::View { krw, color }));
+    }
+    let _ = tokens.revoke().await;
+    result
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let Some(opts) = parse_args(std::env::args().skip(1))? else {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("prob") {
+        let opts = parse_prob_args(&args[1..])?;
+        return tokio::select! {
+            r = run_prob(opts) => r,
+            _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
+        };
+    }
+    let Some(opts) = parse_args(args)? else {
         println!("{HELP}");
         return Ok(());
     };
@@ -781,6 +974,37 @@ mod tests {
         assert!(all.contains("+0.14"), "{all}");
         // 현재가 호가는 반전 표시
         assert!(lines.iter().any(|l| l.contains(&format!("{}{BOLD}", book_box::REV))));
+    }
+
+    #[test]
+    fn prob_args_and_dates() {
+        let o = parse_prob_args(&["005930,nvda".into(), "-t".into(), "1,2".into()]).unwrap();
+        assert_eq!(o.symbols, ["005930", "NVDA"]);
+        assert_eq!(o.targets, [1.0, 2.0]);
+        assert!(parse_prob_args(&["12345".into()]).is_err());
+        assert_eq!(civil(0), (1970, 1, 1));
+        assert_eq!(civil(20_804), (2026, 12, 17));
+        assert_eq!(civil(11_016), (2000, 2, 29));
+        assert_eq!(kst_ymd(0).len(), 8);
+    }
+
+    #[test]
+    fn kiwoom_daily_rows() {
+        let kr = json!([
+            {"cur_prc": "+70100", "dt": "20250908", "open_pric": "+69800", "high_pric": "+70500", "low_pric": "-69600"},
+            {"cur_prc": "69500", "dt": "20250905", "open_pric": "70300", "high_pric": "70400", "low_pric": "69500"},
+            {"cur_prc": "", "dt": "20250904"}
+        ]);
+        let cs = kiwoom_candles(&kr);
+        assert_eq!(cs.len(), 2);
+        assert_eq!(cs[0].ts, "2025-09-08");
+        assert_eq!((cs[0].o, cs[0].h, cs[0].l, cs[0].c), (69800.0, 70500.0, 69600.0, 70100.0));
+        let us = json!([{"cur_prc": "201.3612", "dt": "20260624", "open_pric": "200.0400", "high_pric": "202.5", "low_pric": "199.1"}]);
+        let mut all = kiwoom_candles(&us);
+        all.extend(cs);
+        all.push(all[1].clone());
+        let t = tidy_candles(all, 2);
+        assert_eq!(t.iter().map(|c| c.ts.as_str()).collect::<Vec<_>>(), ["2025-09-08", "2026-06-24"]);
     }
 
     #[test]

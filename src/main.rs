@@ -31,7 +31,7 @@
 mod chart;
 mod fundamentals;
 mod histo;
-mod prob;
+mod prob_toss;
 mod quotes;
 mod rank;
 mod sml;
@@ -459,11 +459,11 @@ async fn main() -> Result<()> {
     }
 
     if matches!(args.first().map(String::as_str), Some("prob" | "--prob")) {
-        let opts = prob::parse_args(&args[1..])?;
+        let opts = prob_toss::parse_args(&args[1..])?;
         let (client_id, client_secret) = load_credentials()?;
         let auth = TokenCache::new(client_id, client_secret);
         return tokio::select! {
-            r = prob::run(opts, auth) => r,
+            r = prob_toss::run(opts, auth) => r,
             _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
         };
     }

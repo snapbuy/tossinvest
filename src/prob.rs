@@ -1,4 +1,4 @@
-//! `toss-ticker prob`: 지금 현재가에 사면 짧은 기간(기본 1거래일) 안에 비용을 빼고 +N% 수익이 날 확률
+//! `toss-ticker prob`·`kiwoom-ticker prob` 공용: 지금 현재가에 사면 짧은 기간(기본 1거래일) 안에 비용을 빼고 +N% 수익이 날 확률
 //!
 //! 일봉(수정주가)의 시가·고가·종가로 목표 수익률마다 과거 비율을 센다.
 //! - 다음 거래일 안에 닿음: 어느 날 종가에 샀다면 이후 h거래일 동안 고가가 목표 매도가 이상이었던 비율
@@ -9,12 +9,9 @@
 //!
 //! 목표 매도가 = 매수가 × (1 + 왕복 비용) × (1 + 목표 수익률). 과거 분포가 이어진다는 가정의 참고치이지 예측이 아니다.
 
-use std::{io::IsTerminal, time::Duration};
-
 use anyhow::{anyhow, bail, Result};
-use toss_ticker::{candles::Candle, is_kr, normalize_code, with_commas, TokenCache};
 
-use crate::{histo::norm_cdf, watch};
+use crate::{candles::Candle, with_commas};
 
 const DEFAULT_DAYS: usize = 750;
 const MAX_DAYS: usize = 2000;
@@ -30,8 +27,20 @@ const MIN_WINDOWS: usize = 20;
 const FEE_KR: f64 = 0.23;
 const FEE_US: f64 = 0.2;
 
-pub const USAGE: &str = "\
-사용법: toss-ticker prob <종목...> [옵션]
+/// 국내(원화)·해외 기본 왕복 비용(%)
+pub fn default_fee(krw: bool) -> f64 {
+    if krw {
+        FEE_KR
+    } else {
+        FEE_US
+    }
+}
+
+/// 도움말 (cmd: "toss-ticker prob" 등)
+pub fn usage(cmd: &str) -> String {
+    format!(
+        "\
+사용법: {cmd} <종목...> [옵션]
 
   종목      국내 6자리 코드(005930) 또는 해외 티커(NVDA). 여러 개면 차례로 계산
 
@@ -51,9 +60,11 @@ pub const USAGE: &str = "\
   고가에 '닿음'은 그 가격에 체결될 수 있었다는 뜻이고, 정확히 고가에 건 지정가는 안 채워질 수도 있습니다.
   과거 분포가 앞으로도 같다는 가정의 참고치입니다.
 
-  예: toss-ticker prob 005930
-      toss-ticker prob NVDA -t 1,2,3 -d 5
-      toss-ticker prob 005930 000660 --fee 0";
+  예: {cmd} 005930
+      {cmd} NVDA -t 1,2,3 -d 5
+      {cmd} 005930 000660 --fee 0"
+    )
+}
 
 // ───────────────────────── 옵션 ─────────────────────────
 
@@ -74,14 +85,16 @@ fn pct_arg(s: &str, name: &str) -> Result<f64> {
     Ok(x)
 }
 
-pub fn parse_args(args: &[String]) -> Result<Opts> {
+/// 종목은 대문자로만 바꿔 모은다 (정규화·검증은 부르는 쪽에서)
+pub fn parse_args(args: &[String], cmd: &str) -> Result<Opts> {
     let mut o = Opts { symbols: Vec::new(), days: DEFAULT_DAYS, hold: 1, targets: DEFAULT_TARGETS.to_vec(), fee: None };
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        let mut value = |name: &str| it.next().cloned().ok_or_else(|| anyhow!("{name} 값이 필요합니다\n\n{USAGE}"));
+        let mut value =
+            |name: &str| it.next().cloned().ok_or_else(|| anyhow!("{name} 값이 필요합니다\n\n{}", usage(cmd)));
         match a.as_str() {
             "-h" | "--help" => {
-                println!("{USAGE}");
+                println!("{}", usage(cmd));
                 std::process::exit(0);
             }
             "-n" | "--days" => {
@@ -117,10 +130,10 @@ pub fn parse_args(args: &[String]) -> Result<Opts> {
                 o.targets = ts;
             }
             "-f" | "--fee" => o.fee = Some(pct_arg(&value(a)?, "--fee")?),
-            s if s.starts_with('-') => bail!("알 수 없는 옵션: {s}\n\n{USAGE}"),
+            s if s.starts_with('-') => bail!("알 수 없는 옵션: {s}\n\n{}", usage(cmd)),
             s => {
-                for c in watch::split_codes(s) {
-                    let c = normalize_code(&c);
+                for c in s.split(|c: char| c == ',' || c.is_whitespace()).filter(|c| !c.is_empty()) {
+                    let c = c.trim().to_uppercase();
                     if !o.symbols.contains(&c) {
                         o.symbols.push(c);
                     }
@@ -129,7 +142,7 @@ pub fn parse_args(args: &[String]) -> Result<Opts> {
         }
     }
     if o.symbols.is_empty() {
-        bail!("종목이 필요합니다\n\n{USAGE}");
+        bail!("종목이 필요합니다\n\n{}", usage(cmd));
     }
     Ok(o)
 }
@@ -201,6 +214,19 @@ pub fn model_touch(sigma: f64, h: usize, m: f64) -> f64 {
         return if b <= 0.0 { 100.0 } else { 0.0 };
     }
     (2.0 * (1.0 - norm_cdf(b / (sigma * (h as f64).sqrt())))).min(1.0) * 100.0
+}
+
+/// 표준정규 누적분포 (Abramowitz–Stegun 7.1.26, 오차 < 1.5e-7)
+pub fn norm_cdf(z: f64) -> f64 {
+    let x = z.abs() / std::f64::consts::SQRT_2;
+    let t = 1.0 / (1.0 + 0.3275911 * x);
+    let poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    let erf = 1.0 - poly * (-x * x).exp();
+    if z >= 0.0 {
+        0.5 * (1.0 + erf)
+    } else {
+        0.5 * (1.0 - erf)
+    }
 }
 
 // ───────────────────────── 화면 ─────────────────────────
@@ -319,45 +345,15 @@ pub fn render(title: &str, cs: &[Candle], targets: &[f64], hold: usize, fee: f64
     out
 }
 
-// ───────────────────────── 실행 ─────────────────────────
-
-async fn fetch_name(http: &reqwest::Client, auth: &mut TokenCache, symbol: &str) -> Option<String> {
-    let list = toss_ticker::api_get(http, auth, "/api/v1/stocks", &[("symbols", symbol)]).await.ok()?;
-    list.as_array()?
-        .iter()
-        .find(|s| s["symbol"].as_str() == Some(symbol))
-        .and_then(|s| s["name"].as_str())
-        .map(String::from)
-}
-
-pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
-    let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
-    for (i, sym) in o.symbols.iter().enumerate() {
-        let krw = is_kr(sym);
-        let fee = o.fee.unwrap_or(if krw { FEE_KR } else { FEE_US });
-        let name = fetch_name(&http, &mut auth, sym).await;
-        let cs = toss_ticker::candles::fetch_daily(&http, &mut auth, sym, o.days)
-            .await
-            .map_err(|e| anyhow!("{sym} 일봉 조회 실패: {e}"))?;
-        let within = if o.hold == 1 { "1거래일".to_string() } else { format!("{}거래일", o.hold) };
-        let title = format!(
-            "{}{sym} · 지금 사면 {within} 안에 수익 낼 확률",
-            name.map(|n| format!("{n} ")).unwrap_or_default()
-        );
-        if i > 0 {
-            println!();
-        }
-        print!("{}", render(&title, &cs, &o.targets, o.hold, fee, &View { krw, color }));
-    }
-    Ok(())
-}
-
 // ───────────────────────── 테스트 ─────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_args_t(a: &[String]) -> Result<Opts> {
+        parse_args(a, "test prob")
+    }
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()
@@ -369,18 +365,19 @@ mod tests {
 
     #[test]
     fn parse_options() {
-        let o = parse_args(&args("005930 nvda -t 2,1%,2 -d 3 -n 1500 --fee 0.3%")).unwrap();
+        let o = parse_args_t(&args("005930 nvda -t 2,1%,2 -d 3 -n 1500 --fee 0.3%")).unwrap();
         assert_eq!(o.symbols, vec!["005930", "NVDA"]);
+        assert!(usage("kiwoom-ticker prob").contains("kiwoom-ticker prob 005930"));
         assert_eq!(o.targets, vec![1.0, 2.0]);
         assert_eq!((o.hold, o.days, o.fee), (3, 1500, Some(0.3)));
-        let o = parse_args(&args("005930")).unwrap();
+        let o = parse_args_t(&args("005930")).unwrap();
         assert_eq!((o.hold, o.days, o.targets.clone(), o.fee), (1, 750, DEFAULT_TARGETS.to_vec(), None));
-        assert!(parse_args(&args("-t 1")).is_err(), "종목 없으면 에러");
-        assert!(parse_args(&args("005930 -t 0")).is_err());
-        assert!(parse_args(&args("005930 -t x")).is_err());
-        assert!(parse_args(&args("005930 -d 0")).is_err());
-        assert!(parse_args(&args("005930 -f -1")).is_err());
-        assert!(parse_args(&args("005930 -n 10")).is_err());
+        assert!(parse_args_t(&args("-t 1")).is_err(), "종목 없으면 에러");
+        assert!(parse_args_t(&args("005930 -t 0")).is_err());
+        assert!(parse_args_t(&args("005930 -t x")).is_err());
+        assert!(parse_args_t(&args("005930 -d 0")).is_err());
+        assert!(parse_args_t(&args("005930 -f -1")).is_err());
+        assert!(parse_args_t(&args("005930 -n 10")).is_err());
     }
 
     #[test]
