@@ -45,6 +45,9 @@ pub const REST_BASE: &str = "https://api.kiwoom.com";
 pub const MOCK_REST_BASE: &str = "https://mockapi.kiwoom.com";
 pub const WS_URL: &str = "wss://api.kiwoom.com:10000/api/dostk/websocket";
 pub const MOCK_WS_URL: &str = "wss://mockapi.kiwoom.com:10000/api/dostk/websocket";
+/// 미국주식 실시간 (`FE` 체결, `FT` 10호가). 종목은 [`us_item`]으로 만든다
+pub const US_WS_URL: &str = "wss://api.kiwoom.com:10000/api/us/websocket";
+pub const MOCK_US_WS_URL: &str = "wss://mockapi.kiwoom.com:10000/api/us/websocket";
 
 /// 만료 이만큼 전에 토큰을 새로 받는다
 pub const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(10 * 60);
@@ -100,6 +103,15 @@ impl Config {
             MOCK_REST_BASE
         } else {
             REST_BASE
+        }
+    }
+
+    /// 미국주식 실시간 웹소켓 주소
+    pub fn us_ws_url(&self) -> &'static str {
+        if self.mock {
+            MOCK_US_WS_URL
+        } else {
+            US_WS_URL
         }
     }
 
@@ -393,11 +405,28 @@ fn subs_remove(subs: &mut Subs, grp: &str, items: &[String], types: &[String]) {
     }
 }
 
+/// 미국주식 실시간 등록 종목 (`{"jmcode":"NVDA","stex_tp":"ND"}`). [`Realtime::register`]에 문자열로 넘긴다.
+/// 거래소: `ND` 나스닥, `NY` 뉴욕, `NA` 아멕스
+pub fn us_item(stex_tp: &str, code: &str) -> String {
+    json!({"jmcode": code, "stex_tp": stex_tp}).to_string()
+}
+
+/// 등록 종목 문자열 → REG 메시지의 item 값. JSON 객체 문자열([`us_item`])은 객체로 보낸다
+fn item_value(s: &str) -> Value {
+    if s.starts_with('{') {
+        if let Ok(v @ Value::Object(_)) = serde_json::from_str::<Value>(s) {
+            return v;
+        }
+    }
+    Value::String(s.to_string())
+}
+
 /// REG/REMOVE 메시지들 (종목이 많으면 나눠서)
 fn requests(trnm: &str, grp: &str, items: &[String], types: &[String]) -> Vec<String> {
     items
         .chunks(ITEMS_PER_REQUEST)
         .map(|chunk| {
+            let chunk: Vec<Value> = chunk.iter().map(|s| item_value(s)).collect();
             let mut m = json!({"trnm": trnm, "grp_no": grp, "data": [{"item": chunk, "type": types}]});
             if trnm == "REG" {
                 m["refresh"] = json!("1"); // 기존 등록 유지
@@ -425,7 +454,12 @@ fn parse_real(v: &Value) -> Vec<RealData> {
         .map(|r| RealData {
             kind: r["type"].as_str().unwrap_or("").to_string(),
             name: r["name"].as_str().unwrap_or("").to_string(),
-            item: r["item"].as_str().unwrap_or("").to_string(),
+            // 미국주식은 객체로 올 수도 있다 ({"jmcode": ..})
+            item: match &r["item"] {
+                Value::String(s) => s.clone(),
+                Value::Object(o) => o.get("jmcode").and_then(Value::as_str).unwrap_or("").to_string(),
+                _ => String::new(),
+            },
             values: r["values"]
                 .as_object()
                 .map(|o| {
@@ -725,6 +759,9 @@ mod tests {
         let msgs = requests("REG", "1", &items, &["0B".to_string()]);
         assert_eq!(msgs.len(), 3);
         let rm = requests("REMOVE", "1", &items[..1], &["0B".to_string()]);
+        let us: Value =
+            serde_json::from_str(&requests("REG", "2", &[us_item("ND", "NVDA")], &["FT".to_string()])[0]).unwrap();
+        assert_eq!(us["data"][0]["item"], json!([{"jmcode": "NVDA", "stex_tp": "ND"}]));
         assert!(!rm[0].contains("refresh"));
     }
 
