@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use crate::{chart::fmt_price, quotes};
 use toss_ticker::is_kr;
 
-use super::{Sml, MIN_ANNUALIZE_DAYS};
+use super::Sml;
 
 // ───────────────────────── 그리기 ─────────────────────────
 
@@ -375,11 +375,6 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool) -> (Strin
     }
     for (code, why) in &s.skipped {
         out += &format!("{d}   {code:<10}제외: {why}{r}\n");
-    }
-    if s.points.iter().any(|p| p.periodic) {
-        out += &format!(
-            "{d}  {MIN_ANNUALIZE_DAYS}거래일 미만은 연율화하지 않고 그 기간의 수익률·알파를 그대로 표시 (그래프에선 SML에서 기간 알파만큼 떨어진 곳){r}\n"
-        );
     }
     (graph, out)
 }

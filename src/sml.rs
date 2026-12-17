@@ -601,9 +601,8 @@ fn screen(
     let mut out = String::new();
     for (i, g) in groups.iter().enumerate() {
         let s = build(g, names, o.rm);
-        // 그래프 높이 외의 줄: 그래프 머리 3 + 축·라벨·β·범례·빈 줄 5 + 표 머리 1 + 종목·제외 종목 + 각주
-        let notes = usize::from(s.points.iter().any(|p| p.periodic));
-        let reserve = 9 + s.points.len() + s.skipped.len() + notes;
+        // 그래프 높이 외의 줄: 그래프 머리 3 + 축·라벨·β·범례·빈 줄 5 + 표 머리 1 + 종목·제외 종목
+        let reserve = 9 + s.points.len() + s.skipped.len();
         let mut h = o.height.unwrap_or_else(|| avail.saturating_sub(reserve).clamp(8, 30));
         let w = tw.min(140);
         let bx = board.filter(|(m, _)| (*m == watch::Market::Kr) == is_kr(&g.mcode)).map(|(_, b)| b.render(color));
@@ -1215,7 +1214,7 @@ mod tests {
         let row = out.lines().find(|l| l.contains("+30.0%")).unwrap();
         assert!(!row.trim_end().ends_with('*'), "{row}");
         assert!(!out.contains("시장보다 짧은 기간"));
-        assert!(out.contains("연율화하지 않고"));
+        assert!(!out.contains("연율화하지 않고"));
     }
 
     #[test]
