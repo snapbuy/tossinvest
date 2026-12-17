@@ -304,6 +304,13 @@ fn us_eastern_offset(now: i64) -> i64 {
     }
 }
 
+/// 그 시장 현지 시각 "HH:MM:SS" (국내 KST, 미국 동부시간 서머타임 반영)
+pub fn market_hms(kr: bool, now: i64) -> String {
+    let off = if kr { 9 * 3600 } else { us_eastern_offset(now) };
+    let t = (now + off).rem_euclid(86_400);
+    format!("{:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)
+}
+
 /// 정규장 남은 비율 (0, 1]. 장 밖·주말이면 None (휴장일은 모름: 체결이 오는지로 따로 판단)
 /// 국내 09:00~15:30 KST, 미국 09:30~16:00 동부시간
 pub fn session_left(kr: bool, now: i64) -> Option<f64> {
@@ -574,6 +581,10 @@ mod tests {
         assert_eq!(nth_sunday(2026, 11, 1), days_from_civil(2026, 11, 1));
         // 토요일은 장 없음 (2026-12-19)
         assert_eq!(session_left(true, days_from_civil(2026, 12, 19) * 86_400 + 3600), None);
+        // 13:36:00 UTC = 22:36:00 KST = 08:36:00 EST
+        let t = days_from_civil(2026, 12, 17) * 86_400 + 13 * 3600 + 36 * 60;
+        assert_eq!(market_hms(true, t), "22:36:00");
+        assert_eq!(market_hms(false, t), "08:36:00");
         assert_eq!(year_of(days_from_civil(2026, 12, 31)), 2026);
         assert_eq!(year_of(days_from_civil(2027, 1, 1)), 2027);
     }

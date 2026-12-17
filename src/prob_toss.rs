@@ -15,7 +15,6 @@ use serde_json::{json, Value};
 use tokio::time::interval;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use toss_ticker::{
-    book_box::now_hms,
     candles::{num, Candle},
     hub::Ws,
     is_kr, normalize_code,
@@ -87,8 +86,9 @@ fn screen(items: &[Item], o: &prob::Opts, color: bool, live: bool) -> String {
         }
         let fresh = it.last_trade.as_ref().is_some_and(|(_, at)| at.elapsed() < LIVE_STALE);
         let session_left = if live && fresh { prob::session_left(it.krw, now_unix()) } else { None };
-        // 실시간 화면이면 ticker 머리글처럼 지금 시각(KST)만
-        let title = if live { format!("{} · {}", it.title, now_hms()) } else { it.title.clone() };
+        // 실시간 화면이면 지금 시각만: 국내는 KST, 미국은 미국 동부 현지시간
+        let title =
+            if live { format!("{} · {}", it.title, prob::market_hms(it.krw, now_unix())) } else { it.title.clone() };
         out += &prob::render(
             &title,
             &it.cs,
