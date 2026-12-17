@@ -824,17 +824,26 @@ async fn run_prob(o: prob::Opts) -> Result<()> {
                 break;
             }
         };
-        let within = format!("{}거래일", o.hold);
-        let label = if name.is_empty() || name.contains(':') { name.clone() } else { format!("{name} ") };
-        let title = if name.contains(':') {
-            format!("{label} · 지금 사면 {within} 안에 수익 낼 확률 (키움 {server})")
+        let title = if name.is_empty() || name.contains(':') {
+            format!("{} (키움 {server})", if name.is_empty() { arg.as_str() } else { name.as_str() })
         } else {
-            format!("{label}{arg} · 지금 사면 {within} 안에 수익 낼 확률 (키움 {server})")
+            format!("{name} {arg} (키움 {server})")
         };
         if i > 0 {
             println!();
         }
-        print!("{}", prob::render(&title, &cs, &o.targets, &o.stops, o.hold, fee, &prob::View { krw, color }));
+        print!(
+            "{}",
+            prob::render(
+                &title,
+                &cs,
+                &o.targets,
+                &o.stops,
+                o.hold,
+                fee,
+                &prob::View { krw, color, session_left: None }
+            )
+        );
     }
     let _ = tokens.revoke().await;
     result
