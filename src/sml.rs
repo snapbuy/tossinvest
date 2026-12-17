@@ -602,7 +602,7 @@ fn screen(
     for (i, g) in groups.iter().enumerate() {
         let s = build(g, names, o.rm);
         // 그래프 높이 외의 줄: 그래프 머리 3 + 축·라벨·β·범례·빈 줄 5 + 표 머리 1 + 종목·제외 종목 + 각주
-        let notes = usize::from(s.points.iter().any(|p| p.short)) + usize::from(s.points.iter().any(|p| p.periodic));
+        let notes = usize::from(s.points.iter().any(|p| p.periodic));
         let reserve = 9 + s.points.len() + s.skipped.len() + notes;
         let mut h = o.height.unwrap_or_else(|| avail.saturating_sub(reserve).clamp(8, 30));
         let w = tw.min(140);
@@ -1213,7 +1213,8 @@ mod tests {
         assert!(!out.contains("6000") && !out.contains("6,0"));
         assert!(!out.contains("16거래일") && !out.contains("기간(연율화 안 함)"));
         let row = out.lines().find(|l| l.contains("+30.0%")).unwrap();
-        assert!(row.trim_end().ends_with('*'), "{row}");
+        assert!(!row.trim_end().ends_with('*'), "{row}");
+        assert!(!out.contains("시장보다 짧은 기간"));
         assert!(out.contains("연율화하지 않고"));
     }
 

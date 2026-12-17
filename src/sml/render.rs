@@ -364,16 +364,10 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool) -> (Strin
             price,
             chg,
             pctf(alpha),
-            if p.short {
-                // 짧은 기간 표시는 * 하나만 (설명은 표 아래 각주)
-                let off = if py > yhi {
-                    " 그래프 위쪽 밖"
-                } else if py < ylo {
-                    " 그래프 아래쪽 밖"
-                } else {
-                    ""
-                };
-                format!(" {d}*{off}{r}")
+            if p.short && py > yhi {
+                format!(" {d}그래프 위쪽 밖{r}")
+            } else if p.short && py < ylo {
+                format!(" {d}그래프 아래쪽 밖{r}")
             } else {
                 String::new()
             },
@@ -381,11 +375,6 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool) -> (Strin
     }
     for (code, why) in &s.skipped {
         out += &format!("{d}   {code:<10}제외: {why}{r}\n");
-    }
-    if s.points.iter().any(|p| p.short) {
-        out += &format!(
-            "{d}* 시장보다 짧은 기간(상장 후 등): SML기대·알파는 그 종목의 기간에 맞춘 시장수익률로 계산. β는 표본이 적어 불안정{r}\n"
-        );
     }
     if s.points.iter().any(|p| p.periodic) {
         out += &format!(
