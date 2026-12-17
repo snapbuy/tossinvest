@@ -4,7 +4,7 @@ TOSS 증권 API를 사용해서 시장 모니터링 및 전략매매를 Rust로 
 
 | 바이너리 | 하는 일 |
 |---|---|
-| `toss-ticker` | 터미널 시세 화면: 실시간 시세·호가, `watch`(관심종목), `chart`, `histo`(수익률 분포), `sml`(증권시장선), `--rank`(순위) |
+| `toss-ticker` | 터미널 시세 화면: 실시간 시세·호가, `watch`(관심종목), `chart`, `histo`(수익률 분포), `prob`(목표 수익 확률), `sml`(증권시장선), `--rank`(순위) |
 | `toss-order` | 주문 CLI: 매수·매도, 익절 조건주문, 미체결 조회·취소, 이동평균 교차 전략·백테스트 |
 | `toss-mcp` | Claude 같은 MCP 클라이언트용 **읽기 전용** 시세·잔고 서버 (주문 기능 없음) |
 
@@ -46,6 +46,7 @@ toss-ticker watch kr                   # 위와 같음 (저장해 둔 관심종�
 toss-ticker watch us                   # 미국 시가총액 상위 20종목 (watch us add/rm으로 수정)
 toss-ticker chart 005930               # 가격 차트 (-m 분봉)
 toss-ticker histo 005930               # 최근 250거래일 전일 대비 종가 수익률 분포 (-n 거래일, -w 구간폭)
+toss-ticker prob 005930               # 지금 사면 1거래일 안에 비용 빼고 +0.5~5% 수익 낼 과거 확률 (표 + 막대, -t 1,2 -d 거래일)
 toss-ticker sml 005930 AAPL            # 증권시장선(베타 vs 수익률)
 toss-ticker --rank KR gainers          # 시장 순위
 ```
