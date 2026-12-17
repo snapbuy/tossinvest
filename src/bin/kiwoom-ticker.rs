@@ -552,6 +552,9 @@ async fn run(opts: Opts) -> Result<()> {
     let mut us_conn = if has_us { "미국 거래소 찾는 중".to_string() } else { String::new() };
     let mut notice = String::new();
     let mut dirty = true;
+    // 같은 키로 다른 프로그램이 접속해 멈춘 연결 (Enter로 다시 접속)
+    let (mut kr_paused, mut us_paused) = (false, false);
+    let mut stdin = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(tokio::io::stdin()));
     let mut size = term_size();
     let mut frame = tokio::time::interval(Duration::from_millis(FRAME_MS));
     let mut size_check = tokio::time::interval(Duration::from_secs(1));
@@ -579,6 +582,7 @@ async fn run(opts: Opts) -> Result<()> {
                 Some(Event::Connected) => { kr_conn = "연결됨".into(); dirty = true; }
                 Some(Event::Disconnected(r)) => { kr_conn = format!("끊김, 다시 접속 중 ({r})"); dirty = true; }
                 Some(Event::Notice(n)) => { notice = n; dirty = true; }
+                Some(Event::Replaced(r)) => { kr_conn = format!("멈춤: {r} · Enter로 다시 접속"); kr_paused = true; dirty = true; }
                 Some(Event::Real(r)) => dirty |= on_real(&mut books, r),
                 None => break Ok(()),
             },
@@ -586,6 +590,7 @@ async fn run(opts: Opts) -> Result<()> {
                 Some(Event::Connected) => { us_conn = "연결됨".into(); dirty = true; }
                 Some(Event::Disconnected(r)) => { us_conn = format!("끊김, 다시 접속 중 ({r})"); dirty = true; }
                 Some(Event::Notice(n)) => { notice = format!("미국: {n}"); dirty = true; }
+                Some(Event::Replaced(r)) => { us_conn = format!("멈춤: {r} · Enter로 다시 접속"); us_paused = true; dirty = true; }
                 Some(Event::Real(r)) => dirty |= on_real(&mut books, r),
                 None => break Ok(()),
             },
@@ -607,6 +612,17 @@ async fn run(opts: Opts) -> Result<()> {
                     },
                     Rest::Error(e) => notice = if notice.is_empty() { e } else { format!("{notice} | {e}") },
                 }
+                dirty = true;
+            }
+            line = stdin.next_line(), if kr_paused || us_paused => {
+                if matches!(line, Ok(None) | Err(_)) { kr_paused = false; us_paused = false; continue; }
+                for (paused, rt, conn) in [(&mut kr_paused, &kr_rt, &mut kr_conn), (&mut us_paused, &us_rt, &mut us_conn)] {
+                    if std::mem::take(paused) {
+                        if let Some(rt) = rt { rt.reconnect(); }
+                        *conn = "다시 접속 중".into();
+                    }
+                }
+                print!("\x1b[2J");
                 dirty = true;
             }
             _ = size_check.tick() => {
