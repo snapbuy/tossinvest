@@ -372,9 +372,13 @@ pub enum Event {
     /// 서버가 거절한 요청 등 알려둘 일 (연결은 유지)
     Notice(String),
     Real(RealData),
+    /// 같은 키로 다른 곳(다른 프로그램)이 접속해서 서버가 이 연결을 닫음.
+    /// 서로 밀어내지 않도록 다시 접속하지 않는다. [`Realtime::reconnect`]로 다시 접속
+    Replaced(String),
 }
 
 enum Cmd {
+    Reconnect,
     Register { grp: String, items: Vec<String>, types: Vec<String> },
     Remove { grp: String, items: Vec<String>, types: Vec<String> },
     Shutdown,
@@ -489,6 +493,11 @@ impl Realtime {
     }
 
     /// 실시간 등록. `grp`는 그룹 번호(4자 이내), `types`는 `0J`·`0B` 같은 실시간 항목
+    /// [`Event::Replaced`]로 멈춘 뒤 다시 접속 (연결 중이면 끊고 다시)
+    pub fn reconnect(&self) {
+        let _ = self.cmd.send(Cmd::Reconnect);
+    }
+
     pub fn register<S: AsRef<str>, T: AsRef<str>>(&self, grp: &str, items: &[S], types: &[T]) {
         let _ = self.cmd.send(Cmd::Register { grp: grp.to_string(), items: owned(items), types: owned(types) });
     }
@@ -510,6 +519,19 @@ fn owned<S: AsRef<str>>(v: &[S]) -> Vec<String> {
 enum End {
     Shutdown,
     Dropped(String),
+    /// 다른 접속에 밀려남 (서버 `SYSTEM` 알림이나 close 사유 "Bye")
+    Replaced(String),
+}
+
+/// 서버가 닫은 이유가 "다른 접속에 밀려남"인가: 직전에 `SYSTEM` 알림이 왔거나 close 사유가 "Bye"
+fn replaced_reason(close_reason: &str, system: Option<&str>) -> Option<String> {
+    match system {
+        Some(m) => Some(m.to_string()),
+        None if close_reason.trim().eq_ignore_ascii_case("bye") => {
+            Some("서버가 연결을 닫음(Bye): 같은 키로 다른 프로그램이 접속한 것으로 보임".into())
+        }
+        None => None,
+    }
 }
 
 async fn run(
@@ -525,6 +547,22 @@ async fn run(
         let reason = match session(&tokens, &url, &mut subs, &mut cmd_rx, &ev).await {
             Ok(End::Shutdown) => return,
             Ok(End::Dropped(r)) => r,
+            Ok(End::Replaced(r)) => {
+                // 다시 접속하면 상대를 밀어내고, 상대도 다시 밀어내 서로 끊기를 반복한다. 요청이 올 때까지 쉰다
+                if ev.send(Event::Replaced(r)).is_err() {
+                    return;
+                }
+                loop {
+                    match cmd_rx.recv().await {
+                        None | Some(Cmd::Shutdown) => return,
+                        Some(Cmd::Reconnect) => break,
+                        Some(Cmd::Register { grp, items, types }) => subs_add(&mut subs, &grp, &items, &types),
+                        Some(Cmd::Remove { grp, items, types }) => subs_remove(&mut subs, &grp, &items, &types),
+                    }
+                }
+                backoff = BACKOFF_MIN;
+                continue;
+            }
             Err(e) => format!("{e:#}"),
         };
         if ev.send(Event::Disconnected(reason)).is_err() {
@@ -540,6 +578,7 @@ async fn run(
                 _ = tokio::time::sleep_until(wake) => break,
                 c = cmd_rx.recv() => match c {
                     None | Some(Cmd::Shutdown) => return,
+                    Some(Cmd::Reconnect) => break,
                     Some(Cmd::Register { grp, items, types }) => subs_add(&mut subs, &grp, &items, &types),
                     Some(Cmd::Remove { grp, items, types }) => subs_remove(&mut subs, &grp, &items, &types),
                 },
@@ -602,6 +641,8 @@ async fn session(
     // 토큰 미리 갱신 (갱신은 따로 돌려 수신이 멈추지 않게)
     let mut refresh_at = Instant::now() + until_refresh(&token, unix_now());
     let mut refreshing: Option<tokio::task::JoinHandle<Result<Token>>> = None;
+    // 서버 SYSTEM 알림 (보통 연결을 닫기 직전에 옴)
+    let mut system: Option<String> = None;
 
     loop {
         tokio::select! {
@@ -610,7 +651,13 @@ async fn session(
                     Err(_) => return Ok(End::Dropped(format!("{}초 동안 수신 없음", IDLE_TIMEOUT.as_secs()))),
                     Ok(None) => return Ok(End::Dropped("연결 끊김".into())),
                     Ok(Some(Err(e))) => return Ok(End::Dropped(format!("수신 오류: {e}"))),
-                    Ok(Some(Ok(Message::Close(f)))) => return Ok(End::Dropped(format!("서버가 연결을 닫음: {f:?}"))),
+                    Ok(Some(Ok(Message::Close(f)))) => {
+                        let why = f.as_ref().map(|f| f.reason.to_string()).unwrap_or_default();
+                        return Ok(match replaced_reason(&why, system.as_deref()) {
+                            Some(r) => End::Replaced(r),
+                            None => End::Dropped(format!("서버가 연결을 닫음: {f:?}")),
+                        });
+                    }
                     Ok(Some(Ok(Message::Text(t)))) => t,
                     Ok(Some(Ok(_))) => continue, // 프로토콜 Ping/Pong은 tungstenite가 처리
                 };
@@ -628,6 +675,15 @@ async fn session(
                         }
                     }
                     "PING" => ws.send(Message::Text(txt)).await.context("PING 응답 실패")?,
+                    "SYSTEM" => {
+                        let code = v["code"].as_str().unwrap_or("");
+                        let msg = v["message"].as_str().map(str::trim).filter(|m| !m.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| return_msg(&v).to_string());
+                        let m = if code.is_empty() { msg } else { format!("[{code}] {msg}") };
+                        let _ = ev.send(Event::Notice(format!("서버 알림: {m}")));
+                        system = Some(m);
+                    }
                     trnm => {
                         let rc = return_code(&v);
                         if rc == RC_TOKEN_INVALID {
@@ -644,6 +700,10 @@ async fn session(
                 None | Some(Cmd::Shutdown) => {
                     let _ = ws.close(None).await;
                     return Ok(End::Shutdown);
+                }
+                Some(Cmd::Reconnect) => {
+                    let _ = ws.close(None).await;
+                    return Ok(End::Dropped("다시 접속 요청".into()));
                 }
                 Some(Cmd::Register { grp, items, types }) => {
                     subs_add(subs, &grp, &items, &types);
@@ -832,7 +892,7 @@ mod tests {
             match timeout(Duration::from_secs(10), rx.recv()).await.expect("시간 초과").unwrap() {
                 Event::Connected => connects += 1,
                 Event::Real(r) => reals.push(r.values["10"].clone()),
-                Event::Disconnected(_) | Event::Notice(_) => {}
+                Event::Disconnected(_) | Event::Notice(_) | Event::Replaced(_) => {}
             }
         }
         rt.shutdown();
@@ -844,6 +904,66 @@ mod tests {
         }
         assert_eq!(seen.iter().filter(|s| *s == "PING").count(), 2);
         assert_eq!(seen.iter().filter(|s| *s == r#"["001","101"]"#).count(), 2, "재접속 때 다시 등록: {seen:?}");
+    }
+
+    /// 서버가 "Bye"로 닫으면(같은 키로 다른 접속) 다시 접속하지 않고 멈췄다가, reconnect()로만 다시 접속
+    #[tokio::test]
+    async fn stops_when_replaced_until_reconnect() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (acc_tx, mut acc_rx) = mpsc::unbounded_channel::<u32>();
+        tokio::spawn(async move {
+            for round in 0..2u32 {
+                let (sock, _) = listener.accept().await.unwrap();
+                acc_tx.send(round).unwrap();
+                let mut ws = accept_async(sock).await.unwrap();
+                let _login = ws.next().await;
+                ws.send(Message::Text(json!({"trnm": "LOGIN", "return_code": 0}).to_string().into())).await.unwrap();
+                if round == 0 {
+                    let sys =
+                        json!({"trnm": "SYSTEM", "code": "R10001", "message": "동일한 App key로 접속이 되었습니다"});
+                    ws.send(Message::Text(sys.to_string().into())).await.unwrap();
+                    let bye = CloseFrame { code: CloseCode::Normal, reason: "Bye".into() };
+                    ws.send(Message::Close(Some(bye))).await.unwrap();
+                    let _ = ws.next().await;
+                } else {
+                    let _ = ws.next().await;
+                }
+            }
+        });
+
+        let m =
+            TokenManager::new(Config { app_key: "k".into(), secret_key: "s".into(), mock: true, detect_server: false });
+        *m.cur.lock().await = Some(Token { token: "tok".into(), expires_at: unix_now() + 3600 });
+        let (rt, mut rx) = Realtime::spawn(m, &url);
+
+        assert!(matches!(
+            timeout(Duration::from_secs(10), rx.recv()).await.expect("시간 초과").unwrap(),
+            Event::Connected
+        ));
+        assert!(
+            matches!(timeout(Duration::from_secs(10), rx.recv()).await.expect("시간 초과").unwrap(), Event::Notice(n) if n.contains("R10001"))
+        );
+        match timeout(Duration::from_secs(10), rx.recv()).await.expect("시간 초과").unwrap() {
+            Event::Replaced(r) => assert!(r.contains("동일한 App key"), "{r}"),
+            e => panic!("Replaced가 와야 함: {e:?}"),
+        }
+        // 멈춘 동안은 다시 접속하지 않는다
+        assert!(timeout(Duration::from_millis(1500), rx.recv()).await.is_err());
+        assert_eq!(acc_rx.try_recv(), Ok(0));
+        assert!(acc_rx.try_recv().is_err());
+        rt.reconnect();
+        assert!(matches!(
+            timeout(Duration::from_secs(10), rx.recv()).await.expect("시간 초과").unwrap(),
+            Event::Connected
+        ));
+        rt.shutdown();
+        assert!(replaced_reason("Bye", None).is_some());
+        assert!(replaced_reason("", None).is_none());
     }
 
     #[test]

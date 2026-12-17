@@ -21,6 +21,10 @@ async fn main() -> anyhow::Result<()> {
                 Some(Event::Connected) => eprintln!("[연결됨]"),
                 Some(Event::Disconnected(r)) => eprintln!("[끊김, 다시 접속] {r}"),
                 Some(Event::Notice(n)) => eprintln!("[알림] {n}"),
+                Some(Event::Replaced(r)) => {
+                    eprintln!("[멈춤] {r}");
+                    break;
+                }
                 Some(Event::Real(r)) => {
                     let g = |k: &str| r.values.get(k).map(String::as_str).unwrap_or("-");
                     println!("{} {} {} 현재 {} 대비 {} 등락률 {}%", g("20"), r.kind, r.item, g("10"), g("11"), g("12"));
