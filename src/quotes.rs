@@ -2,7 +2,7 @@
 //!
 //! 토스증권 Open API에는 지수·선물 시세가 없어서 네이버 금융의 공개 시세를 쓴다.
 //!   kr: 코스피·코스피200 지수·코스피200 최근월 연결 선물 (거래소 사정으로 지연 시세)·코스닥 지수
-//!   us: 나스닥100 E-mini 연결 선물(CME, 10분 지연)·나스닥 종합·S&P 500 지수
+//!   us: 나스닥100 E-mini 연결 선물(CME, 10분 지연. 2026-12부터 비로그인은 가격만)·나스닥 종합·S&P 500 지수
 //!   us 아래: 원/달러 환율 (토스 Open API `GET /api/v1/exchange-rate`, 1분마다 갱신되는 참고용 환율)
 //! 상자마다 체결 시각(KST)과 지연 여부를 함께 적는다.
 
@@ -30,6 +30,9 @@ pub struct Item {
     pub unit: &'static str,
     /// 응답의 delayTime이 0이어도 지연 시세임을 알릴 때
     pub note: Option<&'static str>,
+    /// `url`이 빈 시세를 주면 대신 볼 네이버 종목 기본 정보(`api.stock.naver.com/.../basic`).
+    /// CME 선물은 2026년 12월부터 로그인해야 실시간 시세를 주고, 비로그인에는 가격 한 개만 준다
+    pub fallback: Option<&'static str>,
 }
 
 pub const KR: &[Item] = &[
@@ -38,24 +41,28 @@ pub const KR: &[Item] = &[
         url: "https://polling.finance.naver.com/api/realtime/domestic/index/KOSPI",
         unit: "",
         note: None,
+        fallback: None,
     },
     Item {
         title: "코스피200 지수",
         url: "https://polling.finance.naver.com/api/realtime/domestic/index/KPI200",
         unit: "",
         note: None,
+        fallback: None,
     },
     Item {
         title: "코스피200 선물",
         url: "https://polling.finance.naver.com/api/realtime/domestic/index/FUT",
         unit: "계약",
         note: Some("지연 시세"),
+        fallback: None,
     },
     Item {
         title: "코스닥 지수",
         url: "https://polling.finance.naver.com/api/realtime/domestic/index/KOSDAQ",
         unit: "",
         note: None,
+        fallback: None,
     },
 ];
 
@@ -65,18 +72,21 @@ pub const US: &[Item] = &[
         url: "https://polling.finance.naver.com/api/realtime/worldstock/futures/NQcv1",
         unit: "계약",
         note: None,
+        fallback: Some("https://api.stock.naver.com/futures/NQcv1/basic"),
     },
     Item {
         title: "나스닥 종합",
         url: "https://polling.finance.naver.com/api/realtime/worldstock/index/.IXIC",
         unit: "",
         note: None,
+        fallback: None,
     },
     Item {
         title: "S&P 500",
         url: "https://polling.finance.naver.com/api/realtime/worldstock/index/.INX",
         unit: "",
         note: None,
+        fallback: None,
     },
 ];
 
@@ -92,6 +102,8 @@ pub struct Quote {
     pub at: String,     // 체결 시각 (ISO-8601, 현지 시간대)
     pub open_now: bool, // 장중
     pub delay_min: u64, // 거래소 규정 지연(분)
+    /// 가격만 있음 (등락·시고저·거래량 없음, 네이버 비로그인 선물 시세)
+    pub limited: bool,
 }
 
 /// 상자에 그릴 상태: 마지막으로 받은 시세와 가장 최근 조회 오류
@@ -243,6 +255,25 @@ pub fn parse(v: &Value) -> Option<Quote> {
         at: d["localTradedAt"].as_str().unwrap_or("").to_string(),
         open_now: d["marketStatus"].as_str() == Some("OPEN"),
         delay_min: d["stockExchangeType"]["delayTime"].as_u64().unwrap_or(0),
+        limited: false,
+    })
+}
+
+/// 네이버 종목 기본 정보(`/futures/{code}/basic`) → 가격만 있는 시세.
+/// 비로그인 응답은 등락이 빈 문자열이고 시고저는 며칠 전 값이라 가격과 시각만 쓴다
+pub fn parse_basic(v: &Value) -> Option<Quote> {
+    Some(Quote {
+        price: num(v, "closePrice")?,
+        change: 0.0,
+        rate: 0.0,
+        open: 0.0,
+        high: 0.0,
+        low: 0.0,
+        volume: String::new(),
+        at: v["localTradedAt"].as_str().unwrap_or("").to_string(),
+        open_now: v["marketStatus"].as_str() == Some("OPEN"),
+        delay_min: v["stockExchangeType"]["delayTime"].as_u64().unwrap_or(0),
+        limited: true,
     })
 }
 
@@ -257,7 +288,23 @@ pub async fn fetch(http: &reqwest::Client, it: &Item) -> Result<Quote> {
         return Err(anyhow!("네이버 시세 HTTP {status}"));
     }
     let v: Value = resp.json().await?;
-    parse(&v).ok_or_else(|| anyhow!("네이버 시세 응답 형식이 바뀜"))
+    if let Some(q) = parse(&v) {
+        return Ok(q);
+    }
+    let empty = v["datas"].as_array().is_some_and(|a| a.is_empty());
+    match it.fallback {
+        Some(url) if empty => {
+            let resp = http.get(url).send().await?;
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(anyhow!("네이버 기본 정보 HTTP {status}"));
+            }
+            let v: Value = resp.json().await?;
+            parse_basic(&v).ok_or_else(|| anyhow!("네이버 기본 정보 응답 형식이 바뀜"))
+        }
+        _ if empty => Err(anyhow!("네이버 시세가 비어 있음 (로그인 전용?)")),
+        _ => Err(anyhow!("네이버 시세 응답 형식이 바뀜")),
+    }
 }
 
 /// "2026-12-15T18:33:57-06:00" → 한국 시각 "09:33:57". 형식이 다르면 None
@@ -388,6 +435,16 @@ fn body(it: &Item, st: &State, inner: usize, color: bool) -> Vec<String> {
                 '-'
             };
             let px = format!("{:.2}", q.price);
+            if q.limited {
+                let t = kst_time(&q.at).unwrap_or_else(|| q.at.get(11..19).unwrap_or(&q.at).to_string());
+                out.push(format!("{b}{px}{r}"));
+                out.push(format!("{d}등락·시고저는 네이버 로그인 전용{r}"));
+                out.push(format!("{d}{t} 가격 · 갱신이 드묾{r}"));
+                if st.error.is_some() {
+                    out.push(format!("{d}갱신 실패 — 이전 시세{r}"));
+                }
+                return out;
+            }
             let chg = format!("{sign}{:.2} {:+.2}%", q.change.abs(), q.rate);
             let gap = (inner - 2).saturating_sub(px.chars().count() + vis_w(&chg)).max(1);
             out.push(format!("{b}{c}{px}{r}{}{c}{chg}{r}", " ".repeat(gap)));
@@ -657,6 +714,40 @@ mod tests {
         assert!(ixic.contains("장 마감") && !ixic.contains("지연"), "{t}");
         // 등락은 넓어진 상자 오른쪽 끝에
         assert!(t.lines().any(|l| l.ends_with("-0.87% │")), "{t}");
+    }
+
+    #[test]
+    fn nasdaq_futures_falls_back_to_price_only_basic() {
+        // 2026-12-17 네이버: polling 해외 선물은 datas가 비고, basic은 등락이 빈 문자열인 가격만 줌
+        assert!(parse(&serde_json::json!({"pollingInterval":70000,"datas":[],"time":"20261217214417"})).is_none());
+        let v = serde_json::json!({
+            "stockEndType":"futures","reutersCode":"NQcv1",
+            "stockExchangeType":{"code":"CME","delayTime":10},
+            "compareToPreviousPrice":null,"closePrice":"26,752.00","compareToPreviousClosePrice":"",
+            "fluctuationsRatio":"","localTradedAt":"2026-12-17T06:05:00-06:00","marketStatus":"OPEN"
+        });
+        let q = parse_basic(&v).unwrap();
+        assert!(q.limited && q.open_now);
+        assert_eq!((q.price, q.change, q.delay_min), (26752.0, 0.0, 10));
+        assert!(parse_basic(&serde_json::json!({"code":"AuthenticationFail"})).is_none());
+
+        let mut b = board(
+            US,
+            vec![
+                serde_json::json!({}),
+                us_sample("23106.43", "23525.23", "1,557,497천주", "2026-12-15T17:15:59-05:00", 0),
+                us_sample("6893.46", "7019.08", "3,542,143천주", "2026-12-15T16:34:59-05:00", 0),
+            ],
+        );
+        b.states[0].update(Ok(q));
+        for color in [false, true] {
+            let bx = b.render(color);
+            let w = vis_w(&bx[0]);
+            assert!(bx.iter().all(|l| vis_w(l) == w), "{bx:#?}");
+        }
+        let t = b.render(false).join("\n");
+        assert!(t.contains("26752.00") && t.contains("로그인 전용") && t.contains("21:05:00 가격"), "{t}");
+        assert!(!t.contains("시세 조회 실패"), "{t}");
     }
 
     #[test]
