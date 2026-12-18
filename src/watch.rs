@@ -48,8 +48,8 @@ pub const USAGE: &str = "\
 사용법: toss-ticker watch [kr|us] [명령] [옵션]
 
   목록:
-    kr (기본)                국내 시가총액 상위 50종목 (add/rm 하면 저장한 목록을 씀)
-    us                       미국 시가총액 상위 50종목 (add/rm 하면 따로 저장됨)
+    kr (기본)                국내 시가총액 상위 30종목 (add/rm 하면 저장한 목록을 씀)
+    us                       미국 시가총액 상위 30종목 (add/rm 하면 따로 저장됨)
 
   명령:
     (없음), show [종목...]   저장된 관심종목(또는 지정한 종목)의 시세를 한 번에 표시
@@ -57,7 +57,7 @@ pub const USAGE: &str = "\
     rm <종목...>             관심종목에서 삭제 (remove, del 도 가능)
     list                     저장된 종목만 출력 (시세 조회 안 함)
     clear                    목록 비우기
-    reset                    저장한 목록을 지우고 기본 시가총액 상위 50으로 되돌림
+    reset                    저장한 목록을 지우고 기본 시가총액 상위 30으로 되돌림
 
   종목: 국내 6자리 코드(005930) 또는 해외 티커(AAPL). 쉼표나 공백으로 여러 개.
 
@@ -81,25 +81,21 @@ pub const USAGE: &str = "\
       toss-ticker watch show TSLA 035420 --once
       toss-ticker watch us -s rate";
 
-/// 미국 시가총액 상위 50 (2026-12-18 네이버 증권 기준, 큰 순서). API에 시가총액 순위가 없어 고정 목록으로 둠.
+/// 미국 시가총액 상위 30 (2026-12-18 네이버 증권 기준, 큰 순서). API에 시가총액 순위가 없어 고정 목록으로 둠.
 /// 미국 기업만 (TSM·ASML 같은 해외 기업 ADR 제외), 한 회사는 한 종목만 (GOOG·BRK.A 제외).
 /// `toss-ticker watch us add/rm`으로 고치면 그 뒤로는 파일(watchlist-us)을 씀.
-pub const US_TOP50: &[&str] = &[
+pub const US_TOP30: &[&str] = &[
     "AAPL", "MSFT", "NVDA", "AMZN", "SPCX", "ANT", "GOOGL", "AVGO", "META", "TSLA", //
     "LLY", "MU", "WMT", "AMD", "JPM", "BRK.B", "V", "XOM", "JNJ", "MA", //
-    "CSCO", "ABBV", "PLTR", "COST", "PG", "PANW", "KO", "CVX", "ORCL", "GE", //
-    "MRK", "HD", "BAC", "UNH", "INTC", "ANET", "PM", "RTX", "TXN", "TMO", //
-    "CRWD", "IBM", "MS", "CAT", "AMGN", "NFLX", "AMAT", "LRCX", "GS", "WFC",
+    "CSCO", "ABBV", "PLTR", "COST", "PG", "PANW", "KO", "CVX", "ORCL", "GE",
 ];
 
-/// 국내 시가총액 상위 50 (2026-12-18 네이버 증권 기준, 코스피·코스닥 합산, 큰 순서). 우선주·ETF 제외.
+/// 국내 시가총액 상위 30 (2026-12-18 네이버 증권 기준, 코스피·코스닥 합산, 큰 순서). 우선주·ETF 제외.
 /// kr 목록 파일(watchlist)이 없을 때 기본값. `toss-ticker watch kr reset`으로 이 목록으로 되돌림.
-pub const KR_TOP50: &[&str] = &[
+pub const KR_TOP30: &[&str] = &[
     "005930", "000660", "402340", "373220", "009150", "207940", "005380", "032830", "105560", "068270", //
     "028260", "034730", "055550", "000270", "012330", "006400", "034020", "012450", "086790", "329180", //
-    "066570", "000810", "035420", "010120", "018260", "005490", "316140", "011200", "138040", "298040", //
-    "010130", "267260", "051910", "009540", "015760", "042700", "033780", "042660", "086280", "003670", //
-    "096770", "017670", "003550", "024110", "028050", "010140", "006800", "035720", "196170", "272210",
+    "066570", "000810", "035420", "010120", "018260", "005490", "316140", "011200", "138040", "298040",
 ];
 
 /// 어느 목록을 쓸지: kr은 기존 관심종목 파일, us는 미국 시가총액 상위
@@ -175,16 +171,16 @@ pub fn valid_code(c: &str) -> bool {
     !c.is_empty() && c.len() <= 20 && c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '.' || ch == '-')
 }
 
-/// 저장된 관심종목 (파일이 없으면 국내 시가총액 상위 50)
+/// 저장된 관심종목 (파일이 없으면 국내 시가총액 상위 30)
 pub fn load() -> Result<Vec<String>> {
     load_market(Market::Kr)
 }
 
-/// 목록 읽기. 파일이 아직 없으면 기본 시가총액 상위 50 (kr은 국내, us는 미국)
+/// 목록 읽기. 파일이 아직 없으면 기본 시가총액 상위 30 (kr은 국내, us는 미국)
 pub fn load_market(m: Market) -> Result<Vec<String>> {
     let fallback = || match m {
-        Market::Kr => KR_TOP50.iter().map(|s| s.to_string()).collect(),
-        Market::Us => US_TOP50.iter().map(|s| s.to_string()).collect(),
+        Market::Kr => KR_TOP30.iter().map(|s| s.to_string()).collect(),
+        Market::Us => US_TOP30.iter().map(|s| s.to_string()).collect(),
     };
     let Some(path) = market_path(m) else { return Ok(fallback()) };
     match std::fs::read_to_string(&path) {
@@ -1096,9 +1092,9 @@ mod tests {
         assert_eq!(split_market(&a), (Market::Kr, &a[1..]));
         let a = s(&["AAPL"]);
         assert_eq!(split_market(&a), (Market::Kr, &a[..]));
-        assert_eq!(US_TOP50.len(), 50);
-        assert_eq!(KR_TOP50.len(), 50);
-        for list in [US_TOP50, KR_TOP50] {
+        assert_eq!(US_TOP30.len(), 30);
+        assert_eq!(KR_TOP30.len(), 30);
+        for list in [US_TOP30, KR_TOP30] {
             for (i, c) in list.iter().enumerate() {
                 assert!(valid_code(c), "{c}");
                 assert!(!list[..i].contains(c), "중복 {c}");
