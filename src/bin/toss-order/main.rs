@@ -15,6 +15,9 @@
 //!                                                                 보유분 익절: 평균단가(또는 기준가) +3%에 매도
 //!   toss-order sd <종목> [수량] [-p 가격]                          250일 일간 수익률 표준편차(σ)만큼 비용 빼고 수익 나면 자동 매도:
 //!                                                                 수량 없으면 σ·익절가만 보여 주고, 있으면 지정가(기본 현재가) 매수 + 익절 OTO
+//!   sd·sdma 앞에 숫자를 붙이면 σ 산출기간(거래일): toss-order sdma 30 <종목> (기본 250, --days N과 같음)
+//!   toss-order sdma <종목> [수량|all]                              시장가 매수(기본 매수가능 금액 전부) → 체결되면 보유수량 전부를
+//!                                                                 평균단가 기준 σ 익절 지정가 매도 조건주문으로 자동 등록 (확인 y 한 번)
 //!   --take-profit sigma / take-profit <종목> sigma                   σ 익절을 buy·보유분·strategy에도 (1.5sigma처럼 배수 가능)
 //!   toss-order list --cond [--closed] [종목]                      조건주문 목록
 //!   toss-order cancel --cond <조건주문ID>                         조건주문 취소 (이미 나간 주문은 그대로)
@@ -72,16 +75,33 @@ async fn main() -> Result<()> {
         println!("{USAGE}");
         return Ok(());
     };
-    let args = parse(&argv[1..])?;
+    let mut args = parse(&argv[1..])?;
     if !matches!(
         cmd.as_str(),
-        "buy" | "sell" | "list" | "ls" | "cancel" | "take-profit" | "tp" | "sd" | "signal" | "strategy" | "backtest"
+        "buy"
+            | "sell"
+            | "list"
+            | "ls"
+            | "cancel"
+            | "take-profit"
+            | "tp"
+            | "sd"
+            | "sdma"
+            | "signal"
+            | "strategy"
+            | "backtest"
     ) {
         bail!("알 수 없는 명령: {cmd}\n\n{USAGE}");
     }
 
+    if matches!(cmd.as_str(), "sd" | "sdma") {
+        sigma::take_days_prefix(&mut args)?;
+    }
     if cmd == "sd" && args.positional.is_empty() {
         bail!("종목이 필요합니다: toss-order sd <종목> [수량] [-p 가격]\n\n{USAGE}");
+    }
+    if cmd == "sdma" && args.positional.is_empty() {
+        bail!("종목이 필요합니다: toss-order sdma <종목> [수량|all]\n\n{USAGE}");
     }
 
     // 주문 본문은 인증 전에 만들고 검증한다 → 입력 오류는 키 없이도 바로 드러남
@@ -150,6 +170,7 @@ async fn main() -> Result<()> {
         }
         "take-profit" | "tp" => take_profit(&mut api, &args).await,
         "sd" => sigma::sd(&mut api, &args).await,
+        "sdma" => sigma::sdma(&mut api, &args).await,
         "signal" => signal(&mut api, strat.as_ref().expect("위에서 만듦")).await,
         "strategy" => strategy(&mut api, strat.as_ref().expect("위에서 만듦")).await,
         "backtest" => backtest(&mut api, strat.as_ref().expect("위에서 만듦")).await,

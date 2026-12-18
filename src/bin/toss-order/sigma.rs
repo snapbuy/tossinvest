@@ -12,18 +12,48 @@
 use anyhow::{anyhow, bail, Result};
 use toss_ticker::{candles::Candle, is_kr, normalize_code, prob};
 
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
 use crate::{
-    api::{client_order_id, Api},
-    cli::{expire_date, percent, today_kst, Args, USAGE},
-    cond::{build_oto, place_oto},
+    api::{client_order_id, Api, COND_PATH},
+    cli::{confirm, expire_date, is_all, percent, today_kst, Args, USAGE},
+    cond::{build_oto, build_take_profit, place_oto, print_cond_dry_run},
+    order::{held_quantity, print_dry_run},
     price::{fmt_price, take_profit_price, tick},
     strategy::date,
 };
 
-/// σ를 계산할 일간 수익률 개수 (거래일)
+/// σ를 계산할 일간 수익률 개수 (거래일) 기본값. `sd 30 <종목>`이나 `--days 30`으로 바꾼다
 pub const SIGMA_DAYS: usize = 250;
-/// 상장 직후처럼 일봉이 적으면 σ가 불안정하므로 이보다 적으면 거부
+/// 산출기간 허용 범위 (거래일)
+pub const SIGMA_DAYS_RANGE: std::ops::RangeInclusive<usize> = 10..=1000;
+/// 상장 직후처럼 일봉이 적으면 σ가 불안정하므로 이보다 적으면 거부 (산출기간이 더 짧으면 그 기간만큼)
 pub const MIN_RETURNS: usize = 60;
+
+/// σ 산출기간: --days, 없으면 250
+pub fn sigma_days(a: &Args) -> Result<usize> {
+    let d = a.days.unwrap_or(SIGMA_DAYS);
+    if !SIGMA_DAYS_RANGE.contains(&d) {
+        bail!("σ 산출기간은 {}~{}거래일로 지정하세요: {d}", SIGMA_DAYS_RANGE.start(), SIGMA_DAYS_RANGE.end());
+    }
+    Ok(d)
+}
+
+/// `sd 30 <종목> ...` / `sdma 30 <종목> ...`: 맨 앞 숫자(4자리 이하)를 σ 산출기간으로 떼어 --days에 넣는다.
+/// 국내 종목코드는 6자리라 겹치지 않는다. 종목 하나만 있으면 그대로 둔다.
+pub fn take_days_prefix(a: &mut Args) -> Result<()> {
+    let is_days =
+        a.positional.len() >= 2 && a.positional[0].len() <= 4 && a.positional[0].chars().all(|c| c.is_ascii_digit());
+    if is_days {
+        if a.days.is_some() {
+            bail!("σ 산출기간을 두 번 지정했습니다 ({}와 --days)", a.positional[0]);
+        }
+        a.days = Some(a.positional.remove(0).parse()?);
+    }
+    sigma_days(a).map(|_| ())
+}
 
 /// --take-profit 값: 고정 수익률(%) 또는 σ 배수
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -105,13 +135,13 @@ impl SigmaTp {
     }
 }
 
-/// 오래된 봉이 먼저인 일봉 → 최근 SIGMA_DAYS개 일간 수익률의 σ
-pub fn sigma_from_candles(cs: &[Candle], k: f64, fee: f64) -> Option<SigmaTp> {
-    let start = cs.len().saturating_sub(SIGMA_DAYS + 1);
+/// 오래된 봉이 먼저인 일봉 → 최근 days개 일간 수익률의 σ
+pub fn sigma_from_candles(cs: &[Candle], k: f64, fee: f64, days: usize) -> Option<SigmaTp> {
+    let start = cs.len().saturating_sub(days + 1);
     let cs = &cs[start..];
     let rs: Vec<(&str, f64)> =
         cs.windows(2).filter(|w| w[0].c > 0.0).map(|w| (w[1].ts.as_str(), (w[1].c / w[0].c - 1.0) * 100.0)).collect();
-    if rs.len() < MIN_RETURNS {
+    if rs.len() < MIN_RETURNS.min(days) {
         return None;
     }
     let n = rs.len() as f64;
@@ -124,13 +154,11 @@ pub fn sigma_from_candles(cs: &[Candle], k: f64, fee: f64) -> Option<SigmaTp> {
 }
 
 /// 일봉을 받아 σ 익절 수익률 계산 (끝난 봉만)
-pub async fn fetch_sigma(api: &mut Api, symbol: &str, k: f64, fee: f64) -> Result<SigmaTp> {
-    let cs = crate::strategy::signal_candles(api, symbol, SIGMA_DAYS + 1, false).await?;
-    sigma_from_candles(&cs, k, fee).ok_or_else(|| {
-        anyhow!(
-            "{symbol}: 일봉이 {}개뿐이라 표준편차를 계산할 수 없습니다 (수익률 {MIN_RETURNS}개 이상 필요)",
-            cs.len()
-        )
+pub async fn fetch_sigma(api: &mut Api, symbol: &str, k: f64, fee: f64, days: usize) -> Result<SigmaTp> {
+    let cs = crate::strategy::signal_candles(api, symbol, days + 1, false).await?;
+    let min = MIN_RETURNS.min(days);
+    sigma_from_candles(&cs, k, fee, days).ok_or_else(|| {
+        anyhow!("{symbol}: 일봉이 {}개뿐이라 표준편차를 계산할 수 없습니다 (수익률 {min}개 이상 필요)", cs.len())
     })
 }
 
@@ -160,7 +188,7 @@ pub async fn sd(api: &mut Api, a: &Args) -> Result<()> {
     }
     let expire = expire_date(a.expire.as_deref(), today_kst())?;
 
-    let s = fetch_sigma(api, &symbol, k, fee).await?;
+    let s = fetch_sigma(api, &symbol, k, fee, sigma_days(a)?).await?;
     println!("{}", s.detail(&symbol));
 
     let price = match price_arg {
@@ -193,6 +221,206 @@ pub async fn sd(api: &mut Api, a: &Args) -> Result<()> {
     };
     let (body, summary) = build_oto(&args, &client_order_id(), &expire, Some(&s))?;
     place_oto(api, &args, body, summary).await
+}
+
+/// sdma 전량 매수 수량 계산 때 시장가 체결가 상승·비용에 대비해 남겨 두는 여유 (%)
+pub const SDMA_BUFFER_PCT: f64 = 1.0;
+/// sdma 시장가 매수 체결을 기다리는 최대 시간
+pub const SDMA_FILL_WAIT: Duration = Duration::from_secs(60);
+
+/// 매수가능 금액으로 살 수 있는 정수 수량: floor(현금 / (현재가 × (1 + 여유 + 비용)))
+pub fn all_in_qty(cash: f64, last: f64, fee_pct: f64) -> u64 {
+    if !(cash > 0.0 && last > 0.0) {
+        return 0;
+    }
+    (cash / (last * (1.0 + (SDMA_BUFFER_PCT + fee_pct) / 100.0))).floor() as u64
+}
+
+/// 주문 조회 응답 → (체결수량, 끝난 주문인지)
+pub fn fill_state(o: &Value) -> (f64, bool) {
+    let n = |v: &Value| v.as_str().and_then(|s| s.replace(',', "").parse::<f64>().ok()).unwrap_or(0.0);
+    let filled = n(&o["execution"]["filledQuantity"]);
+    let qty = n(&o["quantity"]);
+    let status = o["status"].as_str().unwrap_or_default().to_uppercase();
+    let done = (qty > 0.0 && filled >= qty)
+        || ["CANCEL", "REJECT", "EXPIRE", "FAIL", "CLOSED"].iter().any(|w| status.contains(w))
+        || (status.contains("FILLED") && !status.contains("PARTIAL"));
+    (filled, done)
+}
+
+fn num(v: &Value) -> Option<f64> {
+    v.as_str().and_then(|s| s.replace(',', "").parse::<f64>().ok())
+}
+
+/// `sdma <종목> [수량|all]`: 시장가로 (기본 매수가능 금액 전부) 사고, 체결되면 보유수량 전부를
+/// 평균단가 × (1+비용) × (1+σ) 지정가 매도 조건주문으로 자동 등록한다. 확인(`y`)은 한 번에 받는다.
+pub async fn sdma(api: &mut Api, a: &Args) -> Result<()> {
+    let symbol = normalize_code(a.positional.first().ok_or_else(|| anyhow!("종목이 필요합니다\n\n{USAGE}"))?);
+    if a.positional.len() > 2 {
+        bail!("인자가 너무 많습니다: {:?} (sdma <종목> [수량|all])", &a.positional[2..]);
+    }
+    if a.price.is_some() || a.amount.is_some() || a.tif.is_some() || a.market || a.base.is_some() {
+        bail!("sdma는 시장가 매수 전용이라 -p·--amount·--tif·--market·--base를 받지 않습니다 (지정가는 `sd`)");
+    }
+    let k = match a.take_profit.as_deref().map(parse_tp).transpose()? {
+        None => 1.0,
+        Some(TpSpec::Sigma(k)) => k,
+        Some(TpSpec::Pct(_)) => bail!("sdma의 --take-profit은 σ 배수만 받습니다 (예: 1.5sigma)"),
+    };
+    let want = a.positional.get(1).filter(|s| !is_all(s)).map(|q| crate::cli::decimal(q, "수량")).transpose()?;
+    if want.as_deref().is_some_and(|q| q.contains('.')) {
+        bail!("sdma는 정수 수량만 가능합니다 (소수점 보유분은 익절 조건주문이 거절됨)");
+    }
+    let kr = is_kr(&symbol);
+    let currency = if kr { "KRW" } else { "USD" };
+    let fee = fee_pct(a.fee.as_deref(), kr)?;
+    let expire = expire_date(a.expire.as_deref(), today_kst())?;
+
+    let s = fetch_sigma(api, &symbol, k, fee, sigma_days(a)?).await?;
+    println!("{}", s.detail(&symbol));
+
+    let account = api.account(a.account).await?;
+    let last = api
+        .get("/api/v1/prices", &[("symbols", &symbol)], None)
+        .await
+        .ok()
+        .and_then(|v| num(&v[0]["lastPrice"]))
+        .filter(|p| *p > 0.0)
+        .ok_or_else(|| anyhow!("{symbol} 현재가를 받지 못했습니다"))?;
+    let cash_s = api
+        .get("/api/v1/buying-power", &[("currency", currency)], Some(account))
+        .await
+        .ok()
+        .and_then(|v| v["cashBuyingPower"].as_str().map(String::from));
+    let cash = cash_s.as_deref().and_then(|c| c.replace(',', "").parse::<f64>().ok());
+    let held_before: f64 = api
+        .get("/api/v1/holdings", &[("symbol", &symbol)], Some(account))
+        .await
+        .ok()
+        .and_then(|v| held_quantity(&v, &symbol))
+        .and_then(|q| q.replace(',', "").parse().ok())
+        .unwrap_or(0.0);
+
+    let qty = match &want {
+        Some(q) => q.clone(),
+        None => {
+            let cash = cash.ok_or_else(|| anyhow!("매수가능 금액을 조회하지 못했습니다. 수량을 지정하세요"))?;
+            let q = all_in_qty(cash, last, fee);
+            if q == 0 {
+                bail!(
+                    "매수가능 {} {currency}로는 {symbol}을(를) 1주도 살 수 없습니다 (현재가 {})",
+                    cash_s.as_deref().unwrap_or("-"),
+                    fmt_price(last, kr)
+                );
+            }
+            q.to_string()
+        }
+    };
+    let est_tp = take_profit_price(last, s.rate(), kr);
+
+    let mut buy = json!({ "clientOrderId": client_order_id(), "symbol": symbol, "side": "BUY", "orderType": "MARKET", "quantity": qty });
+    if a.high_value {
+        buy["confirmHighValueOrder"] = json!(true);
+    }
+
+    println!("\n\x1b[35m━━━━━━━━━━ σ 익절 시장가 매수 확인 (sdma) ━━━━━━━━━━\x1b[0m");
+    println!("  종목      {symbol}");
+    println!(
+        "  1) 매수    \x1b[31m시장가 {qty}주\x1b[0m{}",
+        if want.is_none() {
+            format!(" (매수가능 금액 전부, 여유 {SDMA_BUFFER_PCT}%+비용 남김)")
+        } else {
+            String::new()
+        }
+    );
+    println!("  2) 매도    체결되면 보유수량 전부를 평균단가 {} 지정가 매도 조건주문으로 자동 등록", s.label());
+    println!("  현재가    {} {currency} → 이 값에 체결되면 감시가 약 {est_tp} {currency}", fmt_price(last, kr));
+    println!("  예상금액  약 {:.2} {currency} (시장가라 달라질 수 있음)", last * qty.parse::<f64>().unwrap_or(0.0));
+    println!("  매수가능  {} {currency}", cash_s.as_deref().unwrap_or("-"));
+    if held_before > 0.0 {
+        println!("  \x1b[33m주의: 이미 {held_before}주 보유 중입니다. 매도는 기존 보유분까지 합친 전량, 합친 평균단가 기준입니다\x1b[0m");
+    }
+    println!("  만료일    {expire} (매도 조건주문)");
+    println!("  계좌      accountSeq {account}");
+    println!("\x1b[35m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\x1b[0m");
+
+    if a.dry_run {
+        print_dry_run(&buy)?;
+        println!("(체결 후) POST {COND_PATH}: 보유수량 전부, 평균단가 +{:.2}% 지정가 매도", s.rate());
+        return Ok(());
+    }
+    if !confirm("\n시장가 매수 후 익절 매도 조건주문까지 자동으로 등록할까요?")? {
+        println!("취소했습니다. 주문을 보내지 않았습니다.");
+        return Ok(());
+    }
+
+    let r = api.post("/api/v1/orders", account, &buy).await?;
+    let order_id = r["orderId"].as_str().unwrap_or_default().to_string();
+    println!("\n매수 주문 접수됨  orderId {order_id}");
+
+    // 체결 대기
+    let path = format!("/api/v1/orders/{}", crate::cli::check_id(&order_id)?);
+    let started = std::time::Instant::now();
+    let mut filled = 0.0;
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if let Ok(o) = api.get(&path, &[], Some(account)).await {
+            let (f, done) = fill_state(&o);
+            filled = f;
+            if done {
+                break;
+            }
+        }
+        if started.elapsed() >= SDMA_FILL_WAIT {
+            break;
+        }
+    }
+    let manual = format!("toss-order take-profit {symbol} {k}sigma all");
+    if filled <= 0.0 {
+        println!(
+            "\x1b[33m{}초 안에 체결되지 않아 익절 조건주문은 등록하지 않았습니다 (장 시작 전이면 장 시작 후 체결됩니다).\x1b[0m\n               체결 확인 후 직접 등록하세요: {manual}",
+            SDMA_FILL_WAIT.as_secs()
+        );
+        return Ok(());
+    }
+    println!("체결 {filled}주");
+
+    let h = api.get("/api/v1/holdings", &[("symbol", &symbol)], Some(account)).await?;
+    let item = h["items"]
+        .as_array()
+        .and_then(|v| v.iter().find(|i| i["symbol"].as_str().map(normalize_code).as_deref() == Some(symbol.as_str())))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let held = num(&item["quantity"]).unwrap_or(0.0);
+    let avg = num(&item["averagePurchasePrice"]).filter(|p| *p > 0.0);
+    let (Some(avg), true) = (avg, held >= 1.0) else {
+        println!("\x1b[33m보유수량·평균단가를 아직 확인하지 못해 익절 조건주문을 등록하지 않았습니다.\x1b[0m\n  직접 등록하세요: {manual}");
+        return Ok(());
+    };
+    let sell_qty = held.floor();
+    if sell_qty < held {
+        println!("  소수점 보유분 {:.6}주는 조건주문이 받지 않아 {sell_qty}주만 겁니다", held - sell_qty);
+    }
+    let body = build_take_profit(&symbol, &format!("{sell_qty}"), avg, s.rate(), false, &expire, &client_order_id());
+    let tp = body["first"]["triggerPrice"].as_str().unwrap_or("-").to_string();
+    match api.post(COND_PATH, account, &body).await {
+        Ok(r) => {
+            println!(
+                "익절 조건주문 등록됨: {sell_qty}주, 평균단가 {} → {tp} {currency} ({}) 지정가 매도, ~{expire}",
+                fmt_price(avg, kr),
+                s.label()
+            );
+            println!("  conditionalOrderId  {}", r["conditionalOrderId"].as_str().unwrap_or("-"));
+            if filled < qty.parse::<f64>().unwrap_or(0.0) {
+                println!("  \x1b[33m매수가 일부({filled}/{qty}주)만 체결됐습니다. 나머지가 체결되면 기존 조건주문을 취소하고 다시 등록하세요: {manual}\x1b[0m");
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let _ = print_cond_dry_run(&body);
+            Err(e.context(format!("매수는 체결됐지만 익절 조건주문 등록에 실패했습니다. 직접 등록하세요: {manual}")))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -246,12 +474,12 @@ mod tests {
         }
         // 앞쪽에 큰 변동을 넣어도 최근 250개만 쓰면 영향 없음
         closes[1] = 200.0;
-        let s = sigma_from_candles(&candles(&closes), 1.0, 0.23).unwrap();
+        let s = sigma_from_candles(&candles(&closes), 1.0, 0.23, SIGMA_DAYS).unwrap();
         assert_eq!(s.n, SIGMA_DAYS);
         assert!((s.std - 1.0).abs() < 0.01, "{}", s.std);
         // (1.0023)(1+σ) - 1
         assert!((s.rate() - ((1.0023 * (1.0 + s.std / 100.0)) - 1.0) * 100.0).abs() < 1e-12);
-        let s2 = sigma_from_candles(&candles(&closes), 2.0, 0.0).unwrap();
+        let s2 = sigma_from_candles(&candles(&closes), 2.0, 0.0, SIGMA_DAYS).unwrap();
         assert!((s2.rate() - 2.0 * s2.std).abs() < 1e-12);
         assert!(s.label().contains("250일 σ") && s2.label().contains("2×σ"), "{} / {}", s.label(), s2.label());
     }
@@ -274,12 +502,66 @@ mod tests {
     }
 
     #[test]
+    fn all_in_quantity_leaves_buffer() {
+        // 1,000,000원 / (70,000 × 1.0123) = 14.11 → 14주
+        assert_eq!(all_in_qty(1_000_000.0, 70_000.0, 0.23), 14);
+        assert_eq!(all_in_qty(70_000.0, 70_000.0, 0.23), 0); // 딱 1주 값이면 여유가 없어 0
+        assert_eq!(all_in_qty(0.0, 100.0, 0.2), 0);
+        assert_eq!(all_in_qty(1000.0, 0.0, 0.2), 0);
+    }
+
+    #[test]
+    fn fill_state_detects_done() {
+        let o = |q: &str, f: &str, st: &str| json!({"quantity": q, "status": st, "execution": {"filledQuantity": f}});
+        assert_eq!(fill_state(&o("10", "10", "OPEN")), (10.0, true));
+        assert_eq!(fill_state(&o("10", "3", "PARTIALLY_FILLED")), (3.0, false));
+        assert_eq!(fill_state(&o("10", "0", "OPEN")), (0.0, false));
+        assert_eq!(fill_state(&o("10", "0", "REJECTED")), (0.0, true));
+        assert_eq!(fill_state(&o("10", "0", "FILLED")), (0.0, true));
+        assert_eq!(fill_state(&json!({})), (0.0, false));
+    }
+
+    #[test]
+    fn sigma_period_can_be_shortened() {
+        let mut closes = vec![100.0];
+        for i in 0..300 {
+            let last = *closes.last().unwrap();
+            // 최근 30일만 ±3%, 그 전은 ±1%
+            let r = if i >= 270 { 0.03 } else { 0.01 };
+            closes.push(if i % 2 == 0 { last * (1.0 + r) } else { last * (1.0 - r) });
+        }
+        let s30 = sigma_from_candles(&candles(&closes), 1.0, 0.0, 30).unwrap();
+        assert_eq!(s30.n, 30);
+        assert!((s30.std - 3.0).abs() < 0.1, "{}", s30.std);
+        assert!(s30.label().contains("30일 σ"), "{}", s30.label());
+        // 30일이면 수익률 30개만 있어도 됨
+        assert!(sigma_from_candles(&candles(&closes[..31]), 1.0, 0.0, 30).is_some());
+        assert!(sigma_from_candles(&candles(&closes[..30]), 1.0, 0.0, 30).is_none());
+    }
+
+    #[test]
+    fn days_prefix() {
+        let t = |s: &str| {
+            let mut a = crate::cli::tests::args(s);
+            take_days_prefix(&mut a).map(|_| (a.days, a.positional))
+        };
+        assert_eq!(t("30 005930").unwrap(), (Some(30), vec!["005930".to_string()]));
+        assert_eq!(t("120 aapl 3").unwrap(), (Some(120), vec!["aapl".to_string(), "3".to_string()]));
+        assert_eq!(t("005930 10").unwrap(), (None, vec!["005930".to_string(), "10".to_string()]));
+        assert_eq!(t("005930").unwrap(), (None, vec!["005930".to_string()]));
+        assert_eq!(t("005930 --days 60").unwrap().0, Some(60));
+        assert!(t("5 005930").is_err()); // 10거래일 미만
+        assert!(t("30 005930 --days 60").is_err()); // 두 번 지정
+        assert!(t("005930 --days 2000").is_err());
+    }
+
+    #[test]
     fn sigma_needs_enough_history() {
         let closes: Vec<f64> = (0..MIN_RETURNS).map(|i| 100.0 + (i % 3) as f64).collect();
-        assert!(sigma_from_candles(&candles(&closes), 1.0, 0.2).is_none()); // 수익률 59개
+        assert!(sigma_from_candles(&candles(&closes), 1.0, 0.2, SIGMA_DAYS).is_none()); // 수익률 59개
         let closes: Vec<f64> = (0..=MIN_RETURNS).map(|i| 100.0 + (i % 3) as f64).collect();
-        assert_eq!(sigma_from_candles(&candles(&closes), 1.0, 0.2).unwrap().n, MIN_RETURNS);
-        assert!(sigma_from_candles(&candles(&[100.0; 100]), 1.0, 0.2).is_none());
+        assert_eq!(sigma_from_candles(&candles(&closes), 1.0, 0.2, SIGMA_DAYS).unwrap().n, MIN_RETURNS);
+        assert!(sigma_from_candles(&candles(&[100.0; 100]), 1.0, 0.2, SIGMA_DAYS).is_none());
         // 변동 0
     }
 }
