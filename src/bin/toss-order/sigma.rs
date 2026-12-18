@@ -117,6 +117,11 @@ impl SigmaTp {
         format!("+{:.2}% ({}일 {k}σ {:.2}% + 비용 {}%)", self.rate(), self.n, self.k * self.std, self.fee)
     }
 
+    /// `sd <종목>`(수량 없음) 출력: σ 한 줄
+    pub fn sigma_line(&self, symbol: &str) -> String {
+        format!("{symbol} {}일 σ {:.2}% ({} ~ {})", self.n, self.std, date(&self.from), date(&self.to))
+    }
+
     pub fn detail(&self, symbol: &str) -> String {
         format!(
             "{symbol} 변동성 익절: {} ~ {} 일간 수익률 {}개의 표준편차 σ = {:.2}%\n  \
@@ -162,7 +167,7 @@ pub async fn fetch_sigma(api: &mut Api, symbol: &str, k: f64, fee: f64, days: us
     })
 }
 
-/// `sd <종목> [수량] [-p 가격]`: 수량이 없으면 σ와 지금 사면 걸릴 익절가만 보여 주고,
+/// `sd [기간] <종목> [수량] [-p 가격]`: 수량이 없으면 σ 값만 보여 주고,
 /// 수량이 있으면 지정가(기본 현재가) 매수 + 체결 후 σ 익절 매도(OTO) 조건주문을 낸다
 pub async fn sd(api: &mut Api, a: &Args) -> Result<()> {
     let symbol = normalize_code(a.positional.first().ok_or_else(|| anyhow!("종목이 필요합니다\n\n{USAGE}"))?);
@@ -189,6 +194,11 @@ pub async fn sd(api: &mut Api, a: &Args) -> Result<()> {
     let expire = expire_date(a.expire.as_deref(), today_kst())?;
 
     let s = fetch_sigma(api, &symbol, k, fee, sigma_days(a)?).await?;
+    // 수량이 없으면 σ 값만 보여 주고 끝 (주문 없음)
+    let Some(qty) = qty else {
+        println!("{}", s.sigma_line(&symbol));
+        return Ok(());
+    };
     println!("{}", s.detail(&symbol));
 
     let price = match price_arg {
@@ -208,10 +218,6 @@ pub async fn sd(api: &mut Api, a: &Args) -> Result<()> {
     let src = if a.price.is_some() { "지정가" } else { "현재가" };
     println!("  {src} {price} {currency}에 사면 → {tp} {currency}에 자동 매도 ({})", s.label());
 
-    let Some(qty) = qty else {
-        println!("\n주문하려면 수량을 붙이세요: toss-order sd {symbol} <수량> [-p 가격]");
-        return Ok(());
-    };
     let args = Args {
         positional: vec![symbol, qty],
         price: Some(price),
@@ -534,6 +540,7 @@ mod tests {
         assert_eq!(s30.n, 30);
         assert!((s30.std - 3.0).abs() < 0.1, "{}", s30.std);
         assert!(s30.label().contains("30일 σ"), "{}", s30.label());
+        assert!(s30.sigma_line("005930").starts_with("005930 30일 σ 3.0"), "{}", s30.sigma_line("005930"));
         // 30일이면 수익률 30개만 있어도 됨
         assert!(sigma_from_candles(&candles(&closes[..31]), 1.0, 0.0, 30).is_some());
         assert!(sigma_from_candles(&candles(&closes[..30]), 1.0, 0.0, 30).is_none());
