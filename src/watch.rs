@@ -522,7 +522,7 @@ pub(crate) fn clip(s: &str, n: usize) -> String {
 pub fn render_table(rows: &[Row], color: bool) -> String {
     let (red, blue, rst) = if color { ("\x1b[31m", "\x1b[34m", "\x1b[0m") } else { ("", "", "") };
     let mut out = format!(
-        "{} {} {} {} {} {} {} {} {}  {}\n",
+        "{} {} {} {} {} {} {} {} {}\n",
         right("", 3),
         left("종목", 8),
         left("종목명", 20),
@@ -531,10 +531,9 @@ pub fn render_table(rows: &[Row], color: bool) -> String {
         right("등락률", 9),
         right("EPS", 10),
         right("PER", 7),
-        right("RSI(14)", 7),
-        "시각"
+        right("RSI(14)", 7)
     );
-    out += &"-".repeat(109);
+    out += &"-".repeat(97);
     out += "\n";
     for (i, r) in rows.iter().enumerate() {
         let krw = r.krw();
@@ -573,13 +572,10 @@ pub fn render_table(rows: &[Row], color: bool) -> String {
             Some(-1) if color => (blue, rst),
             _ => ("", ""),
         };
-        let ts = if r.from_close {
-            format!("{} 종가", r.ts.get(..10).unwrap_or(&r.ts))
-        } else {
-            r.ts.get(11..19).unwrap_or(&r.ts).to_string()
-        };
+        // 현재가가 없어 최근 일봉 종가로 대신한 종목은 가격 뒤에 *
+        let price = if r.from_close && r.price.is_some() { format!("{price}*") } else { price };
         out += &format!(
-            "{} {} {} {c}{} {} {}{rst} {} {} {rc}{}{rr}  {ts}\n",
+            "{} {} {} {c}{} {} {}{rst} {} {} {rc}{}{rr}\n",
             right(&(i + 1).to_string(), 3),
             left(&r.code, 8),
             left(&clip(&r.name, 20), 20),
@@ -804,7 +800,7 @@ pub fn run_local(cmd: &Cmd, m: Market) -> Result<bool> {
 pub fn footnote(rows: &[Row], price_err: Option<&str>) -> String {
     let mut out = String::new();
     if rows.iter().any(|r| r.from_close) {
-        out += "\n* 시각에 \"종가\"가 붙은 종목은 현재가가 없어 최근 일봉 종가로 표시 (휴장·장 마감)";
+        out += "\n* 현재가 뒤에 *가 붙은 종목은 현재가가 없어 최근 일봉 종가로 표시 (휴장·장 마감)";
     }
     let missing: Vec<&str> = rows.iter().filter(|r| r.price.is_none()).map(|r| r.code.as_str()).collect();
     if !missing.is_empty() {
@@ -1154,7 +1150,7 @@ mod tests {
         assert!(r.from_close);
         assert!(r.krw());
         let t = render_table(std::slice::from_ref(&r), false);
-        assert!(t.contains("2026-12-11 종가"), "{t}");
+        assert!(t.contains("56,500*"), "{t}");
         assert!(t.contains("+1.25%"), "{t}");
         assert!(footnote(&[r], None).contains("종가"));
         // 현재가가 오면 그걸 쓰고 종가 표시는 안 함
@@ -1191,7 +1187,7 @@ mod tests {
         assert!(t.contains("56,500"), "{t}");
         assert!(t.contains("▲700"), "{t}");
         assert!(t.contains("+1.25%"), "{t}");
-        assert!(t.contains("15:30:00"), "{t}");
+        assert!(!t.contains("15:30:00") && !t.contains("시각"), "{t}");
         assert!(t.contains("$190.50"), "{t}");
         assert!(t.contains("▼4.50"), "{t}");
         assert!(t.contains("-2.31%"), "{t}");
