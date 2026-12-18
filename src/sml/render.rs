@@ -15,6 +15,9 @@ const YELLOW: &str = "\x1b[33m";
 const DIM: &str = "\x1b[2m";
 const BOLD: &str = "\x1b[1m";
 const RST: &str = "\x1b[0m";
+const SEL_TRAIL: &str = "\x1b[1;33m"; // 선택한 종목 궤적: 굵은 노랑
+const SEL_RED: &str = "\x1b[1;31m";
+const SEL_BLUE: &str = "\x1b[1;34m";
 
 /// 알파가 이보다 큰 종목(과 궤적의 과거 위치)은 그래프에 그리지 않는다 (소수, 1.0 = +100%). 표에는 남긴다
 pub(super) const MAX_PLOT_ALPHA: f64 = 1.0;
@@ -27,6 +30,26 @@ fn plotted(s: &Sml, p: &Point) -> bool {
 pub fn marker(i: usize) -> char {
     const S: &[u8] = b"123456789ABCDEFGHIJKLNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     S.get(i).map(|&b| b as char).unwrap_or('+')
+}
+
+/// 원문자 기호 (선택한 종목 표시): 1→①, A→Ⓐ, a→ⓐ
+pub fn circled(c: char) -> char {
+    let base = match c {
+        '1'..='9' => 0x2460 + (c as u32 - '1' as u32),
+        'A'..='Z' => 0x24B6 + (c as u32 - 'A' as u32),
+        'a'..='z' => 0x24D0 + (c as u32 - 'a' as u32),
+        _ => return '⊕',
+    };
+    char::from_u32(base).unwrap_or('⊕')
+}
+
+fn is_circled(ch: char) -> bool {
+    matches!(ch as u32, 0x2460..=0x2468 | 0x24B6..=0x24E9) || ch == '⊕'
+}
+
+/// 기호 키 → 종목 번호 (marker의 역)
+pub fn marker_index(c: char) -> Option<usize> {
+    (0..62).find(|&i| marker(i) == c)
 }
 
 fn pctf(x: f64) -> String {
@@ -107,12 +130,13 @@ pub(super) fn arrow(dx: isize, dy: isize) -> char {
 /// SML 그래프 + 표. width·height는 그래프 영역(축 라벨 포함) 크기
 #[cfg(test)]
 pub fn render(s: &Sml, width: usize, height: usize, color: bool) -> String {
-    let (graph, table) = render_parts(s, width, height, color);
+    let (graph, table) = render_parts(s, width, height, color, None);
     graph + &table
 }
 
-/// (그래프·범례, 종목 표). 표는 머리줄 1줄 + 종목마다 1줄 + 제외 종목마다 1줄 + 각주
-pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool) -> (String, String) {
+/// (그래프·범례, 종목 표). 표는 머리줄 1줄 + 종목마다 1줄 + 제외 종목마다 1줄 + 각주.
+/// `sel`은 강조할 종목 번호: 궤적을 굵은 노랑으로, 기호를 원문자로 그린다
+pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool, sel: Option<usize>) -> (String, String) {
     let (b, d, r) = if color { (BOLD, DIM, RST) } else { ("", "", "") };
     let col = |c: &'static str| if color { c } else { "" };
     let mut out = String::new();
@@ -200,11 +224,18 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool) -> (Strin
     grid[yrow(s.rm)][xcol(1.0)] = ('M', YELLOW);
 
     // 궤적: 과거 위치를 흐린 점선으로 잇고, 지금 위치 바로 앞 칸에 진행 방향 화살표
-    for (_, p) in shown() {
+    // 선택한 종목은 마지막에 그려 다른 궤적 위에 보이게
+    let mut order: Vec<(usize, &Point)> = shown().collect();
+    order.sort_by_key(|(i, _)| Some(*i) == sel);
+    for (i, p) in order {
         let past = trail(p);
         if past.is_empty() {
             continue;
         }
+        let picked = Some(i) == sel;
+        let style = if picked { SEL_TRAIL } else { DIM };
+        // 선택한 궤적은 다른 종목 궤적 칸도 덮어씀
+        let other_trail = |ch: char| picked && matches!(ch, '⋅' | '∘' | '→' | '←' | '↑' | '↓' | '↗' | '↘' | '↖' | '↙');
         let mut cells: Vec<(usize, usize)> = past.iter().map(|&(b, a)| (xcol(b), yrow(s.expected(b) + a))).collect();
         cells.push((xcol(p.beta), yrow(s.plot_y(p))));
         let free = |ch: char| matches!(ch, ' ' | '┈' | '┊' | '·');
@@ -218,13 +249,13 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool) -> (Strin
         }
         let cur = *cells.last().expect("지금 위치");
         for &(x, y) in &path {
-            if (x, y) != cur && free(grid[y][x].0) && grid[y][x].1 != YELLOW {
-                grid[y][x] = ('⋅', DIM);
+            if (x, y) != cur && (free(grid[y][x].0) || other_trail(grid[y][x].0)) && grid[y][x].1 != YELLOW {
+                grid[y][x] = ('⋅', style);
             }
         }
         for &(x, y) in &cells[..cells.len() - 1] {
-            if (x, y) != cur && (free(grid[y][x].0) || grid[y][x].0 == '⋅') {
-                grid[y][x] = ('∘', DIM);
+            if (x, y) != cur && (free(grid[y][x].0) || grid[y][x].0 == '⋅' || other_trail(grid[y][x].0)) {
+                grid[y][x] = ('∘', style);
             }
         }
         // 화살표: 경로에서 지금 위치 바로 앞 칸. 방향은 직전 위치 → 지금 (칸 하나 차이보다 덜 들쭉날쭉)
@@ -239,8 +270,9 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool) -> (Strin
             } else {
                 (dx, dy)
             };
-            if free(grid[ay][ax].0) || grid[ay][ax].0 == '⋅' || grid[ay][ax].0 == '∘' {
-                grid[ay][ax] = (arrow(dx, dy), DIM);
+            if free(grid[ay][ax].0) || grid[ay][ax].0 == '⋅' || grid[ay][ax].0 == '∘' || other_trail(grid[ay][ax].0)
+            {
+                grid[ay][ax] = (arrow(dx, dy), style);
             }
         }
     }
@@ -253,13 +285,17 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool) -> (Strin
             let xx = x as isize + dx;
             if xx >= 0 && (xx as usize) < pw {
                 let ch = grid[y][xx as usize].0;
-                if !ch.is_ascii_alphanumeric() && ch != '◆' {
+                if !ch.is_ascii_alphanumeric() && ch != '◆' && !is_circled(ch) {
                     x = xx as usize;
                     break;
                 }
             }
         }
-        grid[y][x] = (marker(i), if above { RED } else { BLUE });
+        grid[y][x] = if Some(i) == sel {
+            (circled(marker(i)), if above { SEL_RED } else { SEL_BLUE })
+        } else {
+            (marker(i), if above { RED } else { BLUE })
+        };
     }
 
     // 출력: y축 라벨은 눈금에 가장 가까운 행에
@@ -336,7 +372,14 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool) -> (Strin
         let exp = s.expected_for(p);
         let alpha = s.alpha(p);
         let py = s.plot_y(p);
-        let c = if alpha >= 0.0 { col(RED) } else { col(BLUE) };
+        let picked = Some(i) == sel;
+        let c = match (alpha >= 0.0, picked) {
+            (true, false) => col(RED),
+            (false, false) => col(BLUE),
+            (true, true) => col(SEL_RED),
+            (false, true) => col(SEL_BLUE),
+        };
+        let mark = if picked { circled(marker(i)) } else { marker(i) };
         let name: String = p.name.chars().take(7).collect();
         let name_cell = padr(&name, 16);
         let code_cell = padr(&p.code, 10);
@@ -366,7 +409,7 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool) -> (Strin
         };
         out += &format!(
             "{c}{:<3}{r}{name_cell}{code_cell}{:>7.2}{:>6.2}{:>10}{:>10}{:>12}{cc}{:>9}{r}{c}{:>10}{r}{}\n",
-            marker(i),
+            mark,
             p.beta,
             p.r2,
             pctf(p.ret),
