@@ -78,6 +78,8 @@ toss-order buy 005930 10 -p 70000 --dry-run    # 보낼 요청만 확인 (전송
 toss-order buy AAPL --amount 100               # 미국 시장가 금액 주문
 toss-order sell AAPL --amount all              # 보유수량 전부 시장가 매도
 toss-order take-profit 005930 3%               # 보유분을 평균단가 +3%에 매도 (조건주문)
+toss-order sd 005930                           # 250일 표준편차(σ)와 지금 사면 걸릴 익절가만 보기
+toss-order sd 005930 10                        # 현재가 지정가 매수 + 체결 후 비용 빼고 +σ 수익에 자동 매도 (OTO)
 toss-order list  /  toss-order list --closed  /  toss-order list --cond
 toss-order cancel <주문ID>
 ```
@@ -85,6 +87,11 @@ toss-order cancel <주문ID>
 - 주문·취소는 확인 화면을 보여 준 뒤 **터미널에서 직접 `y`를 입력해야** 전송됩니다. 파이프나 스크립트에서는 거부합니다.
 - 지정가가 현재가와 10% 넘게 다르거나 예상금액이 매수가능 금액을 넘으면 확인 화면에 경고가 뜹니다.
 - 응답 없이 끊긴 주문은 자동으로 다시 보내지 않습니다. 안내된 `clientOrderId`로 `toss-order list`에서 접수 여부를 먼저 확인하세요.
+- `sd`(변동성 익절): 최근 250거래일 일간 종가 수익률의 표준편차 σ만큼 **비용(수수료·세금)을 빼고** 남는 가격에
+  매도 감시를 겁니다. 감시가 = 매수가 × (1+왕복비용) × (1+σ), 호가 단위로 올림. 왕복비용 기본값은 국내 0.23%,
+  미국 0.2%(`--fee`로 변경). `-p`로 매수가 지정, `--take-profit 1.5sigma`로 배수 변경. 같은 σ 익절을
+  `buy ... -p 가격 --take-profit sigma`, `take-profit <종목> sigma`(보유분), `strategy ... --take-profit sigma`에도 쓸 수 있습니다.
+  σ는 등록할 때 한 번 계산해 고정됩니다(토스 조건주문은 절대 가격만 받음).
 - 전체 옵션은 `toss-order --help`.
 
 ### 매매 전략: 이동평균 교차
