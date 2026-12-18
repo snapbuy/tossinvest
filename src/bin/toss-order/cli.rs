@@ -28,7 +28,8 @@ pub const USAGE: &str = "\
   toss-order sd <종목>                          σ 값만 보기 (주문 없음)
   toss-order sd <종목> <수량> [-p 가격]          지정가(기본 현재가) 매수 + 체결 후 σ 익절 매도 (OTO)
   toss-order sdma <종목> [수량|all]               시장가 매수(기본 매수가능 금액 전부) → 체결되면 보유 전량을
-                                                평균단가 기준 σ 익절 지정가 매도 조건주문으로 자동 등록
+                                                평균단가 기준 σ 익절 매도 조건주문으로 자동 등록
+  toss-order sdma <미국종목> [2.5|--amount 500]  미국은 소수점 매수 가능 (수량 생략 시 매수가능 달러 전부를 소수점으로)
   toss-order buy <종목> <수량> -p 가격 --take-profit sigma     위와 같음 (1.5sigma, 2sd처럼 배수 가능)
   toss-order take-profit <종목> sigma [수량|all]               보유분을 평균단가 기준 σ 익절
     감시가 = 매수가 × (1+왕복비용) × (1+σ). 왕복비용 기본 국내 0.23%, 미국 0.2% (--fee로 변경)
