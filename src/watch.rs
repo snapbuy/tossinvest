@@ -66,7 +66,7 @@ pub const USAGE: &str = "\
     --once           한 번만 표시하고 끝냄 (파이프 출력이면 자동으로 한 번만)
 
   EPS·PER: EPS는 네이버 증권에서 받은 최근 결산 기준, PER은 현재가 ÷ EPS (적자면 -)
-  RSI14:   일봉 종가 14일 RSI (Wilder), 오늘 종가 자리에 현재가를 넣어 실시간 계산.
+  RSI(14): 일봉 종가 14일 RSI (Wilder), 오늘 종가 자리에 현재가를 넣어 실시간 계산.
            현재가가 200일 이동평균보다 위면 빨간색, 아래면 파란색 (일봉이 200개 미만이면 색 없음)
 
   실시간: 터미널에서 실행하면 웹소켓 체결을 받아 현재가·등락을 바로 고칩니다(최대 100종목).
@@ -335,6 +335,8 @@ pub struct Row {
 /// 마지막 봉 종가 자리에 현재가를 넣어 RSI14·200일선을 바로 구할 수 있게 한다.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Tech {
+    /// RSI 기간 (watch는 RSI_PERIOD)
+    pub period: usize,
     /// 직전 거래일 종가
     pub prev_close: f64,
     /// 직전 거래일까지의 평균 상승폭·하락폭 (Wilder 평활). 종가가 RSI_PERIOD개 이하면 None
@@ -346,16 +348,24 @@ pub struct Tech {
 impl Tech {
     /// 종가(오래된 것이 먼저)에서 마지막 하나를 뺀 상태. 마지막 종가는 현재가로 대신한다
     pub fn from_closes(closes: &[f64]) -> Option<Tech> {
+        Self::with_period(closes, RSI_PERIOD)
+    }
+
+    /// RSI 기간을 지정. period가 0이면 None
+    pub fn with_period(closes: &[f64], period: usize) -> Option<Tech> {
+        if period == 0 {
+            return None;
+        }
         let hist = &closes[..closes.len().checked_sub(1)?];
         let prev_close = *hist.last()?;
-        let avg = if hist.len() > RSI_PERIOD {
+        let avg = if hist.len() > period {
             let diffs: Vec<f64> = hist.windows(2).map(|w| w[1] - w[0]).collect();
-            let n = RSI_PERIOD as f64;
+            let n = period as f64;
             let (mut g, mut l) =
-                diffs[..RSI_PERIOD].iter().fold((0.0, 0.0), |(g, l), d| (g + d.max(0.0), l + (-d).max(0.0)));
+                diffs[..period].iter().fold((0.0, 0.0), |(g, l), d| (g + d.max(0.0), l + (-d).max(0.0)));
             g /= n;
             l /= n;
-            for d in &diffs[RSI_PERIOD..] {
+            for d in &diffs[period..] {
                 g = (g * (n - 1.0) + d.max(0.0)) / n;
                 l = (l * (n - 1.0) + (-d).max(0.0)) / n;
             }
@@ -364,13 +374,13 @@ impl Tech {
             None
         };
         let ma_sum = (hist.len() >= MA_PERIOD - 1).then(|| hist[hist.len() - (MA_PERIOD - 1)..].iter().sum());
-        Some(Tech { prev_close, avg, ma_sum })
+        Some(Tech { period, prev_close, avg, ma_sum })
     }
 
-    /// 현재가를 오늘 종가로 본 RSI14 (0~100)
+    /// 현재가를 오늘 종가로 본 RSI (0~100)
     pub fn rsi(&self, price: f64) -> Option<f64> {
         let (g, l) = self.avg?;
-        let n = RSI_PERIOD as f64;
+        let n = self.period as f64;
         let d = price - self.prev_close;
         let g = (g * (n - 1.0) + d.max(0.0)) / n;
         let l = (l * (n - 1.0) + (-d).max(0.0)) / n;
@@ -502,10 +512,10 @@ pub fn render_table(rows: &[Row], color: bool) -> String {
         right("등락률", 9),
         right("EPS", 10),
         right("PER", 7),
-        right("RSI14", 6),
+        right("RSI(14)", 7),
         "시각"
     );
-    out += &"-".repeat(104);
+    out += &"-".repeat(105);
     out += "\n";
     for r in rows {
         let krw = r.krw();
@@ -558,7 +568,7 @@ pub fn render_table(rows: &[Row], color: bool) -> String {
             right(&rate, 9),
             right(&eps, 10),
             right(&per, 7),
-            right(&rsi, 6),
+            right(&rsi, 7),
         );
     }
     out
@@ -1253,10 +1263,10 @@ mod tests {
         let line = |c: &str| t.lines().find(|l| l.starts_with(c)).unwrap().to_string();
         let rsi_up = format!("{:.1}", above.rsi().unwrap());
         let rsi_dn = format!("{:.1}", below.rsi().unwrap());
-        assert!(line("UP").contains(&format!("\x1b[31m{}{rsi_up}\x1b[0m", " ".repeat(6 - rsi_up.len()))), "{t}");
-        assert!(line("DN").contains(&format!("\x1b[34m{}{rsi_dn}\x1b[0m", " ".repeat(6 - rsi_dn.len()))), "{t}");
+        assert!(line("UP").contains(&format!("\x1b[31m{}{rsi_up}\x1b[0m", " ".repeat(7 - rsi_up.len()))), "{t}");
+        assert!(line("DN").contains(&format!("\x1b[34m{}{rsi_dn}\x1b[0m", " ".repeat(7 - rsi_dn.len()))), "{t}");
         assert!(!line("NA").contains("\x1b[31m") && !line("NA").contains("\x1b[34m"), "{t}");
-        assert!(render_table(&[above], false).contains("RSI14"));
+        assert!(render_table(&[above], false).contains("RSI(14)"));
     }
 
     #[test]
