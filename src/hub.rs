@@ -542,6 +542,11 @@ mod tests {
             back,
             json!([{"id":"toss-hub"},{"type":"orderbook:us","codes":["AAPL"]},{"type":"trade:kr","codes":["000660","005930"]}])
         );
+        // 계좌 주문 채널: code가 accountSeq 문자열, 토픽은 personal:order:3
+        let p = parse_declaration(r#"[{"type":"personal:order","codes":["3"]}]"#).unwrap();
+        assert_eq!(p, set(&["personal:order:3"]));
+        let back: Value = serde_json::from_str(&union_declaration(&p)).unwrap();
+        assert_eq!(back, json!([{"id":"toss-hub"},{"type":"personal:order","codes":["3"]}]));
         assert_eq!(parse_declaration("PING"), None);
         assert_eq!(parse_declaration(r#"[{"id":"x"}]"#), Some(BTreeSet::new()));
     }
