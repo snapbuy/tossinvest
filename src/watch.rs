@@ -7,6 +7,7 @@
 //! 터미널에서는 웹소켓 체결(trade)을 구독해 현재가를 실시간으로 고치고, REST로 주기적으로 다시 맞춘다.
 //! 종목명은 GET /api/v1/stocks로 한 번만 조회.
 //! EPS는 토스 API에 없어서 네이버 증권에서 받고(1시간마다 다시 받음), PER은 현재가 ÷ EPS로 계산한다.
+//! RSI14(Wilder)와 200일 이동평균은 같은 일봉 200개로 계산하고, 오늘 봉 종가 자리에 현재가를 넣어 체결마다 다시 계산한다.
 
 use std::{
     collections::HashMap,
@@ -38,6 +39,10 @@ const PING_SECS: u64 = 60;
 const BASE_REFRESH_SECS: u64 = 600;
 const CANDLE_FETCH_CONCURRENCY: usize = 8;
 const EPS_REFRESH_SECS: u64 = 3600; // EPS는 분기마다 바뀌므로 자주 받을 필요 없음
+pub const RSI_PERIOD: usize = 14;
+pub const MA_PERIOD: usize = 200;
+/// 일봉 요청 개수: 200일선에 필요한 만큼 (한 페이지 한도와 같음)
+const DAILY_COUNT: usize = MA_PERIOD;
 
 pub const USAGE: &str = "\
 사용법: toss-ticker watch [kr|us] [명령] [옵션]
@@ -61,6 +66,8 @@ pub const USAGE: &str = "\
     --once           한 번만 표시하고 끝냄 (파이프 출력이면 자동으로 한 번만)
 
   EPS·PER: EPS는 네이버 증권에서 받은 최근 결산 기준, PER은 현재가 ÷ EPS (적자면 -)
+  RSI14:   일봉 종가 14일 RSI (Wilder), 오늘 종가 자리에 현재가를 넣어 실시간 계산.
+           현재가가 200일 이동평균보다 위면 빨간색, 아래면 파란색 (일봉이 200개 미만이면 색 없음)
 
   실시간: 터미널에서 실행하면 웹소켓 체결을 받아 현재가·등락을 바로 고칩니다(최대 100종목).
           장 마감·휴장이면 체결이 오지 않으므로 최근 종가를 보여 줍니다.
@@ -320,6 +327,68 @@ pub struct Row {
     pub from_close: bool,
     /// 주당순이익 (네이버 증권, 최근 결산)
     pub eps: Option<f64>,
+    /// 최근 봉(오늘)을 뺀 일봉으로 계산해 둔 RSI·이동평균 상태. 현재가를 넣어 마무리한다
+    pub tech: Option<Tech>,
+}
+
+/// 마지막 봉 직전까지의 Wilder RSI 상태와 200일선용 합계.
+/// 마지막 봉 종가 자리에 현재가를 넣어 RSI14·200일선을 바로 구할 수 있게 한다.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Tech {
+    /// 직전 거래일 종가
+    pub prev_close: f64,
+    /// 직전 거래일까지의 평균 상승폭·하락폭 (Wilder 평활). 종가가 RSI_PERIOD개 이하면 None
+    pub avg: Option<(f64, f64)>,
+    /// 직전 거래일까지 최근 MA_PERIOD-1개 종가 합. 모자라면 None
+    pub ma_sum: Option<f64>,
+}
+
+impl Tech {
+    /// 종가(오래된 것이 먼저)에서 마지막 하나를 뺀 상태. 마지막 종가는 현재가로 대신한다
+    pub fn from_closes(closes: &[f64]) -> Option<Tech> {
+        let hist = &closes[..closes.len().checked_sub(1)?];
+        let prev_close = *hist.last()?;
+        let avg = if hist.len() > RSI_PERIOD {
+            let diffs: Vec<f64> = hist.windows(2).map(|w| w[1] - w[0]).collect();
+            let n = RSI_PERIOD as f64;
+            let (mut g, mut l) =
+                diffs[..RSI_PERIOD].iter().fold((0.0, 0.0), |(g, l), d| (g + d.max(0.0), l + (-d).max(0.0)));
+            g /= n;
+            l /= n;
+            for d in &diffs[RSI_PERIOD..] {
+                g = (g * (n - 1.0) + d.max(0.0)) / n;
+                l = (l * (n - 1.0) + (-d).max(0.0)) / n;
+            }
+            Some((g, l))
+        } else {
+            None
+        };
+        let ma_sum = (hist.len() >= MA_PERIOD - 1).then(|| hist[hist.len() - (MA_PERIOD - 1)..].iter().sum());
+        Some(Tech { prev_close, avg, ma_sum })
+    }
+
+    /// 현재가를 오늘 종가로 본 RSI14 (0~100)
+    pub fn rsi(&self, price: f64) -> Option<f64> {
+        let (g, l) = self.avg?;
+        let n = RSI_PERIOD as f64;
+        let d = price - self.prev_close;
+        let g = (g * (n - 1.0) + d.max(0.0)) / n;
+        let l = (l * (n - 1.0) + (-d).max(0.0)) / n;
+        Some(if l == 0.0 {
+            if g == 0.0 {
+                50.0
+            } else {
+                100.0
+            }
+        } else {
+            100.0 - 100.0 / (1.0 + g / l)
+        })
+    }
+
+    /// 현재가를 오늘 종가로 본 200일 이동평균
+    pub fn ma(&self, price: f64) -> Option<f64> {
+        Some((self.ma_sum? + price) / MA_PERIOD as f64)
+    }
 }
 
 impl Row {
@@ -340,24 +409,44 @@ impl Row {
     pub fn per(&self) -> Option<f64> {
         fundamentals::per(self.price, self.eps)
     }
+    pub fn rsi(&self) -> Option<f64> {
+        self.tech?.rsi(self.price?)
+    }
+    /// 현재가가 200일선 위면 1, 아래면 -1, 같으면 0. 일봉이 모자라면 None
+    pub fn vs_ma(&self) -> Option<i8> {
+        let p = self.price?;
+        let ma = self.tech?.ma(p)?;
+        Some(if p > ma {
+            1
+        } else if p < ma {
+            -1
+        } else {
+            0
+        })
+    }
 }
 
 fn num(v: &Value) -> Option<f64> {
     v.as_str().and_then(|s| s.parse().ok()).or_else(|| v.as_f64())
 }
 
-/// 일봉 2개(최신이 먼저)에서 얻는 값: 최근 종가·시각과 그 직전 거래일 종가
+/// 일봉(최신이 먼저)에서 얻는 값: 최근 종가·시각, 그 직전 거래일 종가, RSI·200일선 상태
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Daily {
     pub last: Option<(f64, String)>,
     pub prev: Option<f64>,
+    pub tech: Option<Tech>,
 }
 
 pub fn parse_daily(candles_result: &Value) -> Daily {
     let c = &candles_result["candles"];
+    // 응답은 최신이 먼저. 종가가 빠진 봉이 끼면 그 앞(과거)까지만 쓴다
+    let mut closes: Vec<f64> = c.as_array().into_iter().flatten().map_while(|x| num(&x["closePrice"])).collect();
+    closes.reverse();
     Daily {
         last: num(&c[0]["closePrice"]).map(|p| (p, c[0]["timestamp"].as_str().unwrap_or("").to_string())),
         prev: num(&c[1]["closePrice"]),
+        tech: Tech::from_closes(&closes),
     }
 }
 
@@ -405,7 +494,7 @@ pub(crate) fn clip(s: &str, n: usize) -> String {
 pub fn render_table(rows: &[Row], color: bool) -> String {
     let (red, blue, rst) = if color { ("\x1b[31m", "\x1b[34m", "\x1b[0m") } else { ("", "", "") };
     let mut out = format!(
-        "{} {} {} {} {} {} {}  {}\n",
+        "{} {} {} {} {} {} {} {}  {}\n",
         left("종목", 8),
         left("종목명", 20),
         right("현재가", 12),
@@ -413,9 +502,10 @@ pub fn render_table(rows: &[Row], color: bool) -> String {
         right("등락률", 9),
         right("EPS", 10),
         right("PER", 7),
+        right("RSI14", 6),
         "시각"
     );
-    out += &"-".repeat(97);
+    out += &"-".repeat(104);
     out += "\n";
     for r in rows {
         let krw = r.krw();
@@ -447,13 +537,20 @@ pub fn render_table(rows: &[Row], color: bool) -> String {
             None => "-".into(),
         };
         let per = r.per().map(|p| format!("{p:.2}")).unwrap_or_else(|| "-".into());
+        let rsi = r.rsi().map(|v| format!("{v:.1}")).unwrap_or_else(|| "-".into());
+        // 200일선 위 빨강, 아래 파랑
+        let (rc, rr) = match r.vs_ma() {
+            Some(1) if color => (red, rst),
+            Some(-1) if color => (blue, rst),
+            _ => ("", ""),
+        };
         let ts = if r.from_close {
             format!("{} 종가", r.ts.get(..10).unwrap_or(&r.ts))
         } else {
             r.ts.get(11..19).unwrap_or(&r.ts).to_string()
         };
         out += &format!(
-            "{} {} {c}{} {} {}{rst} {} {}  {ts}\n",
+            "{} {} {c}{} {} {}{rst} {} {} {rc}{}{rr}  {ts}\n",
             left(&r.code, 8),
             left(&clip(&r.name, 20), 20),
             right(&price, 12),
@@ -461,6 +558,7 @@ pub fn render_table(rows: &[Row], color: bool) -> String {
             right(&rate, 9),
             right(&eps, 10),
             right(&per, 7),
+            right(&rsi, 6),
         );
     }
     out
@@ -500,7 +598,7 @@ impl Fetcher {
         }
     }
 
-    /// 최근·직전 종가. 10분마다 다시 받음 (실패한 종목은 등락 없이 표시)
+    /// 최근·직전 종가와 RSI·200일선용 일봉 200개. 10분마다 다시 받음 (실패한 종목은 등락 없이 표시)
     async fn fill_bases(&mut self, codes: &[String]) {
         let stale = self.bases_at.is_none_or(|t| t.elapsed() > Duration::from_secs(BASE_REFRESH_SECS));
         if stale {
@@ -513,7 +611,8 @@ impl Fetcher {
         }
         let http = &self.http;
         let results = fetch_all(&mut self.auth, missing, CANDLE_FETCH_CONCURRENCY, |code, token| async move {
-            let q = [("symbol", code.as_str()), ("interval", "1d"), ("count", "2"), ("adjusted", "true")];
+            let n = DAILY_COUNT.to_string();
+            let q = [("symbol", code.as_str()), ("interval", "1d"), ("count", n.as_str()), ("adjusted", "true")];
             api_get_token(http, &token, "/api/v1/candles", &q).await
         })
         .await;
@@ -589,6 +688,7 @@ pub fn build_row(code: &str, name: Option<&String>, price: Option<&Value>, daily
     };
     if let Some(d) = daily {
         r.base = d.prev;
+        r.tech = d.tech;
         if r.price.is_none() {
             if let Some((p, ts)) = &d.last {
                 r.price = Some(*p);
@@ -994,7 +1094,11 @@ mod tests {
 
     #[test]
     fn closed_market_falls_back_to_last_close() {
-        let d = Daily { last: Some((56500.0, "2026-12-11T00:00:00+09:00".into())), prev: Some(55800.0) };
+        let d = Daily {
+            last: Some((56500.0, "2026-12-11T00:00:00+09:00".into())),
+            prev: Some(55800.0),
+            ..Default::default()
+        };
         let r = build_row("005930", None, None, Some(&d));
         assert_eq!(r.price, Some(56500.0));
         assert!(r.from_close);
@@ -1075,9 +1179,93 @@ mod tests {
         assert!(loss_line.split_whitespace().nth(5) == Some("-"), "{loss_line}");
     }
 
+    /// 교과서식 Wilder RSI: 전체 종가로 한 번에 계산
+    fn rsi_full(closes: &[f64]) -> f64 {
+        let d: Vec<f64> = closes.windows(2).map(|w| w[1] - w[0]).collect();
+        let n = RSI_PERIOD as f64;
+        let mut g = d[..RSI_PERIOD].iter().map(|x| x.max(0.0)).sum::<f64>() / n;
+        let mut l = d[..RSI_PERIOD].iter().map(|x| (-x).max(0.0)).sum::<f64>() / n;
+        for x in &d[RSI_PERIOD..] {
+            g = (g * (n - 1.0) + x.max(0.0)) / n;
+            l = (l * (n - 1.0) + (-x).max(0.0)) / n;
+        }
+        100.0 - 100.0 / (1.0 + g / l)
+    }
+
+    fn wave(n: usize) -> Vec<f64> {
+        (0..n).map(|i| 100.0 + (i as f64 * 0.7).sin() * 5.0 + i as f64 * 0.1).collect()
+    }
+
+    #[test]
+    fn rsi_with_live_price_matches_full_series() {
+        let closes = wave(200);
+        let t = Tech::from_closes(&closes).unwrap();
+        let last = *closes.last().unwrap();
+        assert!((t.rsi(last).unwrap() - rsi_full(&closes)).abs() < 1e-9);
+        // 현재가가 바뀌면 오늘 종가만 바꾼 것과 같다
+        let mut moved = closes.clone();
+        *moved.last_mut().unwrap() = last + 3.0;
+        assert!((t.rsi(last + 3.0).unwrap() - rsi_full(&moved)).abs() < 1e-9);
+        let ma = closes.iter().sum::<f64>() / 200.0;
+        assert!((t.ma(last).unwrap() - ma).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rsi_known_value_and_edges() {
+        // 계속 오르기만 하면 100, 그대로면 50
+        let up: Vec<f64> = (0..20).map(|i| 100.0 + i as f64).collect();
+        assert_eq!(Tech::from_closes(&up).unwrap().rsi(120.0), Some(100.0));
+        assert_eq!(Tech::from_closes(&[5.0; 20]).unwrap().rsi(5.0), Some(50.0));
+        // 종가 15개(변화 14개 + 오늘)부터 RSI, 200개부터 200일선
+        assert!(Tech::from_closes(&wave(15)).unwrap().rsi(100.0).is_none());
+        assert!(Tech::from_closes(&wave(16)).unwrap().rsi(100.0).is_some());
+        assert!(Tech::from_closes(&wave(199)).unwrap().ma(100.0).is_none());
+        assert!(Tech::from_closes(&[1.0, 2.0]).unwrap().rsi(1.0).is_none());
+        assert!(Tech::from_closes(&[1.0]).is_none());
+    }
+
+    #[test]
+    fn parse_daily_builds_tech_from_newest_first() {
+        let closes = wave(200);
+        let candles: Vec<Value> = closes
+            .iter()
+            .rev()
+            .map(|c| json!({"timestamp": "2026-12-11T00:00:00+09:00", "closePrice": c.to_string()}))
+            .collect();
+        let d = parse_daily(&json!({ "candles": candles }));
+        assert_eq!(d.prev, Some(closes[198]));
+        assert_eq!(d.tech, Tech::from_closes(&closes));
+        let r = build_row("NVDA", None, Some(&json!({"lastPrice": "120"})), Some(&d));
+        assert!(r.rsi().is_some() && r.vs_ma().is_some());
+    }
+
+    #[test]
+    fn rsi_colored_by_200_day_line() {
+        let tech = Tech::from_closes(&wave(200));
+        let ma = tech.unwrap().ma(0.0).unwrap() * 200.0 / 199.0; // 현재가 = 나머지 평균이면 선 위·아래 경계 근처
+        let mut above = row("UP", ma * 1.2, None);
+        above.tech = tech;
+        let mut below = row("DN", ma * 0.8, None);
+        below.tech = tech;
+        assert_eq!(above.vs_ma(), Some(1));
+        assert_eq!(below.vs_ma(), Some(-1));
+        let t = render_table(&[above.clone(), below.clone(), row("NA", 1.0, None)], true);
+        let line = |c: &str| t.lines().find(|l| l.starts_with(c)).unwrap().to_string();
+        let rsi_up = format!("{:.1}", above.rsi().unwrap());
+        let rsi_dn = format!("{:.1}", below.rsi().unwrap());
+        assert!(line("UP").contains(&format!("\x1b[31m{}{rsi_up}\x1b[0m", " ".repeat(6 - rsi_up.len()))), "{t}");
+        assert!(line("DN").contains(&format!("\x1b[34m{}{rsi_dn}\x1b[0m", " ".repeat(6 - rsi_dn.len()))), "{t}");
+        assert!(!line("NA").contains("\x1b[31m") && !line("NA").contains("\x1b[34m"), "{t}");
+        assert!(render_table(&[above], false).contains("RSI14"));
+    }
+
     #[test]
     fn trades_update_price_and_clear_close_mark() {
-        let d = Daily { last: Some((56500.0, "2026-12-11T00:00:00+09:00".into())), prev: Some(55800.0) };
+        let d = Daily {
+            last: Some((56500.0, "2026-12-11T00:00:00+09:00".into())),
+            prev: Some(55800.0),
+            ..Default::default()
+        };
         let mut rows = vec![build_row("005930", None, None, Some(&d)), row("AAPL", 190.0, Some(195.0))];
         let data = serde_json::json!({"price": "57000", "timestamp": "2026-12-14T09:00:01+09:00", "currency": "KRW"});
         assert_eq!(apply_trade(&mut rows, "trade:kr:005930", &data).as_deref(), Some("2026-12-14T09:00:01+09:00"));
