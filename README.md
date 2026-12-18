@@ -78,7 +78,7 @@ toss-order buy 005930 10 -p 70000 --dry-run    # 보낼 요청만 확인 (전송
 toss-order buy AAPL --amount 100               # 미국 시장가 금액 주문
 toss-order sell AAPL --amount all              # 보유수량 전부 시장가 매도
 toss-order take-profit 005930 3%               # 보유분을 평균단가 +3%에 매도 (조건주문)
-toss-order sd 005930                           # 250일 표준편차(σ)와 지금 사면 걸릴 익절가만 보기
+toss-order sd 005930                           # 250일 표준편차(σ) 값만 보기 (sd 30 005930이면 30거래일)
 toss-order sd 005930 10                        # 현재가 지정가 매수 + 체결 후 비용 빼고 +σ 수익에 자동 매도 (OTO)
 toss-order sdma 005930                          # 매수가능 금액 전부 시장가 매수 → 체결되면 보유 전량 σ 익절 매도 조건주문 자동 등록
 toss-order sdma 30 005930                       # 같은데 σ를 최근 30거래일로 계산 (sd도 동일, --days 30과 같음)
