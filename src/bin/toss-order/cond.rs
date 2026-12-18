@@ -9,12 +9,31 @@ use toss_ticker::{is_kr, normalize_code};
 
 use crate::{
     api::{client_order_id, Api, COND_PATH},
-    cli::{check_id, confirm, decimal, expire_date, is_all, percent, today_kst, Args, USAGE},
+    cli::{check_id, confirm, decimal, expire_date, is_all, today_kst, Args, USAGE},
     price::{fmt_price, take_profit_price},
+    sigma::{fee_pct, fetch_sigma, parse_tp, SigmaTp, TpSpec},
 };
 
+/// 인증 후 OTO 본문 확정: σ 익절이면 일봉으로 σ를 계산해 감시가를 채운다
+pub async fn resolve_oto(api: &mut Api, a: &Args, client_order_id: &str) -> Result<(Value, String)> {
+    let expire = expire_date(a.expire.as_deref(), today_kst())?;
+    let sigma = match parse_tp(a.take_profit.as_deref().unwrap_or_default())? {
+        TpSpec::Sigma(k) => {
+            let symbol = normalize_code(a.positional.first().ok_or_else(|| anyhow!("종목이 필요합니다"))?);
+            let s = fetch_sigma(api, &symbol, k, fee_pct(a.fee.as_deref(), is_kr(&symbol))?).await?;
+            println!("{}", s.detail(&symbol));
+            Some(s)
+        }
+        TpSpec::Pct(_) => None,
+    };
+    build_oto(a, client_order_id, &expire, sigma.as_ref())
+}
+
 /// buy ... -p 가격 --take-profit R → OTO 조건주문 본문 (지정가 매수 체결 후 익절 매도 감시)
-pub fn build_oto(a: &Args, client_order_id: &str, expire: &str) -> Result<(Value, String)> {
+///
+/// `--take-profit sigma`(σ 익절)이면 `sigma`에 계산된 σ를 넘긴다. σ 없이 부르면 입력 검증만 하는 용도로,
+/// 익절가 자리에 "?"가 들어간 본문을 돌려준다 (인증 전 검증용, 그대로 보내지 않는다).
+pub fn build_oto(a: &Args, client_order_id: &str, expire: &str, sigma: Option<&SigmaTp>) -> Result<(Value, String)> {
     let symbol = normalize_code(a.positional.first().ok_or_else(|| anyhow!("종목이 필요합니다\n\n{USAGE}"))?);
     let kr = is_kr(&symbol);
     let currency = if kr { "KRW" } else { "USD" };
@@ -34,8 +53,11 @@ pub fn build_oto(a: &Args, client_order_id: &str, expire: &str) -> Result<(Value
         })?,
         "가격",
     )?;
-    let rate = percent(a.take_profit.as_deref().unwrap_or_default())?;
-    let tp = take_profit_price(price.parse()?, rate, kr);
+    let (tp, label) = match (parse_tp(a.take_profit.as_deref().unwrap_or_default())?, sigma) {
+        (TpSpec::Pct(rate), _) => (take_profit_price(price.parse()?, rate, kr), format!("+{rate}%")),
+        (TpSpec::Sigma(_), Some(s)) => (take_profit_price(price.parse()?, s.rate(), kr), s.label()),
+        (TpSpec::Sigma(k), None) => ("?".to_string(), format!("{k}σ, 일봉 조회 후 계산")),
+    };
 
     let mut body = json!({
         "clientOrderId": client_order_id,
@@ -50,7 +72,7 @@ pub fn build_oto(a: &Args, client_order_id: &str, expire: &str) -> Result<(Value
     if a.high_value {
         body["confirmHighValueOrder"] = json!(true);
     }
-    let summary = format!("지정가 {price} {currency} × {qty}주 매수 → 체결 후 {tp} {currency} (+{rate}%) 지정가 매도");
+    let summary = format!("지정가 {price} {currency} × {qty}주 매수 → 체결 후 {tp} {currency} ({label}) 지정가 매도");
     Ok((body, summary))
 }
 
@@ -170,7 +192,9 @@ pub async fn take_profit(api: &mut Api, a: &Args) -> Result<()> {
     let symbol = normalize_code(a.positional.first().ok_or_else(|| anyhow!("종목이 필요합니다\n\n{USAGE}"))?);
     let kr = is_kr(&symbol);
     let currency = if kr { "KRW" } else { "USD" };
-    let rate = percent(a.positional.get(1).ok_or_else(|| anyhow!("익절 수익률(예: 3%)이 필요합니다\n\n{USAGE}"))?)?;
+    let spec =
+        parse_tp(a.positional.get(1).ok_or_else(|| anyhow!("익절 수익률(예: 3%, sigma)이 필요합니다\n\n{USAGE}"))?)?;
+    let fee = fee_pct(a.fee.as_deref(), kr)?;
     if a.positional.len() > 3 {
         bail!("인자가 너무 많습니다: {:?}", &a.positional[3..]);
     }
@@ -210,6 +234,14 @@ pub async fn take_profit(api: &mut Api, a: &Args) -> Result<()> {
         ),
     };
 
+    let (rate, rate_label) = match spec {
+        TpSpec::Pct(r) => (r, format!("+{r}%")),
+        TpSpec::Sigma(k) => {
+            let s = fetch_sigma(api, &symbol, k, fee).await?;
+            println!("{}", s.detail(&symbol));
+            (s.rate(), s.label())
+        }
+    };
     let body = build_take_profit(&symbol, &qty, base, rate, a.market, &expire, &client_order_id());
     let tp = body["first"]["triggerPrice"].as_str().unwrap_or("-").to_string();
     let last = item["lastPrice"].as_str().map(String::from);
@@ -220,7 +252,7 @@ pub async fn take_profit(api: &mut Api, a: &Args) -> Result<()> {
     println!("  수량      {qty}주 매도 (보유 {held})");
     println!("  {base_label:<8}  {} {currency}", fmt_price(base, kr));
     println!(
-        "  감시가    {tp} {currency} (+{rate}%) → {}",
+        "  감시가    {tp} {currency} ({rate_label}) → {}",
         if a.market { "시장가 매도".to_string() } else { format!("{tp} {currency} 지정가 매도") }
     );
     println!("  현재가    {} {currency}", last.as_deref().unwrap_or("-"));
@@ -329,7 +361,7 @@ mod tests {
     use crate::cli::tests::args;
 
     fn oto(s: &str) -> Result<(Value, String)> {
-        build_oto(&args(s), "cid-1", "2027-01-09")
+        build_oto(&args(s), "cid-1", "2027-01-09", None)
     }
 
     #[test]

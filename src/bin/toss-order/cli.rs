@@ -24,6 +24,13 @@ pub const USAGE: &str = "\
   toss-order list --cond [--closed] [종목]
   toss-order cancel --cond <조건주문ID>
 
+변동성(σ) 익절 — 최근 250거래일 일간 수익률 표준편차만큼 비용(수수료·세금) 빼고 수익 나면 자동 매도:
+  toss-order sd <종목>                          σ와 지금 사면 걸릴 익절가만 보기 (주문 없음)
+  toss-order sd <종목> <수량> [-p 가격]          지정가(기본 현재가) 매수 + 체결 후 σ 익절 매도 (OTO)
+  toss-order buy <종목> <수량> -p 가격 --take-profit sigma     위와 같음 (1.5sigma, 2sd처럼 배수 가능)
+  toss-order take-profit <종목> sigma [수량|all]               보유분을 평균단가 기준 σ 익절
+    감시가 = 매수가 × (1+왕복비용) × (1+σ). 왕복비용 기본 국내 0.23%, 미국 0.2% (--fee로 변경)
+
 매매 전략 (이동평균 교차, 기본값은 src/strategy.rs에서 편집):
   toss-order signal   [ma-cross] <종목>                    20일선·60일선과 매수/매도/관망 신호 (조회만)
   toss-order strategy [ma-cross] <종목> <수량> [-p 가격]    신호대로 주문: 매수 신호 + 미보유면 매수,
@@ -37,14 +44,14 @@ pub const USAGE: &str = "\
   --high-value      1억원 이상 주문 확인 플래그 (API가 요구할 때만)
   --account N       accountSeq (생략 시 첫 계좌)
   --dry-run         실제로 보내지 않고 요청 내용만 출력
-  --take-profit R   익절 수익률 % (예: 3, 3%, 2.5%). 감시가는 호가 단위로 올림
+  --take-profit R   익절 수익률 % (예: 3, 3%, 2.5%) 또는 sigma(250일 표준편차, 1.5sigma 등). 감시가는 호가 단위로 올림
   --expire E        조건주문 만료일: YYYY-MM-DD 또는 30d (기본 30일, 최대 1년)
   --market          take-profit 조건 충족 시 시장가로 매도 (기본은 감시가 지정가)
   --base P          take-profit 기준가 (생략 시 보유 평균단가)
   --cond            list/cancel을 조건주문 대상으로
   --fast N / --slow N   이동평균 기간 (기본 20 / 60거래일)
   --days N          backtest 일봉 수 (기본 500, 최대 1000)
-  --fee P           backtest 매매마다 빼는 비용 % (기본 0.1)
+  --fee P           backtest 매매마다 빼는 비용 % (기본 0.1) / σ 익절의 왕복 비용 % (기본 국내 0.23, 미국 0.2)
   --include-today   오늘(장중일 수 있는) 봉도 신호 계산에 포함 (기본은 끝난 봉만)
 
   주문·취소는 실행 전 터미널에서 y를 직접 입력해야 전송됩니다.";

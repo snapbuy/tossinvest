@@ -20,7 +20,7 @@ use toss_ticker::{
 use crate::{
     api::{client_order_id, Api},
     cli::{expire_date, today_kst, Args, USAGE},
-    cond::{build_oto, place_oto},
+    cond::{build_oto, place_oto, resolve_oto},
     order::{build_order, held_quantity, place},
     price::fmt_price,
 };
@@ -64,7 +64,7 @@ pub fn fee_rate(a: &Args) -> Result<f64> {
 /// 전략이 매수 신호에서 낼 주문을 인증 전에 만들어 입력 오류를 바로 드러낸다
 pub fn build_strategy_buy(a: &Args) -> Result<(Value, String)> {
     if a.take_profit.is_some() {
-        build_oto(a, &client_order_id(), &expire_date(a.expire.as_deref(), today_kst())?)
+        build_oto(a, &client_order_id(), &expire_date(a.expire.as_deref(), today_kst())?, None)
     } else {
         build_order("BUY", a, &client_order_id())
     }
@@ -152,10 +152,11 @@ pub async fn strategy(api: &mut Api, a: &Args) -> Result<()> {
             return Ok(());
         }
         println!("\n매수 신호에 따른 주문입니다.");
-        let (body, summary) = build_strategy_buy(a)?;
         return if a.take_profit.is_some() {
+            let (body, summary) = resolve_oto(api, a, &client_order_id()).await?;
             place_oto(api, a, body, summary).await
         } else {
+            let (body, summary) = build_strategy_buy(a)?;
             place(api, "BUY", a, body, summary).await
         };
     }

@@ -13,6 +13,9 @@
 //!   toss-order buy <종목> <수량> -p 가격 --take-profit 3%          OTO: 지정가 매수 체결 후 +3% 지정가 매도 감시
 //!   toss-order take-profit <종목> 3% [수량|all] [--market] [--base 기준가]
 //!                                                                 보유분 익절: 평균단가(또는 기준가) +3%에 매도
+//!   toss-order sd <종목> [수량] [-p 가격]                          250일 일간 수익률 표준편차(σ)만큼 비용 빼고 수익 나면 자동 매도:
+//!                                                                 수량 없으면 σ·익절가만 보여 주고, 있으면 지정가(기본 현재가) 매수 + 익절 OTO
+//!   --take-profit sigma / take-profit <종목> sigma                   σ 익절을 buy·보유분·strategy에도 (1.5sigma처럼 배수 가능)
 //!   toss-order list --cond [--closed] [종목]                      조건주문 목록
 //!   toss-order cancel --cond <조건주문ID>                         조건주문 취소 (이미 나간 주문은 그대로)
 //!
@@ -38,6 +41,7 @@
 //!   price.rs     호가 단위·익절 감시가 계산
 //!   order.rs     일반 주문 본문·확인 화면·전송, 주문 조회·취소
 //!   cond.rs      조건주문(OTO, 보유분 익절) 본문·확인 화면·전송, 조회·취소
+//!   sigma.rs     250일 표준편차(σ) 익절: σ 계산, `sd` 명령
 //!   strategy.rs  signal / strategy / backtest 명령
 //!   인증·토큰은 라이브러리(src/auth.rs), REST 공통은 src/http.rs에 있다.
 
@@ -46,6 +50,7 @@ mod cli;
 mod cond;
 mod order;
 mod price;
+mod sigma;
 mod strategy;
 
 use anyhow::{bail, Result};
@@ -54,7 +59,7 @@ use toss_ticker::load_credentials;
 use crate::{
     api::{client_order_id, Api},
     cli::{expire_date, is_all, parse, today_kst, USAGE},
-    cond::{build_oto, cancel_cond, list_cond, place_oto, print_cond_dry_run, take_profit},
+    cond::{build_oto, cancel_cond, list_cond, place_oto, print_cond_dry_run, resolve_oto, take_profit},
     order::{build_order, cancel, list, place, print_dry_run},
     strategy::{backtest, build_strategy_buy, fee_rate, periods, signal, strategy, strategy_args},
 };
@@ -70,15 +75,19 @@ async fn main() -> Result<()> {
     let args = parse(&argv[1..])?;
     if !matches!(
         cmd.as_str(),
-        "buy" | "sell" | "list" | "ls" | "cancel" | "take-profit" | "tp" | "signal" | "strategy" | "backtest"
+        "buy" | "sell" | "list" | "ls" | "cancel" | "take-profit" | "tp" | "sd" | "signal" | "strategy" | "backtest"
     ) {
         bail!("알 수 없는 명령: {cmd}\n\n{USAGE}");
+    }
+
+    if cmd == "sd" && args.positional.is_empty() {
+        bail!("종목이 필요합니다: toss-order sd <종목> [수량] [-p 가격]\n\n{USAGE}");
     }
 
     // 주문 본문은 인증 전에 만들고 검증한다 → 입력 오류는 키 없이도 바로 드러남
     let oto = match cmd.as_str() {
         "buy" if args.take_profit.is_some() => {
-            Some(build_oto(&args, &client_order_id(), &expire_date(args.expire.as_deref(), today_kst())?)?)
+            Some(build_oto(&args, &client_order_id(), &expire_date(args.expire.as_deref(), today_kst())?, None)?)
         }
         "sell" if args.take_profit.is_some() => {
             bail!("--take-profit은 buy에서만 씁니다. 보유분 익절은 `toss-order take-profit <종목> 3%`")
@@ -111,6 +120,9 @@ async fn main() -> Result<()> {
     let (id, secret) = match load_credentials() {
         Ok(c) => c,
         // 인증 정보가 없어도 dry-run 주문은 검증된 요청 본문까지는 보여준다
+        Err(e) if args.dry_run && oto.is_some() && oto.as_ref().unwrap().0["second"]["triggerPrice"] == "?" => {
+            return Err(e.context("σ 익절은 일봉으로 σ를 계산해야 해서 dry-run에도 인증 정보가 필요합니다"));
+        }
         Err(e) if args.dry_run && oto.is_some() => {
             eprintln!("인증 정보를 불러오지 못해 계좌·시세 조회 없이 요청 본문만 출력합니다: {e:#}");
             return print_cond_dry_run(&oto.unwrap().0);
@@ -128,9 +140,16 @@ async fn main() -> Result<()> {
     match cmd.as_str() {
         "buy" if oto.is_some() => {
             let (body, summary) = oto.expect("위에서 확인");
+            // σ 익절이면 일봉으로 감시가를 채운다 (clientOrderId는 그대로)
+            let (body, summary) = if body["second"]["triggerPrice"] == "?" {
+                resolve_oto(&mut api, &args, body["clientOrderId"].as_str().unwrap_or_default()).await?
+            } else {
+                (body, summary)
+            };
             place_oto(&mut api, &args, body, summary).await
         }
         "take-profit" | "tp" => take_profit(&mut api, &args).await,
+        "sd" => sigma::sd(&mut api, &args).await,
         "signal" => signal(&mut api, strat.as_ref().expect("위에서 만듦")).await,
         "strategy" => strategy(&mut api, strat.as_ref().expect("위에서 만듦")).await,
         "backtest" => backtest(&mut api, strat.as_ref().expect("위에서 만듦")).await,
