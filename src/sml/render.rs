@@ -375,7 +375,7 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool) -> (Strin
             chg,
             pctf(alpha),
             if !plotted(s, p) {
-                format!(" {d}그래프에서 숨김 (알파 +{:.0}% 초과){r}", MAX_PLOT_ALPHA * 100.0)
+                String::new()
             } else if p.short && py > yhi {
                 format!(" {d}그래프 위쪽 밖{r}")
             } else if p.short && py < ylo {

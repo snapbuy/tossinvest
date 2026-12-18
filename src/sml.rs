@@ -1218,7 +1218,7 @@ mod tests {
     }
 
     #[test]
-    fn alpha_over_100_hidden_from_graph_but_kept_in_table() {
+    fn alpha_over_100_hidden_from_graph_but_kept_in_table_without_note() {
         // 알파 +100% 넘는 종목은 그래프에 점을 그리지 않고 축 범위에서도 빠진다
         let s = sml_with(vec![pt("NVDA", 1.9, 0.55, 0.14, 250), pt("MOON", 1.2, 5.0, 0.14, 250)]);
         assert!(s.alpha(&s.points[1]) > 1.0);
@@ -1232,8 +1232,7 @@ mod tests {
         assert!(plot.contains('1') && !plot.contains('2'), "{plot}");
         assert!(!graph.contains("500%") && !graph.contains("400%"), "{graph}");
         let row = table.lines().find(|l| l.contains("MOON")).unwrap();
-        assert!(row.contains("그래프에서 숨김"), "{row}");
-        assert!(!table.lines().find(|l| l.contains("NVDA")).unwrap().contains("숨김"));
+        assert!(row.contains("+500.0%") && !row.contains("숨김") && !row.contains("밖"), "{row}");
     }
 
     #[test]
