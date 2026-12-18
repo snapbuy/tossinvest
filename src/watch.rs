@@ -522,7 +522,8 @@ pub(crate) fn clip(s: &str, n: usize) -> String {
 pub fn render_table(rows: &[Row], color: bool) -> String {
     let (red, blue, rst) = if color { ("\x1b[31m", "\x1b[34m", "\x1b[0m") } else { ("", "", "") };
     let mut out = format!(
-        "{} {} {} {} {} {} {} {}  {}\n",
+        "{} {} {} {} {} {} {} {} {}  {}\n",
+        right("", 3),
         left("종목", 8),
         left("종목명", 20),
         right("현재가", 12),
@@ -533,9 +534,9 @@ pub fn render_table(rows: &[Row], color: bool) -> String {
         right("RSI(14)", 7),
         "시각"
     );
-    out += &"-".repeat(105);
+    out += &"-".repeat(109);
     out += "\n";
-    for r in rows {
+    for (i, r) in rows.iter().enumerate() {
         let krw = r.krw();
         let price = r.price.map(|p| fmt_price(p, krw)).unwrap_or_else(|| "-".into());
         let (chg, rate, c) = match r.change() {
@@ -578,7 +579,8 @@ pub fn render_table(rows: &[Row], color: bool) -> String {
             r.ts.get(11..19).unwrap_or(&r.ts).to_string()
         };
         out += &format!(
-            "{} {} {c}{} {} {}{rst} {} {} {rc}{}{rr}  {ts}\n",
+            "{} {} {} {c}{} {} {}{rst} {} {} {rc}{}{rr}  {ts}\n",
+            right(&(i + 1).to_string(), 3),
             left(&r.code, 8),
             left(&clip(&r.name, 20), 20),
             right(&price, 12),
@@ -1194,13 +1196,16 @@ mod tests {
         assert!(t.contains("▼4.50"), "{t}");
         assert!(t.contains("-2.31%"), "{t}");
         assert!(!t.contains('\x1b'));
+        // 행번호: 표시 순서대로 1부터
+        let nums: Vec<&str> = t.lines().skip(2).map(|l| l.split_whitespace().next().unwrap_or("")).collect();
+        assert_eq!(nums, ["1", "2", "3"], "{t}");
         // 한글 이름이 있어도 열이 맞는지: 각 데이터 줄에서 현재가 끝 위치가 같다
         let ends: Vec<usize> = t
             .lines()
             .skip(2)
             .take(2)
             .map(|l| {
-                let before = &l[..l.find(if l.starts_with("AAPL") { "$190.50" } else { "56,500" }).unwrap()];
+                let before = &l[..l.find(if l[4..].starts_with("AAPL") { "$190.50" } else { "56,500" }).unwrap()];
                 width(before)
             })
             .collect();
@@ -1223,8 +1228,8 @@ mod tests {
         assert!(t.contains("$8.97") && t.contains("36.45"), "{t}");
         assert!(t.contains("-$1.50"), "{t}");
         // 적자·EPS 없음이면 PER은 "-"
-        let loss_line = t.lines().find(|l| l.starts_with("LOSS")).unwrap();
-        assert!(loss_line.split_whitespace().nth(5) == Some("-"), "{loss_line}");
+        let loss_line = t.lines().find(|l| l[4..].starts_with("LOSS")).unwrap();
+        assert!(loss_line.split_whitespace().nth(6) == Some("-"), "{loss_line}");
     }
 
     /// 교과서식 Wilder RSI: 전체 종가로 한 번에 계산
@@ -1298,7 +1303,7 @@ mod tests {
         assert_eq!(above.vs_ma(), Some(1));
         assert_eq!(below.vs_ma(), Some(-1));
         let t = render_table(&[above.clone(), below.clone(), row("NA", 1.0, None)], true);
-        let line = |c: &str| t.lines().find(|l| l.starts_with(c)).unwrap().to_string();
+        let line = |c: &str| t.lines().find(|l| l.get(4..).is_some_and(|x| x.starts_with(c))).unwrap().to_string();
         let rsi_up = format!("{:.1}", above.rsi().unwrap());
         let rsi_dn = format!("{:.1}", below.rsi().unwrap());
         assert!(line("UP").contains(&format!("\x1b[31m{}{rsi_up}\x1b[0m", " ".repeat(7 - rsi_up.len()))), "{t}");
