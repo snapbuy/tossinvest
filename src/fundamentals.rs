@@ -68,6 +68,49 @@ pub async fn fetch_eps(http: &reqwest::Client, code: &str) -> Result<Option<f64>
     Err(last_err)
 }
 
+/// `per`·`eps` 명령에 쓰는 한 종목의 네이버 지표
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Snapshot {
+    pub name: String,
+    /// 네이버 현재가 (토스 현재가를 못 받을 때 씀)
+    pub price: Option<f64>,
+    pub eps: Option<f64>,
+    /// 추정 EPS (국내 컨센서스, 해외는 없음)
+    pub cns_eps: Option<f64>,
+}
+
+/// 응답 JSON → Snapshot. 국내는 integration + basic(현재가) 두 응답, 해외는 basic 하나
+pub fn parse_snapshot(info: &Value, basic: &Value) -> Snapshot {
+    let list = if info["totalInfos"].is_array() { &info["totalInfos"] } else { &info["stockItemTotalInfos"] };
+    Snapshot {
+        name: info["stockName"].as_str().or(basic["stockName"].as_str()).unwrap_or_default().to_string(),
+        price: basic["closePrice"].as_str().and_then(parse_value),
+        eps: find_info(list, "eps"),
+        cns_eps: find_info(list, "cnsEps"),
+    }
+}
+
+/// 한 종목의 이름·현재가·EPS·추정EPS
+pub async fn fetch_snapshot(http: &reqwest::Client, code: &str) -> Result<Snapshot> {
+    if is_kr(code) {
+        let (info_url, basic_url) = (
+            format!("https://m.stock.naver.com/api/stock/{code}/integration"),
+            format!("https://m.stock.naver.com/api/stock/{code}/basic"),
+        );
+        let (info, basic) = tokio::join!(get_json(http, &info_url), get_json(http, &basic_url));
+        return Ok(parse_snapshot(&info?, &basic.unwrap_or(Value::Null)));
+    }
+    let mut last_err = anyhow!("네이버에서 {code}를 찾지 못함");
+    for c in us_candidates(code) {
+        match get_json(http, &format!("https://api.stock.naver.com/stock/{c}/basic")).await {
+            Ok(v) if v["reutersCode"].is_string() => return Ok(parse_snapshot(&v, &v)),
+            Ok(_) => {}
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
 /// 여러 종목 EPS를 동시에 조회. 조회에 성공한 종목만 (코드, EPS) 돌려줌
 pub async fn fetch_many(http: &reqwest::Client, codes: &[String]) -> Vec<(String, Option<f64>)> {
     stream::iter(codes.iter().cloned())
@@ -107,6 +150,24 @@ mod tests {
         assert_eq!(parse_eps(&json!({"totalInfos": [{"code": "eps", "value": "N/A"}]})), None);
         assert_eq!(parse_value("-1,234원"), Some(-1234.0));
         assert_eq!(parse_value("56,209.28"), Some(56209.28));
+    }
+
+    #[test]
+    fn snapshot_from_kr_and_us() {
+        let info = json!({"stockName": "삼성전자", "totalInfos": [
+            {"code": "eps", "value": "31,809원"}, {"code": "cnsEps", "value": "45,308원"}
+        ]});
+        let basic = json!({"closePrice": "177,800"});
+        let s = parse_snapshot(&info, &basic);
+        assert_eq!(
+            s,
+            Snapshot { name: "삼성전자".into(), price: Some(177800.0), eps: Some(31809.0), cns_eps: Some(45308.0) }
+        );
+        let us = json!({"reutersCode": "NVDA.O", "stockName": "엔비디아", "closePrice": "137.91",
+            "stockItemTotalInfos": [{"code": "eps", "value": "9.38"}]});
+        let s = parse_snapshot(&us, &us);
+        assert_eq!((s.price, s.eps, s.cns_eps), (Some(137.91), Some(9.38), None));
+        assert_eq!(parse_snapshot(&info, &Value::Null).price, None);
     }
 
     #[test]
