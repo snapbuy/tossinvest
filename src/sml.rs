@@ -92,7 +92,7 @@ pub const USAGE: &str = "\
         점의 높이는 '지금 SML + 그때의 알파'라서, 선에서 멀어지는지 다가오는지(알파 변화)와
         좌우 이동(β 변화)이 보입니다. 실시간 모드에선 화살표 끝(지금 위치)이 체결마다 움직입니다.
 
-  강조: 실시간 화면에서 종목 앞 기호(1~9, A~Z, a~z)를 누르면 그 종목의 궤적을 굵은 노란색으로,
+  강조: 실시간 화면에서 종목 앞 기호(1~9, A~Z — 소문자로 눌러도 됨)를 누르면 그 종목의 궤적을 굵은 노란색으로,
         기호 둘레에 둥근 테두리(원)를 그립니다 (기호 글자 크기는 그대로). 같은 키를 다시 누르거나 Esc를 누르면 해제.
         국내·해외를 함께 그리면 두 시장에서 같은 기호의 종목이 함께 강조됩니다.
 
@@ -402,7 +402,7 @@ use render::{marker_index, render_parts};
 /// 그래프에서 누른 키
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Key {
-    Pick(usize), // 종목 기호(1~9, A~Z, a~z) → 종목 번호
+    Pick(usize), // 종목 기호(1~9, A~Z. 소문자로 눌러도 같음) → 종목 번호
     Clear,       // Esc
 }
 
@@ -412,7 +412,8 @@ pub fn parse_keys(buf: &[u8]) -> Option<Key> {
         [] => None,
         [0x1b] => Some(Key::Clear),
         [0x1b, ..] => None,
-        _ => buf.iter().rev().find_map(|&b| marker_index(b as char)).map(Key::Pick),
+        // 대소문자 구분 없이 대문자 기호(A~Z)로: Shift 없이 소문자로 눌러도 됨 (m은 시장 표시라 없음)
+        _ => buf.iter().rev().find_map(|&b| marker_index((b as char).to_ascii_uppercase())).map(Key::Pick),
     }
 }
 
@@ -1459,7 +1460,10 @@ mod tests {
     fn symbol_keys_pick_and_clear() {
         assert_eq!(parse_keys(b"1"), Some(Key::Pick(0)));
         assert_eq!(parse_keys(b"A"), Some(Key::Pick(9)));
+        assert_eq!(parse_keys(b"a"), Some(Key::Pick(9))); // 소문자도 같은 글자 대문자 기호
+        assert_eq!(parse_keys(b"z"), parse_keys(b"Z"));
         assert_eq!(parse_keys(b"M"), None); // 시장 표시라 종목 기호가 아님
+        assert_eq!(parse_keys(b"m"), None);
         assert_eq!(parse_keys(b"\x1b"), Some(Key::Clear));
         assert_eq!(parse_keys(b"\x1b[A"), None); // 화살표 키는 무시 (A를 고르지 않음)
         assert_eq!(apply_key(None, Key::Pick(2)), Some(2));
