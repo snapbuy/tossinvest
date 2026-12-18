@@ -8,6 +8,8 @@
 //!   toss-order sell <종목> --amount all                          보유수량 전부 시장가 매도 (국내·미국)
 //!   toss-order list [--closed] [종목] [-n N]                      미체결(기본) / 종료된 주문
 //!   toss-order cancel <주문ID>                                    주문 취소
+//!   toss-order status [종목] [--once] [--interval 30]             주문 상태 실시간 모니터(웹소켓 personal:order) + 계좌 잔고·보유종목,
+//!                                                                 화면에서 미체결 번호 입력 → y로 취소
 //!
 //!   조건주문 (토스 서버가 감시 → 이 프로그램을 켜 둘 필요 없음):
 //!   toss-order buy <종목> <수량> -p 가격 --take-profit 3%          OTO: 지정가 매수 체결 후 +3% 지정가 매도 감시
@@ -46,6 +48,7 @@
 //!   cond.rs      조건주문(OTO, 보유분 익절) 본문·확인 화면·전송, 조회·취소
 //!   sigma.rs     250일 표준편차(σ) 익절: σ 계산, `sd` 명령
 //!   strategy.rs  signal / strategy / backtest 명령
+//!   status.rs    status 명령: 실시간 주문 이벤트·미체결·잔고 화면, 화면에서 취소
 //!   인증·토큰은 라이브러리(src/auth.rs), REST 공통은 src/http.rs에 있다.
 
 mod api;
@@ -54,6 +57,7 @@ mod cond;
 mod order;
 mod price;
 mod sigma;
+mod status;
 mod strategy;
 
 use anyhow::{bail, Result};
@@ -83,6 +87,8 @@ async fn main() -> Result<()> {
             | "list"
             | "ls"
             | "cancel"
+            | "status"
+            | "st"
             | "take-profit"
             | "tp"
             | "sd"
@@ -174,6 +180,7 @@ async fn main() -> Result<()> {
         "signal" => signal(&mut api, strat.as_ref().expect("위에서 만듦")).await,
         "strategy" => strategy(&mut api, strat.as_ref().expect("위에서 만듦")).await,
         "backtest" => backtest(&mut api, strat.as_ref().expect("위에서 만듦")).await,
+        "status" | "st" => status::status(&mut api, &args).await,
         "list" | "ls" if args.cond => list_cond(&mut api, &args).await,
         "cancel" if args.cond => cancel_cond(&mut api, &args).await,
         "buy" | "sell" => {

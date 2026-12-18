@@ -17,6 +17,9 @@ pub const USAGE: &str = "\
   toss-order sell <종목> --amount all             (국내·미국, 보유수량 전부 시장가 매도)
   toss-order list [--closed] [종목] [-n 개수]
   toss-order cancel <주문ID>
+  toss-order status [종목] [--once] [--interval 30]
+                                                주문 상태 실시간 모니터 + 계좌 잔고·보유종목.
+                                                화면에서 미체결 번호 입력 후 Enter → y로 취소 (a는 전부)
 
 조건주문 (토스 서버가 감시, 만료일까지 유효):
   toss-order buy <종목> <수량> -p 가격 --take-profit 3%   지정가 매수 체결 후 +3%에 지정가 매도 (OTO)
@@ -56,6 +59,8 @@ pub const USAGE: &str = "\
   --fast N / --slow N   이동평균 기간 (기본 20 / 60거래일)
   --days N          backtest 일봉 수 (기본 500, 최대 1000) / σ 익절 산출기간 거래일 (기본 250, 10~1000)
   --fee P           backtest 매매마다 빼는 비용 % (기본 0.1) / σ 익절의 왕복 비용 % (기본 국내 0.23, 미국 0.2)
+  --once            status: 한 번만 출력하고 끝냄 (터미널이 아니면 자동)
+  --interval N      status: REST 재동기화 주기 초 (기본 30, 5~3600)
   --include-today   오늘(장중일 수 있는) 봉도 신호 계산에 포함 (기본은 끝난 봉만)
 
   주문·취소는 실행 전 터미널에서 y를 직접 입력해야 전송됩니다.";
@@ -81,6 +86,8 @@ pub struct Args {
     pub days: Option<usize>,
     pub fee: Option<String>,
     pub include_today: bool,
+    pub once: bool,
+    pub interval: Option<u64>,
 }
 
 pub fn parse(args: &[String]) -> Result<Args> {
@@ -106,6 +113,8 @@ pub fn parse(args: &[String]) -> Result<Args> {
             "--days" => a.days = Some(val()?.parse().map_err(|_| anyhow!("--days는 숫자"))?),
             "--fee" => a.fee = Some(val()?),
             "--include-today" => a.include_today = true,
+            "--once" => a.once = true,
+            "--interval" => a.interval = Some(val()?.parse().map_err(|_| anyhow!("--interval은 숫자(초)"))?),
             "-n" => a.limit = Some(val()?.parse().map_err(|_| anyhow!("-n은 숫자"))?),
             "-h" | "--help" => {
                 println!("{USAGE}");
