@@ -93,7 +93,7 @@ pub const USAGE: &str = "\
         좌우 이동(β 변화)이 보입니다. 실시간 모드에선 화살표 끝(지금 위치)이 체결마다 움직입니다.
 
   강조: 실시간 화면에서 종목 앞 기호(1~9, A~Z, a~z)를 누르면 그 종목의 궤적을 굵은 노란색으로,
-        기호를 원문자(①, Ⓐ)로 그립니다. 같은 키를 다시 누르거나 Esc를 누르면 해제.
+        기호 둘레에 둥근 테두리(원)를 그립니다 (기호 글자 크기는 그대로). 같은 키를 다시 누르거나 Esc를 누르면 해제.
         국내·해외를 함께 그리면 두 시장에서 같은 기호의 종목이 함께 강조됩니다.
 
   계산:
@@ -394,7 +394,7 @@ pub fn point(code: &str, name: &str, stock: &[Candle], market: &[Candle]) -> std
 
 mod render;
 #[cfg(test)]
-use render::{arrow, circled, disp_w, line_cells, marker, render};
+use render::{arrow, disp_w, line_cells, marker, render};
 use render::{marker_index, render_parts};
 
 // ───────────────────────── 키 입력 ─────────────────────────
@@ -1466,25 +1466,33 @@ mod tests {
         assert_eq!(apply_key(Some(2), Key::Pick(2)), None); // 같은 키 다시 → 해제
         assert_eq!(apply_key(Some(2), Key::Pick(0)), Some(0));
         assert_eq!(apply_key(Some(2), Key::Clear), None);
-        assert_eq!((circled('1'), circled('9'), circled('A'), circled('a')), ('①', '⑨', 'Ⓐ', 'ⓐ'));
     }
 
     #[test]
-    fn selected_stock_has_circled_label_and_bold_yellow_trail() {
+    fn selected_stock_has_ring_and_bold_yellow_trail() {
         let mut a = pt("NVDA", 1.9, 0.55, 0.14, 250);
         a.trail = vec![(1.0, -0.10), (1.3, 0.0), (1.6, 0.15)];
         let mut b = pt("AAPL", 0.8, 0.05, 0.14, 250);
         b.trail = vec![(0.5, 0.05), (0.6, 0.0)];
         let s = sml_with(vec![a, b]);
         let (graph, table) = render_parts(&s, 80, 16, true, Some(0));
-        assert!(graph.contains("\x1b[1;31m①") || graph.contains("\x1b[1;34m①"), "{graph}");
-        assert!(!graph.contains('②') && graph.contains('2'));
+        // 기호는 원문자가 아닌 원래 글자(굵게), 둘레에 둥근 테두리
+        assert!(graph.contains("\x1b[1;31m1") || graph.contains("\x1b[1;34m1"), "{graph}");
+        assert!(!graph.contains('①') && graph.contains('2'));
+        let (plain, _) = render_parts(&s, 80, 16, false, Some(0));
+        let rows: Vec<&str> = plain.lines().collect();
+        let r = rows.iter().position(|l| l.contains('╭')).unwrap() + 1;
+        assert!(rows[r - 1].contains("╭───╮"), "{plain}");
+        assert!(rows[r].contains('1') && rows[r].matches('│').count() >= 2, "{plain}");
+        assert!(rows[r + 1].contains("───╯"), "{plain}"); // 궤적이 들어오는 모서리는 궤적이 보임
         assert!(graph.contains("\x1b[1;33m∘") && graph.contains("\x1b[1;33m⋅"));
         assert!(graph.contains("\x1b[2m∘"), "다른 종목 궤적은 흐린 그대로");
-        assert!(table.lines().any(|l| l.contains('①') && l.contains("NVDA")));
-        // 선택 없으면 원문자 없음
-        let (graph, table) = render_parts(&s, 80, 16, true, None);
-        assert!(!graph.contains('①') && !table.contains('①') && !graph.contains("\x1b[1;33m"));
+        assert!(table
+            .lines()
+            .any(|l| l.contains("NVDA") && (l.starts_with("\x1b[1;31m1") || l.starts_with("\x1b[1;34m1"))));
+        // 선택 없으면 원·굵은 노랑 없음
+        let (graph, _) = render_parts(&s, 80, 16, true, None);
+        assert!(!graph.contains('╭') && !graph.contains("\x1b[1;33m"));
     }
 
     #[test]
