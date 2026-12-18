@@ -92,6 +92,10 @@ pub const USAGE: &str = "\
         점의 높이는 '지금 SML + 그때의 알파'라서, 선에서 멀어지는지 다가오는지(알파 변화)와
         좌우 이동(β 변화)이 보입니다. 실시간 모드에선 화살표 끝(지금 위치)이 체결마다 움직입니다.
 
+  강조: 실시간 화면에서 종목 앞 기호(1~9, A~Z, a~z)를 누르면 그 종목의 궤적을 굵은 노란색으로,
+        기호를 원문자(①, Ⓐ)로 그립니다. 같은 키를 다시 누르거나 Esc를 누르면 해제.
+        국내·해외를 함께 그리면 두 시장에서 같은 기호의 종목이 함께 강조됩니다.
+
   계산:
     β = Cov(종목 일간수익률, 시장 일간수익률) / Var(시장 일간수익률)  (같은 날짜끼리 맞춤)
     수익률은 기간 수익률을 연율화: (끝/처음)^(252/거래일수) − 1  (수정주가, 배당 미포함)
@@ -389,9 +393,80 @@ pub fn point(code: &str, name: &str, stock: &[Candle], market: &[Candle]) -> std
 }
 
 mod render;
-use render::render_parts;
 #[cfg(test)]
-use render::{arrow, disp_w, line_cells, marker, render};
+use render::{arrow, circled, disp_w, line_cells, marker, render};
+use render::{marker_index, render_parts};
+
+// ───────────────────────── 키 입력 ─────────────────────────
+
+/// 그래프에서 누른 키
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Key {
+    Pick(usize), // 종목 기호(1~9, A~Z, a~z) → 종목 번호
+    Clear,       // Esc
+}
+
+/// 한 번에 읽은 바이트 → 키. Esc 하나만 오면 해제, 화살표 같은 이스케이프 열은 무시
+pub fn parse_keys(buf: &[u8]) -> Option<Key> {
+    match buf {
+        [] => None,
+        [0x1b] => Some(Key::Clear),
+        [0x1b, ..] => None,
+        _ => buf.iter().rev().find_map(|&b| marker_index(b as char)).map(Key::Pick),
+    }
+}
+
+/// 선택 상태 갱신: 같은 기호를 다시 누르면 해제
+pub fn apply_key(sel: Option<usize>, k: Key) -> Option<usize> {
+    match k {
+        Key::Pick(i) if sel == Some(i) => None,
+        Key::Pick(i) => Some(i),
+        Key::Clear => None,
+    }
+}
+
+/// 터미널을 한 글자씩·에코 없이 읽게 바꾸고, 끝날 때(Ctrl+C 포함) 원래 설정으로 돌린다
+struct TtyKeys {
+    saved: String,
+}
+
+impl TtyKeys {
+    fn stty(args: &[&str]) -> Option<String> {
+        let tty = std::fs::File::open("/dev/tty").ok()?;
+        let out = std::process::Command::new("stty").args(args).stdin(tty).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    /// 키 수신 채널. 터미널이 없거나 stty가 실패하면 None (키 없이 동작)
+    fn start() -> Option<(TtyKeys, tokio::sync::mpsc::UnboundedReceiver<Key>)> {
+        use std::io::Read;
+        let saved = Self::stty(&["-g"])?;
+        Self::stty(&["-icanon", "-echo", "min", "1"])?;
+        let guard = TtyKeys { saved };
+        let mut tty = std::fs::File::open("/dev/tty").ok()?;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 32];
+            while let Ok(n) = tty.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if let Some(k) = parse_keys(&buf[..n]) {
+                    if tx.send(k).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        Some((guard, rx))
+    }
+}
+
+impl Drop for TtyKeys {
+    fn drop(&mut self) {
+        let _ = Self::stty(&[&self.saved]);
+    }
+}
 
 // ───────────────────────── 데이터 ─────────────────────────
 
@@ -585,6 +660,7 @@ fn collect_results(g: &mut Group, results: Vec<(String, Result<Vec<Candle>>)>, p
 const BOX_GAP: usize = 8;
 
 /// 전체 화면 (그룹별 그래프 + 표). `board`가 있으면 그 시장(kr/us) 표 옆에 시세 상자
+#[allow(clippy::too_many_arguments)] // 화면 하나를 그리는 데 필요한 값들이라 묶어도 읽기만 어려워짐
 fn screen(
     groups: &[Group],
     names: &HashMap<String, String>,
@@ -593,6 +669,7 @@ fn screen(
     board: Option<(watch::Market, &quotes::Board)>,
     size: (usize, usize),
     top: usize,
+    sel: Option<usize>,
 ) -> String {
     let (tw, th) = size;
     let n = groups.len().max(1);
@@ -606,7 +683,7 @@ fn screen(
         let mut h = o.height.unwrap_or_else(|| avail.saturating_sub(reserve).clamp(8, 30));
         let w = tw.min(140);
         let bx = board.filter(|(m, _)| (*m == watch::Market::Kr) == is_kr(&g.mcode)).map(|(_, b)| b.render(color));
-        let (mut graph, mut table) = render_parts(&s, w, h, color);
+        let (mut graph, mut table) = render_parts(&s, w, h, color, sel);
         if let Some(bx) = bx {
             let pair = 1 + s.points.len() + s.skipped.len();
             let mut joined = quotes::beside(&table, pair, &bx, tw, BOX_GAP);
@@ -614,7 +691,7 @@ fn screen(
             let extra = joined.lines().count().saturating_sub(table.lines().count());
             if extra > 0 && o.height.is_none() && h > 8 {
                 h = h.saturating_sub(extra).max(8);
-                (graph, table) = render_parts(&s, w, h, color);
+                (graph, table) = render_parts(&s, w, h, color, sel);
                 joined = quotes::beside(&table, pair, &bx, tw, BOX_GAP);
             }
             table = joined;
@@ -741,7 +818,7 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
 
     let mut groups = load_all(&http, &mut auth, &specs, o.window(), tty).await?;
     if once {
-        print!("{}", screen(&groups, &names, &o, color, board.as_ref().map(|(m, b)| (*m, b)), term_size(), 1));
+        print!("{}", screen(&groups, &names, &o, color, board.as_ref().map(|(m, b)| (*m, b)), term_size(), 1, None));
         return Ok(());
     }
     let mut quote_tick = interval(Duration::from_secs(quotes::POLL_SECS));
@@ -777,6 +854,13 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
     let mut size_checked = Instant::now();
     print!("\x1b[?25l\x1b[2J"); // 커서 숨김 (종료 시 main에서 복구)
 
+    // 종목 기호 키로 강조할 종목 고르기 (_keys가 사라질 때 터미널 설정 복구)
+    let (_keys, mut key_rx) = match TtyKeys::start() {
+        Some((k, rx)) => (Some(k), Some(rx)),
+        None => (None, None),
+    };
+    let mut sel: Option<usize> = None;
+
     loop {
         if ws.is_none() && Instant::now() >= retry_at {
             match watch::connect_ws(&mut auth, &live).await {
@@ -811,14 +895,14 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
                         None => format!("○ {status}"),
                     };
                     let mut scr = format!(
-                        "{dim}{live_s} · 일봉 재동기화 {}초 · β는 일봉 기준, 오늘 체결가로 수익률·알파 갱신 · Ctrl+C 종료{rst}\n",
+                        "{dim}{live_s} · 일봉 재동기화 {}초 · β는 일봉 기준, 오늘 체결가로 수익률·알파 갱신 · 기호 키로 종목 강조(Esc 해제) · Ctrl+C 종료{rst}\n",
                         o.every
                     );
                     if !rest_status.is_empty() {
                         scr += &format!("{dim}{rest_status}{rst}\n");
                     }
                     let top = scr.lines().count();
-                    scr += &screen(&groups, &names, &o, color, board.as_ref().map(|(m, b)| (*m, b)), size, top);
+                    scr += &screen(&groups, &names, &o, color, board.as_ref().map(|(m, b)| (*m, b)), size, top, sel);
                     // 덮어쓰기로 다시 그리되, 터미널보다 넓거나 긴 줄은 잘라 스크롤·자동 줄바꿈이 없게 한다.
                     // 동기화 출력(?2026)을 지원하는 터미널은 한 프레임을 다 받은 뒤 한 번에 그림 (모르면 무시)
                     let body = quotes::fit_screen(&scr, size.0, size.1);
@@ -827,6 +911,10 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
                     let _ = out.flush();
                     dirty = false;
                 }
+            }
+            Some(k) = async { key_rx.as_mut()?.recv().await }, if key_rx.is_some() => {
+                sel = apply_key(sel, k);
+                dirty = true;
             }
             _ = resync.tick() => {
                 let (fresh, note) = resync_groups(&http, &mut auth, &specs, o.window(), &groups).await;
@@ -1222,7 +1310,7 @@ mod tests {
         // 알파 +100% 넘는 종목은 그래프에 점을 그리지 않고 축 범위에서도 빠진다
         let s = sml_with(vec![pt("NVDA", 1.9, 0.55, 0.14, 250), pt("MOON", 1.2, 5.0, 0.14, 250)]);
         assert!(s.alpha(&s.points[1]) > 1.0);
-        let (graph, table) = render_parts(&s, 80, 16, false);
+        let (graph, table) = render_parts(&s, 80, 16, false, None);
         let plot: String = graph
             .lines()
             .filter(|l| l.contains('┤'))
@@ -1284,7 +1372,7 @@ mod tests {
         let groups = vec![g("국내", "KOSPI", 4), g("해외", "SPY", 3)];
         let o = args("").unwrap();
         for (rows, top) in [(50, 1), (60, 2), (51, 2)] {
-            let out = screen(&groups, &HashMap::new(), &o, false, None, (120, rows), top);
+            let out = screen(&groups, &HashMap::new(), &o, false, None, (120, rows), top, None);
             assert!(out.lines().count() + top <= rows, "{} + {top} > {rows}", out.lines().count());
             assert!(out.lines().count() + top + 2 >= rows, "남는 줄이 너무 많음: {}", out.lines().count());
         }
@@ -1365,6 +1453,38 @@ mod tests {
         // 궤적이 없으면 범례도 없음
         let out = render(&sml_with(vec![pt("NVDA", 1.9, 0.55, 0.14, 250)]), 80, 16, false);
         assert!(!out.contains('∘') && !out.contains("궤적"));
+    }
+
+    #[test]
+    fn symbol_keys_pick_and_clear() {
+        assert_eq!(parse_keys(b"1"), Some(Key::Pick(0)));
+        assert_eq!(parse_keys(b"A"), Some(Key::Pick(9)));
+        assert_eq!(parse_keys(b"M"), None); // 시장 표시라 종목 기호가 아님
+        assert_eq!(parse_keys(b"\x1b"), Some(Key::Clear));
+        assert_eq!(parse_keys(b"\x1b[A"), None); // 화살표 키는 무시 (A를 고르지 않음)
+        assert_eq!(apply_key(None, Key::Pick(2)), Some(2));
+        assert_eq!(apply_key(Some(2), Key::Pick(2)), None); // 같은 키 다시 → 해제
+        assert_eq!(apply_key(Some(2), Key::Pick(0)), Some(0));
+        assert_eq!(apply_key(Some(2), Key::Clear), None);
+        assert_eq!((circled('1'), circled('9'), circled('A'), circled('a')), ('①', '⑨', 'Ⓐ', 'ⓐ'));
+    }
+
+    #[test]
+    fn selected_stock_has_circled_label_and_bold_yellow_trail() {
+        let mut a = pt("NVDA", 1.9, 0.55, 0.14, 250);
+        a.trail = vec![(1.0, -0.10), (1.3, 0.0), (1.6, 0.15)];
+        let mut b = pt("AAPL", 0.8, 0.05, 0.14, 250);
+        b.trail = vec![(0.5, 0.05), (0.6, 0.0)];
+        let s = sml_with(vec![a, b]);
+        let (graph, table) = render_parts(&s, 80, 16, true, Some(0));
+        assert!(graph.contains("\x1b[1;31m①") || graph.contains("\x1b[1;34m①"), "{graph}");
+        assert!(!graph.contains('②') && graph.contains('2'));
+        assert!(graph.contains("\x1b[1;33m∘") && graph.contains("\x1b[1;33m⋅"));
+        assert!(graph.contains("\x1b[2m∘"), "다른 종목 궤적은 흐린 그대로");
+        assert!(table.lines().any(|l| l.contains('①') && l.contains("NVDA")));
+        // 선택 없으면 원문자 없음
+        let (graph, table) = render_parts(&s, 80, 16, true, None);
+        assert!(!graph.contains('①') && !table.contains('①') && !graph.contains("\x1b[1;33m"));
     }
 
     #[test]
