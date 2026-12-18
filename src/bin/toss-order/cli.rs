@@ -32,6 +32,7 @@ pub const USAGE: &str = "\
   toss-order buy <종목> <수량> -p 가격 --take-profit sigma     위와 같음 (1.5sigma, 2sd처럼 배수 가능)
   toss-order take-profit <종목> sigma [수량|all]               보유분을 평균단가 기준 σ 익절
     감시가 = 매수가 × (1+왕복비용) × (1+σ). 왕복비용 기본 국내 0.23%, 미국 0.2% (--fee로 변경)
+    σ 산출기간(기본 250거래일)은 명령 뒤 숫자나 --days로: toss-order sdma 30 005930, toss-order sd 60 AAPL 3
 
 매매 전략 (이동평균 교차, 기본값은 src/strategy.rs에서 편집):
   toss-order signal   [ma-cross] <종목>                    20일선·60일선과 매수/매도/관망 신호 (조회만)
@@ -52,7 +53,7 @@ pub const USAGE: &str = "\
   --base P          take-profit 기준가 (생략 시 보유 평균단가)
   --cond            list/cancel을 조건주문 대상으로
   --fast N / --slow N   이동평균 기간 (기본 20 / 60거래일)
-  --days N          backtest 일봉 수 (기본 500, 최대 1000)
+  --days N          backtest 일봉 수 (기본 500, 최대 1000) / σ 익절 산출기간 거래일 (기본 250, 10~1000)
   --fee P           backtest 매매마다 빼는 비용 % (기본 0.1) / σ 익절의 왕복 비용 % (기본 국내 0.23, 미국 0.2)
   --include-today   오늘(장중일 수 있는) 봉도 신호 계산에 포함 (기본은 끝난 봉만)
 

@@ -25,10 +25,35 @@ use crate::{
     strategy::date,
 };
 
-/// σ를 계산할 일간 수익률 개수 (거래일)
+/// σ를 계산할 일간 수익률 개수 (거래일) 기본값. `sd 30 <종목>`이나 `--days 30`으로 바꾼다
 pub const SIGMA_DAYS: usize = 250;
-/// 상장 직후처럼 일봉이 적으면 σ가 불안정하므로 이보다 적으면 거부
+/// 산출기간 허용 범위 (거래일)
+pub const SIGMA_DAYS_RANGE: std::ops::RangeInclusive<usize> = 10..=1000;
+/// 상장 직후처럼 일봉이 적으면 σ가 불안정하므로 이보다 적으면 거부 (산출기간이 더 짧으면 그 기간만큼)
 pub const MIN_RETURNS: usize = 60;
+
+/// σ 산출기간: --days, 없으면 250
+pub fn sigma_days(a: &Args) -> Result<usize> {
+    let d = a.days.unwrap_or(SIGMA_DAYS);
+    if !SIGMA_DAYS_RANGE.contains(&d) {
+        bail!("σ 산출기간은 {}~{}거래일로 지정하세요: {d}", SIGMA_DAYS_RANGE.start(), SIGMA_DAYS_RANGE.end());
+    }
+    Ok(d)
+}
+
+/// `sd 30 <종목> ...` / `sdma 30 <종목> ...`: 맨 앞 숫자(4자리 이하)를 σ 산출기간으로 떼어 --days에 넣는다.
+/// 국내 종목코드는 6자리라 겹치지 않는다. 종목 하나만 있으면 그대로 둔다.
+pub fn take_days_prefix(a: &mut Args) -> Result<()> {
+    let is_days =
+        a.positional.len() >= 2 && a.positional[0].len() <= 4 && a.positional[0].chars().all(|c| c.is_ascii_digit());
+    if is_days {
+        if a.days.is_some() {
+            bail!("σ 산출기간을 두 번 지정했습니다 ({}와 --days)", a.positional[0]);
+        }
+        a.days = Some(a.positional.remove(0).parse()?);
+    }
+    sigma_days(a).map(|_| ())
+}
 
 /// --take-profit 값: 고정 수익률(%) 또는 σ 배수
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -110,13 +135,13 @@ impl SigmaTp {
     }
 }
 
-/// 오래된 봉이 먼저인 일봉 → 최근 SIGMA_DAYS개 일간 수익률의 σ
-pub fn sigma_from_candles(cs: &[Candle], k: f64, fee: f64) -> Option<SigmaTp> {
-    let start = cs.len().saturating_sub(SIGMA_DAYS + 1);
+/// 오래된 봉이 먼저인 일봉 → 최근 days개 일간 수익률의 σ
+pub fn sigma_from_candles(cs: &[Candle], k: f64, fee: f64, days: usize) -> Option<SigmaTp> {
+    let start = cs.len().saturating_sub(days + 1);
     let cs = &cs[start..];
     let rs: Vec<(&str, f64)> =
         cs.windows(2).filter(|w| w[0].c > 0.0).map(|w| (w[1].ts.as_str(), (w[1].c / w[0].c - 1.0) * 100.0)).collect();
-    if rs.len() < MIN_RETURNS {
+    if rs.len() < MIN_RETURNS.min(days) {
         return None;
     }
     let n = rs.len() as f64;
@@ -129,13 +154,11 @@ pub fn sigma_from_candles(cs: &[Candle], k: f64, fee: f64) -> Option<SigmaTp> {
 }
 
 /// 일봉을 받아 σ 익절 수익률 계산 (끝난 봉만)
-pub async fn fetch_sigma(api: &mut Api, symbol: &str, k: f64, fee: f64) -> Result<SigmaTp> {
-    let cs = crate::strategy::signal_candles(api, symbol, SIGMA_DAYS + 1, false).await?;
-    sigma_from_candles(&cs, k, fee).ok_or_else(|| {
-        anyhow!(
-            "{symbol}: 일봉이 {}개뿐이라 표준편차를 계산할 수 없습니다 (수익률 {MIN_RETURNS}개 이상 필요)",
-            cs.len()
-        )
+pub async fn fetch_sigma(api: &mut Api, symbol: &str, k: f64, fee: f64, days: usize) -> Result<SigmaTp> {
+    let cs = crate::strategy::signal_candles(api, symbol, days + 1, false).await?;
+    let min = MIN_RETURNS.min(days);
+    sigma_from_candles(&cs, k, fee, days).ok_or_else(|| {
+        anyhow!("{symbol}: 일봉이 {}개뿐이라 표준편차를 계산할 수 없습니다 (수익률 {min}개 이상 필요)", cs.len())
     })
 }
 
@@ -165,7 +188,7 @@ pub async fn sd(api: &mut Api, a: &Args) -> Result<()> {
     }
     let expire = expire_date(a.expire.as_deref(), today_kst())?;
 
-    let s = fetch_sigma(api, &symbol, k, fee).await?;
+    let s = fetch_sigma(api, &symbol, k, fee, sigma_days(a)?).await?;
     println!("{}", s.detail(&symbol));
 
     let price = match price_arg {
@@ -253,7 +276,7 @@ pub async fn sdma(api: &mut Api, a: &Args) -> Result<()> {
     let fee = fee_pct(a.fee.as_deref(), kr)?;
     let expire = expire_date(a.expire.as_deref(), today_kst())?;
 
-    let s = fetch_sigma(api, &symbol, k, fee).await?;
+    let s = fetch_sigma(api, &symbol, k, fee, sigma_days(a)?).await?;
     println!("{}", s.detail(&symbol));
 
     let account = api.account(a.account).await?;
@@ -451,12 +474,12 @@ mod tests {
         }
         // 앞쪽에 큰 변동을 넣어도 최근 250개만 쓰면 영향 없음
         closes[1] = 200.0;
-        let s = sigma_from_candles(&candles(&closes), 1.0, 0.23).unwrap();
+        let s = sigma_from_candles(&candles(&closes), 1.0, 0.23, SIGMA_DAYS).unwrap();
         assert_eq!(s.n, SIGMA_DAYS);
         assert!((s.std - 1.0).abs() < 0.01, "{}", s.std);
         // (1.0023)(1+σ) - 1
         assert!((s.rate() - ((1.0023 * (1.0 + s.std / 100.0)) - 1.0) * 100.0).abs() < 1e-12);
-        let s2 = sigma_from_candles(&candles(&closes), 2.0, 0.0).unwrap();
+        let s2 = sigma_from_candles(&candles(&closes), 2.0, 0.0, SIGMA_DAYS).unwrap();
         assert!((s2.rate() - 2.0 * s2.std).abs() < 1e-12);
         assert!(s.label().contains("250일 σ") && s2.label().contains("2×σ"), "{} / {}", s.label(), s2.label());
     }
@@ -499,12 +522,46 @@ mod tests {
     }
 
     #[test]
+    fn sigma_period_can_be_shortened() {
+        let mut closes = vec![100.0];
+        for i in 0..300 {
+            let last = *closes.last().unwrap();
+            // 최근 30일만 ±3%, 그 전은 ±1%
+            let r = if i >= 270 { 0.03 } else { 0.01 };
+            closes.push(if i % 2 == 0 { last * (1.0 + r) } else { last * (1.0 - r) });
+        }
+        let s30 = sigma_from_candles(&candles(&closes), 1.0, 0.0, 30).unwrap();
+        assert_eq!(s30.n, 30);
+        assert!((s30.std - 3.0).abs() < 0.1, "{}", s30.std);
+        assert!(s30.label().contains("30일 σ"), "{}", s30.label());
+        // 30일이면 수익률 30개만 있어도 됨
+        assert!(sigma_from_candles(&candles(&closes[..31]), 1.0, 0.0, 30).is_some());
+        assert!(sigma_from_candles(&candles(&closes[..30]), 1.0, 0.0, 30).is_none());
+    }
+
+    #[test]
+    fn days_prefix() {
+        let t = |s: &str| {
+            let mut a = crate::cli::tests::args(s);
+            take_days_prefix(&mut a).map(|_| (a.days, a.positional))
+        };
+        assert_eq!(t("30 005930").unwrap(), (Some(30), vec!["005930".to_string()]));
+        assert_eq!(t("120 aapl 3").unwrap(), (Some(120), vec!["aapl".to_string(), "3".to_string()]));
+        assert_eq!(t("005930 10").unwrap(), (None, vec!["005930".to_string(), "10".to_string()]));
+        assert_eq!(t("005930").unwrap(), (None, vec!["005930".to_string()]));
+        assert_eq!(t("005930 --days 60").unwrap().0, Some(60));
+        assert!(t("5 005930").is_err()); // 10거래일 미만
+        assert!(t("30 005930 --days 60").is_err()); // 두 번 지정
+        assert!(t("005930 --days 2000").is_err());
+    }
+
+    #[test]
     fn sigma_needs_enough_history() {
         let closes: Vec<f64> = (0..MIN_RETURNS).map(|i| 100.0 + (i % 3) as f64).collect();
-        assert!(sigma_from_candles(&candles(&closes), 1.0, 0.2).is_none()); // 수익률 59개
+        assert!(sigma_from_candles(&candles(&closes), 1.0, 0.2, SIGMA_DAYS).is_none()); // 수익률 59개
         let closes: Vec<f64> = (0..=MIN_RETURNS).map(|i| 100.0 + (i % 3) as f64).collect();
-        assert_eq!(sigma_from_candles(&candles(&closes), 1.0, 0.2).unwrap().n, MIN_RETURNS);
-        assert!(sigma_from_candles(&candles(&[100.0; 100]), 1.0, 0.2).is_none());
+        assert_eq!(sigma_from_candles(&candles(&closes), 1.0, 0.2, SIGMA_DAYS).unwrap().n, MIN_RETURNS);
+        assert!(sigma_from_candles(&candles(&[100.0; 100]), 1.0, 0.2, SIGMA_DAYS).is_none());
         // 변동 0
     }
 }

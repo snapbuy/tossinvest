@@ -11,7 +11,7 @@ use crate::{
     api::{client_order_id, Api, COND_PATH},
     cli::{check_id, confirm, decimal, expire_date, is_all, today_kst, Args, USAGE},
     price::{fmt_price, take_profit_price},
-    sigma::{fee_pct, fetch_sigma, parse_tp, SigmaTp, TpSpec},
+    sigma::{fee_pct, fetch_sigma, parse_tp, sigma_days, SigmaTp, TpSpec},
 };
 
 /// 인증 후 OTO 본문 확정: σ 익절이면 일봉으로 σ를 계산해 감시가를 채운다
@@ -20,7 +20,8 @@ pub async fn resolve_oto(api: &mut Api, a: &Args, client_order_id: &str) -> Resu
     let sigma = match parse_tp(a.take_profit.as_deref().unwrap_or_default())? {
         TpSpec::Sigma(k) => {
             let symbol = normalize_code(a.positional.first().ok_or_else(|| anyhow!("종목이 필요합니다"))?);
-            let s = fetch_sigma(api, &symbol, k, fee_pct(a.fee.as_deref(), is_kr(&symbol))?).await?;
+            let fee = fee_pct(a.fee.as_deref(), is_kr(&symbol))?;
+            let s = fetch_sigma(api, &symbol, k, fee, sigma_days(a)?).await?;
             println!("{}", s.detail(&symbol));
             Some(s)
         }
@@ -237,7 +238,7 @@ pub async fn take_profit(api: &mut Api, a: &Args) -> Result<()> {
     let (rate, rate_label) = match spec {
         TpSpec::Pct(r) => (r, format!("+{r}%")),
         TpSpec::Sigma(k) => {
-            let s = fetch_sigma(api, &symbol, k, fee).await?;
+            let s = fetch_sigma(api, &symbol, k, fee, sigma_days(a)?).await?;
             println!("{}", s.detail(&symbol));
             (s.rate(), s.label())
         }
