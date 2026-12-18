@@ -66,7 +66,7 @@ pub const USAGE: &str = "\
     --once           한 번만 표시하고 끝냄 (파이프 출력이면 자동으로 한 번만)
 
   EPS·PER: EPS는 네이버 증권에서 받은 최근 결산 기준, PER은 현재가 ÷ EPS (적자면 -)
-  RSI14:   일봉 종가 14일 RSI (Wilder), 오늘 종가 자리에 현재가를 넣어 실시간 계산.
+  RSI(14): 일봉 종가 14일 RSI (Wilder), 오늘 종가 자리에 현재가를 넣어 실시간 계산.
            현재가가 200일 이동평균보다 위면 빨간색, 아래면 파란색 (일봉이 200개 미만이면 색 없음)
 
   실시간: 터미널에서 실행하면 웹소켓 체결을 받아 현재가·등락을 바로 고칩니다(최대 100종목).
@@ -502,10 +502,10 @@ pub fn render_table(rows: &[Row], color: bool) -> String {
         right("등락률", 9),
         right("EPS", 10),
         right("PER", 7),
-        right("RSI14", 6),
+        right("RSI(14)", 7),
         "시각"
     );
-    out += &"-".repeat(104);
+    out += &"-".repeat(105);
     out += "\n";
     for r in rows {
         let krw = r.krw();
@@ -558,7 +558,7 @@ pub fn render_table(rows: &[Row], color: bool) -> String {
             right(&rate, 9),
             right(&eps, 10),
             right(&per, 7),
-            right(&rsi, 6),
+            right(&rsi, 7),
         );
     }
     out
@@ -1253,10 +1253,10 @@ mod tests {
         let line = |c: &str| t.lines().find(|l| l.starts_with(c)).unwrap().to_string();
         let rsi_up = format!("{:.1}", above.rsi().unwrap());
         let rsi_dn = format!("{:.1}", below.rsi().unwrap());
-        assert!(line("UP").contains(&format!("\x1b[31m{}{rsi_up}\x1b[0m", " ".repeat(6 - rsi_up.len()))), "{t}");
-        assert!(line("DN").contains(&format!("\x1b[34m{}{rsi_dn}\x1b[0m", " ".repeat(6 - rsi_dn.len()))), "{t}");
+        assert!(line("UP").contains(&format!("\x1b[31m{}{rsi_up}\x1b[0m", " ".repeat(7 - rsi_up.len()))), "{t}");
+        assert!(line("DN").contains(&format!("\x1b[34m{}{rsi_dn}\x1b[0m", " ".repeat(7 - rsi_dn.len()))), "{t}");
         assert!(!line("NA").contains("\x1b[31m") && !line("NA").contains("\x1b[34m"), "{t}");
-        assert!(render_table(&[above], false).contains("RSI14"));
+        assert!(render_table(&[above], false).contains("RSI(14)"));
     }
 
     #[test]
