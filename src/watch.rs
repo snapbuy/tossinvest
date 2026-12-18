@@ -253,7 +253,9 @@ pub enum Cmd {
 
 pub fn parse_args(args: &[String]) -> Result<Cmd> {
     let (sub, rest) = match args.first().map(String::as_str) {
-        Some(s @ ("show" | "add" | "rm" | "remove" | "del" | "delete" | "list" | "ls" | "clear" | "reset")) => (s, &args[1..]),
+        Some(s @ ("show" | "add" | "rm" | "remove" | "del" | "delete" | "list" | "ls" | "clear" | "reset")) => {
+            (s, &args[1..])
+        }
         _ => ("show", args),
     };
     let mut sort = Sort::Saved;
@@ -790,7 +792,11 @@ pub fn run_local(cmd: &Cmd, m: Market) -> Result<bool> {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e).with_context(|| format!("{} 삭제 실패", path.display())),
             }
-            println!("기본 목록(시가총액 상위 {}종목)으로 되돌렸습니다 ({} 삭제)", load_market(m)?.len(), path.display());
+            println!(
+                "기본 목록(시가총액 상위 {}종목)으로 되돌렸습니다 ({} 삭제)",
+                load_market(m)?.len(),
+                path.display()
+            );
         }
     }
     Ok(true)
