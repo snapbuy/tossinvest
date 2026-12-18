@@ -80,6 +80,7 @@ toss-order sell AAPL --amount all              # 보유수량 전부 시장가 �
 toss-order take-profit 005930 3%               # 보유분을 평균단가 +3%에 매도 (조건주문)
 toss-order sd 005930                           # 250일 표준편차(σ)와 지금 사면 걸릴 익절가만 보기
 toss-order sd 005930 10                        # 현재가 지정가 매수 + 체결 후 비용 빼고 +σ 수익에 자동 매도 (OTO)
+toss-order sdma 005930                          # 매수가능 금액 전부 시장가 매수 → 체결되면 보유 전량 σ 익절 매도 조건주문 자동 등록
 toss-order list  /  toss-order list --closed  /  toss-order list --cond
 toss-order cancel <주문ID>
 ```
@@ -92,6 +93,10 @@ toss-order cancel <주문ID>
   미국 0.2%(`--fee`로 변경). `-p`로 매수가 지정, `--take-profit 1.5sigma`로 배수 변경. 같은 σ 익절을
   `buy ... -p 가격 --take-profit sigma`, `take-profit <종목> sigma`(보유분), `strategy ... --take-profit sigma`에도 쓸 수 있습니다.
   σ는 등록할 때 한 번 계산해 고정됩니다(토스 조건주문은 절대 가격만 받음).
+- `sdma`(시장가 + σ 익절): 토스 OTO는 지정가 매수만 받으므로, 시장가로 사고 체결을 최대 60초 기다린 뒤
+  보유수량 전부를 **평균단가** × (1+왕복비용) × (1+σ) 지정가 매도 조건주문으로 등록합니다. 수량을 생략하거나 `all`이면
+  매수가능 금액에서 여유 1%와 비용을 남기고 살 수 있는 만큼 삽니다. 확인 `y`는 매수 전에 한 번 받습니다.
+  60초 안에 체결되지 않으면(장 시작 전 등) 매도 조건주문은 걸지 않고, 체결 뒤 `take-profit <종목> sigma all`로 직접 등록하라고 안내합니다.
 - 전체 옵션은 `toss-order --help`.
 
 ### 매매 전략: 이동평균 교차
