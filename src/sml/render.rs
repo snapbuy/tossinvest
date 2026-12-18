@@ -32,20 +32,21 @@ pub fn marker(i: usize) -> char {
     S.get(i).map(|&b| b as char).unwrap_or('+')
 }
 
-/// 원문자 기호 (선택한 종목 표시): 1→①, A→Ⓐ, a→ⓐ
-pub fn circled(c: char) -> char {
-    let base = match c {
-        '1'..='9' => 0x2460 + (c as u32 - '1' as u32),
-        'A'..='Z' => 0x24B6 + (c as u32 - 'A' as u32),
-        'a'..='z' => 0x24D0 + (c as u32 - 'a' as u32),
-        _ => return '⊕',
-    };
-    char::from_u32(base).unwrap_or('⊕')
-}
-
-fn is_circled(ch: char) -> bool {
-    matches!(ch as u32, 0x2460..=0x2468 | 0x24B6..=0x24E9) || ch == '⊕'
-}
+/// 선택한 종목 기호 둘레에 그리는 원 (글자 크기는 그대로, 5칸×3줄 둥근 테두리)
+const RING: [(isize, isize, char); 12] = [
+    (-2, -1, '╭'),
+    (-1, -1, '─'),
+    (0, -1, '─'),
+    (1, -1, '─'),
+    (2, -1, '╮'),
+    (-2, 0, '│'),
+    (2, 0, '│'),
+    (-2, 1, '╰'),
+    (-1, 1, '─'),
+    (0, 1, '─'),
+    (1, 1, '─'),
+    (2, 1, '╯'),
+];
 
 /// 기호 키 → 종목 번호 (marker의 역)
 pub fn marker_index(c: char) -> Option<usize> {
@@ -135,7 +136,7 @@ pub fn render(s: &Sml, width: usize, height: usize, color: bool) -> String {
 }
 
 /// (그래프·범례, 종목 표). 표는 머리줄 1줄 + 종목마다 1줄 + 제외 종목마다 1줄 + 각주.
-/// `sel`은 강조할 종목 번호: 궤적을 굵은 노랑으로, 기호를 원문자로 그린다
+/// `sel`은 강조할 종목 번호: 궤적을 굵은 노랑으로 그리고, 기호 둘레에 원을 그린다 (표는 그 행을 굵게)
 pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool, sel: Option<usize>) -> (String, String) {
     let (b, d, r) = if color { (BOLD, DIM, RST) } else { ("", "", "") };
     let col = |c: &'static str| if color { c } else { "" };
@@ -278,6 +279,7 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool, sel: Opti
     }
 
     // 종목 점 (겹치면 옆 칸으로)
+    let mut picked_at: Option<(usize, usize)> = None;
     for (i, p) in shown() {
         let (mut x, y) = (xcol(p.beta), yrow(s.plot_y(p)));
         let above = s.alpha(p) >= 0.0;
@@ -285,17 +287,33 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool, sel: Opti
             let xx = x as isize + dx;
             if xx >= 0 && (xx as usize) < pw {
                 let ch = grid[y][xx as usize].0;
-                if !ch.is_ascii_alphanumeric() && ch != '◆' && !is_circled(ch) {
+                if !ch.is_ascii_alphanumeric() && ch != '◆' {
                     x = xx as usize;
                     break;
                 }
             }
         }
         grid[y][x] = if Some(i) == sel {
-            (circled(marker(i)), if above { SEL_RED } else { SEL_BLUE })
+            picked_at = Some((x, y));
+            (marker(i), if above { SEL_RED } else { SEL_BLUE })
         } else {
             (marker(i), if above { RED } else { BLUE })
         };
+    }
+    // 선택한 종목: 기호는 그대로 두고 둘레에 굵은 노란 원. 다른 종목 기호·rf·시장 표시와 선택한 궤적은 덮지 않음
+    if let Some((x, y)) = picked_at {
+        for (dx, dy, ch) in RING {
+            let (xx, yy) = (x as isize + dx, y as isize + dy);
+            if xx < 0 || yy < 0 || xx as usize >= pw || yy as usize >= ph {
+                continue;
+            }
+            let cell = &mut grid[yy as usize][xx as usize];
+            let bg =
+                matches!(cell.0, ' ' | '┈' | '┊' | '·' | '⋅' | '∘' | '→' | '←' | '↑' | '↓' | '↗' | '↘' | '↖' | '↙');
+            if bg && cell.1 != SEL_TRAIL {
+                *cell = (ch, SEL_TRAIL);
+            }
+        }
     }
 
     // 출력: y축 라벨은 눈금에 가장 가까운 행에
@@ -379,7 +397,6 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool, sel: Opti
             (true, true) => col(SEL_RED),
             (false, true) => col(SEL_BLUE),
         };
-        let mark = if picked { circled(marker(i)) } else { marker(i) };
         let name: String = p.name.chars().take(7).collect();
         let name_cell = padr(&name, 16);
         let code_cell = padr(&p.code, 10);
@@ -409,7 +426,7 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool, sel: Opti
         };
         out += &format!(
             "{c}{:<3}{r}{name_cell}{code_cell}{:>7.2}{:>6.2}{:>10}{:>10}{:>12}{cc}{:>9}{r}{c}{:>10}{r}{}\n",
-            mark,
+            marker(i),
             p.beta,
             p.r2,
             pctf(p.ret),
