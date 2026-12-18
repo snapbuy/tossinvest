@@ -263,21 +263,25 @@ fn num(v: &Value) -> Option<f64> {
 pub async fn sdma(api: &mut Api, a: &Args) -> Result<()> {
     let symbol = normalize_code(a.positional.first().ok_or_else(|| anyhow!("종목이 필요합니다\n\n{USAGE}"))?);
     if a.positional.len() > 2 {
-        bail!("인자가 너무 많습니다: {:?} (sdma <종목> [수량|all])", &a.positional[2..]);
+        bail!("인자가 너무 많습니다: {:?} (sdma <종목> [수량|all] [--amount 금액])", &a.positional[2..]);
     }
-    if a.price.is_some() || a.amount.is_some() || a.tif.is_some() || a.market || a.base.is_some() {
-        bail!("sdma는 시장가 매수 전용이라 -p·--amount·--tif·--market·--base를 받지 않습니다 (지정가는 `sd`)");
+    if a.price.is_some() || a.tif.is_some() || a.market || a.base.is_some() {
+        bail!("sdma는 시장가 매수 전용이라 -p·--tif·--market·--base를 받지 않습니다 (지정가는 `sd`)");
     }
     let k = match a.take_profit.as_deref().map(parse_tp).transpose()? {
         None => 1.0,
         Some(TpSpec::Sigma(k)) => k,
         Some(TpSpec::Pct(_)) => bail!("sdma의 --take-profit은 σ 배수만 받습니다 (예: 1.5sigma)"),
     };
-    let want = a.positional.get(1).filter(|s| !is_all(s)).map(|q| crate::cli::decimal(q, "수량")).transpose()?;
-    if want.as_deref().is_some_and(|q| q.contains('.')) {
-        bail!("sdma는 정수 수량만 가능합니다 (소수점 보유분은 익절 조건주문이 거절됨)");
-    }
     let kr = is_kr(&symbol);
+    let want = a.positional.get(1).filter(|s| !is_all(s)).map(|q| crate::cli::decimal(q, "수량")).transpose()?;
+    let amount_arg = a.amount.as_deref().filter(|s| !is_all(s)).map(|m| crate::cli::decimal(m, "금액")).transpose()?;
+    if want.is_some() && a.amount.is_some() {
+        bail!("수량과 --amount는 함께 쓸 수 없습니다");
+    }
+    if kr && (a.amount.is_some() || want.as_deref().is_some_and(|q| q.contains('.'))) {
+        bail!("국내 주식은 소수점·금액 주문이 안 됩니다 (정수 수량만)");
+    }
     let currency = if kr { "KRW" } else { "USD" };
     let fee = fee_pct(a.fee.as_deref(), kr)?;
     let expire = expire_date(a.expire.as_deref(), today_kst())?;
@@ -307,44 +311,68 @@ pub async fn sdma(api: &mut Api, a: &Args) -> Result<()> {
         .and_then(|q| q.replace(',', "").parse().ok())
         .unwrap_or(0.0);
 
-    let qty = match &want {
-        Some(q) => q.clone(),
-        None => {
+    // 매수 방법: 국내는 정수 수량, 미국은 정수 수량 또는 금액(소수점 주식)
+    let order = match (&want, &amount_arg) {
+        (Some(q), _) if !q.contains('.') => BuyAs::Qty(q.clone()),
+        // 미국 소수점 수량: 토스는 소수점 매수를 금액 주문으로만 받으므로 현재가로 금액을 환산
+        (Some(q), _) => BuyAs::Amount(floor_cents(q.parse::<f64>()? * last), format!("약 {q}주어치")),
+        (None, Some(m)) => BuyAs::Amount(m.clone(), String::new()),
+        (None, None) => {
             let cash = cash.ok_or_else(|| anyhow!("매수가능 금액을 조회하지 못했습니다. 수량을 지정하세요"))?;
-            let q = all_in_qty(cash, last, fee);
-            if q == 0 {
-                bail!(
-                    "매수가능 {} {currency}로는 {symbol}을(를) 1주도 살 수 없습니다 (현재가 {})",
-                    cash_s.as_deref().unwrap_or("-"),
-                    fmt_price(last, kr)
-                );
+            if kr {
+                let q = all_in_qty(cash, last, fee);
+                if q == 0 {
+                    bail!(
+                        "매수가능 {} {currency}로는 {symbol}을(를) 1주도 살 수 없습니다 (현재가 {})",
+                        cash_s.as_deref().unwrap_or("-"),
+                        fmt_price(last, kr)
+                    );
+                }
+                BuyAs::Qty(q.to_string())
+            } else {
+                let m = floor_cents(all_in_amount(cash, fee));
+                if m.parse::<f64>().unwrap_or(0.0) < 1.0 {
+                    bail!("매수가능 금액이 부족합니다 ({} USD)", cash_s.as_deref().unwrap_or("-"));
+                }
+                BuyAs::Amount(m, "매수가능 금액 전부, 소수점 주식".to_string())
             }
-            q.to_string()
         }
     };
-    let est_tp = take_profit_price(last, s.rate(), kr);
-
-    let mut buy = json!({ "clientOrderId": client_order_id(), "symbol": symbol, "side": "BUY", "orderType": "MARKET", "quantity": qty });
+    let mut buy = json!({ "clientOrderId": client_order_id(), "symbol": symbol, "side": "BUY", "orderType": "MARKET" });
+    let (what, est) = match &order {
+        BuyAs::Qty(q) => {
+            buy["quantity"] = json!(q);
+            let note = if want.is_none() {
+                format!(" (매수가능 금액 전부, 여유 {SDMA_BUFFER_PCT}%+비용 남김)")
+            } else {
+                String::new()
+            };
+            (format!("시장가 {q}주{note}"), last * q.parse::<f64>().unwrap_or(0.0))
+        }
+        BuyAs::Amount(m, note) => {
+            buy["orderAmount"] = json!(m);
+            let note = if note.is_empty() { String::new() } else { format!(" ({note})") };
+            (format!("시장가 ${m}어치{note}"), m.parse().unwrap_or(0.0))
+        }
+    };
     if a.high_value {
         buy["confirmHighValueOrder"] = json!(true);
     }
+    let est_tp = take_profit_price(last, s.rate(), kr);
 
     println!("\n\x1b[35m━━━━━━━━━━ σ 익절 시장가 매수 확인 (sdma) ━━━━━━━━━━\x1b[0m");
     println!("  종목      {symbol}");
-    println!(
-        "  1) 매수    \x1b[31m시장가 {qty}주\x1b[0m{}",
-        if want.is_none() {
-            format!(" (매수가능 금액 전부, 여유 {SDMA_BUFFER_PCT}%+비용 남김)")
-        } else {
-            String::new()
-        }
-    );
-    println!("  2) 매도    체결되면 보유수량 전부를 평균단가 {} 지정가 매도 조건주문으로 자동 등록", s.label());
+    println!("  1) 매수    \x1b[31m{what}\x1b[0m");
+    println!("  2) 매도    체결되면 보유수량 전부를 평균단가 {} 매도 조건주문으로 자동 등록", s.label());
+    println!("             정수 주식은 감시가 지정가 매도, 소수점 부분은 감시가 도달 시 시장가 매도");
     println!("  현재가    {} {currency} → 이 값에 체결되면 감시가 약 {est_tp} {currency}", fmt_price(last, kr));
-    println!("  예상금액  약 {:.2} {currency} (시장가라 달라질 수 있음)", last * qty.parse::<f64>().unwrap_or(0.0));
+    println!("  예상금액  약 {est:.2} {currency} (시장가라 달라질 수 있음)");
     println!("  매수가능  {} {currency}", cash_s.as_deref().unwrap_or("-"));
     if held_before > 0.0 {
         println!("  \x1b[33m주의: 이미 {held_before}주 보유 중입니다. 매도는 기존 보유분까지 합친 전량, 합친 평균단가 기준입니다\x1b[0m");
+    }
+    if matches!(order, BuyAs::Amount(..)) {
+        println!("  \x1b[33m주의: 소수점(금액) 매수는 미국 정규장 중에만 됩니다. 소수점 조건주문은 거절될 수 있으며, 그때는 안내를 따라 직접 파세요\x1b[0m");
     }
     println!("  만료일    {expire} (매도 조건주문)");
     println!("  계좌      accountSeq {account}");
@@ -352,7 +380,7 @@ pub async fn sdma(api: &mut Api, a: &Args) -> Result<()> {
 
     if a.dry_run {
         print_dry_run(&buy)?;
-        println!("(체결 후) POST {COND_PATH}: 보유수량 전부, 평균단가 +{:.2}% 지정가 매도", s.rate());
+        println!("(체결 후) POST {COND_PATH}: 보유수량 전부, 평균단가 +{:.2}%에 매도", s.rate());
         return Ok(());
     }
     if !confirm("\n시장가 매수 후 익절 매도 조건주문까지 자동으로 등록할까요?")? {
@@ -364,33 +392,20 @@ pub async fn sdma(api: &mut Api, a: &Args) -> Result<()> {
     let order_id = r["orderId"].as_str().unwrap_or_default().to_string();
     println!("\n매수 주문 접수됨  orderId {order_id}");
 
-    // 체결 대기
-    let path = format!("/api/v1/orders/{}", crate::cli::check_id(&order_id)?);
-    let started = std::time::Instant::now();
-    let mut filled = 0.0;
-    loop {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        if let Ok(o) = api.get(&path, &[], Some(account)).await {
-            let (f, done) = fill_state(&o);
-            filled = f;
-            if done {
-                break;
+    // 체결 대기: 주문 조회로 끝났는지 보고, 마지막엔 보유수량이 늘었는지로 확인
+    let manual = format!("toss-order take-profit {symbol} {k}sigma all");
+    if let Ok(id) = crate::cli::check_id(&order_id) {
+        let path = format!("/api/v1/orders/{id}");
+        let started = std::time::Instant::now();
+        while started.elapsed() < SDMA_FILL_WAIT {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if let Ok(o) = api.get(&path, &[], Some(account)).await {
+                if fill_state(&o).1 {
+                    break;
+                }
             }
         }
-        if started.elapsed() >= SDMA_FILL_WAIT {
-            break;
-        }
     }
-    let manual = format!("toss-order take-profit {symbol} {k}sigma all");
-    if filled <= 0.0 {
-        println!(
-            "\x1b[33m{}초 안에 체결되지 않아 익절 조건주문은 등록하지 않았습니다 (장 시작 전이면 장 시작 후 체결됩니다).\x1b[0m\n               체결 확인 후 직접 등록하세요: {manual}",
-            SDMA_FILL_WAIT.as_secs()
-        );
-        return Ok(());
-    }
-    println!("체결 {filled}주");
-
     let h = api.get("/api/v1/holdings", &[("symbol", &symbol)], Some(account)).await?;
     let item = h["items"]
         .as_array()
@@ -399,34 +414,91 @@ pub async fn sdma(api: &mut Api, a: &Args) -> Result<()> {
         .unwrap_or(Value::Null);
     let held = num(&item["quantity"]).unwrap_or(0.0);
     let avg = num(&item["averagePurchasePrice"]).filter(|p| *p > 0.0);
-    let (Some(avg), true) = (avg, held >= 1.0) else {
-        println!("\x1b[33m보유수량·평균단가를 아직 확인하지 못해 익절 조건주문을 등록하지 않았습니다.\x1b[0m\n  직접 등록하세요: {manual}");
+    if held <= held_before + 1e-9 {
+        println!(
+            "\x1b[33m{}초 안에 체결이 확인되지 않아 익절 조건주문은 등록하지 않았습니다 (장 시작 전이면 장 시작 후 체결됩니다).\x1b[0m\n  체결 확인 후 직접 등록하세요: {manual}",
+            SDMA_FILL_WAIT.as_secs()
+        );
+        return Ok(());
+    }
+    println!("체결 확인: 보유 {held_before} → {held}주");
+    let Some(avg) = avg else {
+        println!(
+            "\x1b[33m평균단가를 확인하지 못해 익절 조건주문을 등록하지 않았습니다.\x1b[0m\n  직접 등록하세요: {manual}"
+        );
         return Ok(());
     };
-    let sell_qty = held.floor();
-    if sell_qty < held {
-        println!("  소수점 보유분 {:.6}주는 조건주문이 받지 않아 {sell_qty}주만 겁니다", held - sell_qty);
-    }
-    let body = build_take_profit(&symbol, &format!("{sell_qty}"), avg, s.rate(), false, &expire, &client_order_id());
-    let tp = body["first"]["triggerPrice"].as_str().unwrap_or("-").to_string();
-    match api.post(COND_PATH, account, &body).await {
-        Ok(r) => {
-            println!(
-                "익절 조건주문 등록됨: {sell_qty}주, 평균단가 {} → {tp} {currency} ({}) 지정가 매도, ~{expire}",
-                fmt_price(avg, kr),
-                s.label()
-            );
-            println!("  conditionalOrderId  {}", r["conditionalOrderId"].as_str().unwrap_or("-"));
-            if filled < qty.parse::<f64>().unwrap_or(0.0) {
-                println!("  \x1b[33m매수가 일부({filled}/{qty}주)만 체결됐습니다. 나머지가 체결되면 기존 조건주문을 취소하고 다시 등록하세요: {manual}\x1b[0m");
+
+    let (whole, frac) = split_qty(held);
+    let tp = take_profit_price(avg, s.rate(), kr);
+    println!("  평균단가 {} → 감시가 {tp} {currency} ({})", fmt_price(avg, kr), s.label());
+    let mut failed = None;
+    if let Some(q) = &whole {
+        let body = build_take_profit(&symbol, q, avg, s.rate(), false, &expire, &client_order_id());
+        match api.post(COND_PATH, account, &body).await {
+            Ok(r) => println!(
+                "익절 조건주문 등록됨: {q}주 {tp} {currency} 지정가 매도, ~{expire}  ({})",
+                r["conditionalOrderId"].as_str().unwrap_or("-")
+            ),
+            Err(e) => {
+                let _ = print_cond_dry_run(&body);
+                failed = Some(e.context(format!(
+                    "매수는 체결됐지만 익절 조건주문 등록에 실패했습니다. 직접 등록하세요: {manual}"
+                )));
             }
-            Ok(())
-        }
-        Err(e) => {
-            let _ = print_cond_dry_run(&body);
-            Err(e.context(format!("매수는 체결됐지만 익절 조건주문 등록에 실패했습니다. 직접 등록하세요: {manual}")))
         }
     }
+    if let Some(q) = &frac {
+        let body = build_take_profit(&symbol, q, avg, s.rate(), true, &expire, &client_order_id());
+        match api.post(COND_PATH, account, &body).await {
+            Ok(r) => println!(
+                "익절 조건주문 등록됨: 소수점 {q}주 {tp} {currency} 도달 시 시장가 매도, ~{expire}  ({})",
+                r["conditionalOrderId"].as_str().unwrap_or("-")
+            ),
+            Err(e) => println!(
+                "\x1b[33m소수점 {q}주는 조건주문이 거절됐습니다 ({e:#}).\n  {tp} {currency} 이상이 되면 정규장(종료 1시간 전까지)에 직접 파세요: toss-order sell {symbol} {q}\x1b[0m"
+            ),
+        }
+    }
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// sdma 매수 방법
+enum BuyAs {
+    /// 정수 수량
+    Qty(String),
+    /// 금액 (미국 소수점), 확인 화면 설명
+    Amount(String, String),
+}
+
+/// 미국 전액 매수 금액: 매수가능 금액에서 매수 쪽 비용(왕복 비용의 절반)을 남긴다
+pub fn all_in_amount(cash: f64, fee_pct: f64) -> f64 {
+    cash / (1.0 + fee_pct / 2.0 / 100.0)
+}
+
+/// 달러 금액을 센트 단위로 내림한 문자열 ("123.45", "100")
+pub fn floor_cents(x: f64) -> String {
+    let c = (x * 100.0 + 1e-6).floor() as i64;
+    if c % 100 == 0 {
+        format!("{}", c / 100)
+    } else {
+        format!("{}.{:02}", c / 100, c % 100)
+    }
+}
+
+/// 보유수량 → (정수 부분, 소수 부분) 문자열. 없는 쪽은 None. 소수는 6자리에서 내림
+pub fn split_qty(held: f64) -> (Option<String>, Option<String>) {
+    let whole = held.floor();
+    let frac = ((held - whole) * 1e6 + 1e-6).floor() / 1e6;
+    let w = (whole >= 1.0).then(|| format!("{whole}"));
+    let f = (frac > 0.0).then(|| {
+        let s = format!("{frac:.6}");
+        s.trim_end_matches('0').to_string()
+    });
+    (w, f)
 }
 
 #[cfg(test)]
@@ -514,6 +586,19 @@ mod tests {
         assert_eq!(all_in_qty(70_000.0, 70_000.0, 0.23), 0); // 딱 1주 값이면 여유가 없어 0
         assert_eq!(all_in_qty(0.0, 100.0, 0.2), 0);
         assert_eq!(all_in_qty(1000.0, 0.0, 0.2), 0);
+    }
+
+    #[test]
+    fn fractional_helpers() {
+        assert_eq!(floor_cents(123.456), "123.45");
+        assert_eq!(floor_cents(100.0), "100");
+        assert_eq!(floor_cents(0.999), "0.99");
+        assert_eq!(floor_cents(10.1), "10.10");
+        assert!((all_in_amount(1000.0, 0.2) - 1000.0 / 1.001).abs() < 1e-9);
+        assert_eq!(split_qty(3.25), (Some("3".into()), Some("0.25".into())));
+        assert_eq!(split_qty(5.0), (Some("5".into()), None));
+        assert_eq!(split_qty(0.123456789), (None, Some("0.123456".into())));
+        assert_eq!(split_qty(0.0), (None, None));
     }
 
     #[test]
