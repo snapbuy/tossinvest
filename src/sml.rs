@@ -1218,6 +1218,25 @@ mod tests {
     }
 
     #[test]
+    fn alpha_over_100_hidden_from_graph_but_kept_in_table() {
+        // 알파 +100% 넘는 종목은 그래프에 점을 그리지 않고 축 범위에서도 빠진다
+        let s = sml_with(vec![pt("NVDA", 1.9, 0.55, 0.14, 250), pt("MOON", 1.2, 5.0, 0.14, 250)]);
+        assert!(s.alpha(&s.points[1]) > 1.0);
+        let (graph, table) = render_parts(&s, 80, 16, false);
+        let plot: String = graph
+            .lines()
+            .filter(|l| l.contains('┤'))
+            .map(|l| l.split('┤').nth(1).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(plot.contains('1') && !plot.contains('2'), "{plot}");
+        assert!(!graph.contains("500%") && !graph.contains("400%"), "{graph}");
+        let row = table.lines().find(|l| l.contains("MOON")).unwrap();
+        assert!(row.contains("그래프에서 숨김"), "{row}");
+        assert!(!table.lines().find(|l| l.contains("NVDA")).unwrap().contains("숨김"));
+    }
+
+    #[test]
     fn short_but_long_enough_compares_with_own_window_market() {
         // 120거래일: 연율화는 하되 시장수익률은 같은 120일 값(연 30%)을 써서 기대수익률 계산
         let p = pt("NEW", 1.0, 0.30, 0.30, 120);
