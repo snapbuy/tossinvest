@@ -19,7 +19,7 @@ use std::{
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
 use tokio::time::interval;
-use toss_ticker::live::{Event, Live};
+use toss_ticker::live::{Background, Event, Live};
 use toss_ticker::{is_kr, normalize_code, trade_declaration, TokenCache, MAX_SUBS_PER_CONN};
 
 use crate::chart::fmt_price;
@@ -884,11 +884,15 @@ pub async fn run(cmd: Cmd, m: Market, auth: TokenCache) -> Result<()> {
     let mut dirty = true;
     let mut frame = interval(Duration::from_millis(FRAME_MS));
     let mut resync = interval(Duration::from_secs(every)); // 첫 tick 즉시 → 시작값 조회
+    let mut rest = Background::new(f);
     print!("\x1b[?25l\x1b[2J"); // 커서 숨김 (종료 시 main에서 복구)
 
     loop {
-        if live.ensure(&mut f.auth).await.is_some() {
-            dirty = true;
+        // REST 조회가 토큰 캐시를 빌려 간 동안에는 재연결을 미룬다 (조회가 끝나면 곧바로)
+        if let Some(f) = rest.state() {
+            if live.ensure(&mut f.auth).await.is_some() {
+                dirty = true;
+            }
         }
 
         tokio::select! {
@@ -931,7 +935,15 @@ pub async fn run(cmd: Cmd, m: Market, auth: TokenCache) -> Result<()> {
                 }
             }
             _ = resync.tick() => {
-                match f.rows(&codes).await {
+                // 몇 초 걸릴 수 있으므로 별도 태스크에서 (그동안 체결 반영·화면 갱신은 계속). 이전 조회가 아직이면 건너뜀
+                let codes = codes.clone();
+                rest.start(move |mut f| async move {
+                    let r = f.rows(&codes).await;
+                    (f, r)
+                });
+            }
+            r = rest.done() => {
+                match r {
                     Ok((fresh, warn)) => {
                         rows = merge_rest(&rows, fresh);
                         note = footnote(&rows, warn.as_deref());

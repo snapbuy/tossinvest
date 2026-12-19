@@ -55,6 +55,9 @@ const STALL_AFTER: Duration = crate::live::STALL_AFTER;
 /// 선언은 초당 5번까지 → 여러 클라이언트의 변경을 모아 250ms에 한 번
 const DECLARE_GAP: Duration = Duration::from_millis(250);
 const MAX_BACKOFF_SECS: u64 = 30;
+/// 클라이언트마다 보내지 못하고 쌓아 둘 수 있는 프레임 수. 넘치면(멈춘 클라이언트) 그 클라이언트를 끊는다 —
+/// 한 클라이언트 때문에 허브 메모리가 끝없이 늘지 않게. 끊긴 클라이언트는 다시 연결해 구독을 선언한다
+const CLIENT_QUEUE: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq)]
 struct HubInfo {
@@ -248,7 +251,7 @@ impl Subs {
 // ───────────────────────── 허브 ─────────────────────────
 
 enum Event {
-    Joined(u64, mpsc::UnboundedSender<Message>),
+    Joined(u64, mpsc::Sender<Message>),
     Text(u64, String),
     Left(u64),
 }
@@ -257,7 +260,7 @@ struct Hub {
     upstream_url: String,
     auth: TokenCache,
     subs: Subs,
-    clients: HashMap<u64, mpsc::UnboundedSender<Message>>,
+    clients: HashMap<u64, mpsc::Sender<Message>>,
     upstream: Option<Ws>,
     /// 토스 연결에서 마지막으로 프레임을 받은 시각 (무응답 감지)
     upstream_rx: Instant,
@@ -398,9 +401,7 @@ impl Hub {
                 let topic = f["topic"].as_str().unwrap_or("");
                 let ids: Vec<u64> = self.subs.subscribers(topic).collect();
                 for id in ids {
-                    if let Some(tx) = self.clients.get(&id) {
-                        let _ = tx.send(Message::Text(txt.clone()));
-                    }
+                    self.deliver(id, Message::Text(txt.clone()));
                 }
             }
             "subscriptions" => {
@@ -428,7 +429,7 @@ impl Hub {
                     // 종목 단위 오류: 클라이언트에 알리기만 (연결 유지)
                     let ids: Vec<u64> = self.clients.keys().copied().collect();
                     for id in ids {
-                        let _ = self.clients[&id].send(Message::Text(txt.clone()));
+                        self.deliver(id, Message::Text(txt.clone()));
                     }
                 } else {
                     if ws_error_is_auth(err) {
@@ -441,9 +442,19 @@ impl Hub {
         }
     }
 
-    fn send_to(&self, id: u64, v: Value) {
-        if let Some(tx) = self.clients.get(&id) {
-            let _ = tx.send(Message::Text(v.to_string().into()));
+    fn send_to(&mut self, id: u64, v: Value) {
+        self.deliver(id, Message::Text(v.to_string().into()));
+    }
+
+    /// 클라이언트 큐에 넣는다. 큐가 가득 차면(읽지 않는 클라이언트) 끊는다: 보내는 쪽을 버리면 그 클라이언트의
+    /// 쓰기 태스크가 Close를 보내고 끝나며, 클라이언트는 다시 연결한다
+    fn deliver(&mut self, id: u64, m: Message) {
+        let Some(tx) = self.clients.get(&id) else { return };
+        if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(m) {
+            self.clients.remove(&id);
+            if self.subs.remove(id) {
+                self.schedule_declare();
+            }
         }
     }
 
@@ -469,9 +480,10 @@ impl Hub {
         }
     }
 
-    fn broadcast(&self, v: Value) {
-        for id in self.clients.keys() {
-            self.send_to(*id, v.clone());
+    fn broadcast(&mut self, v: Value) {
+        let ids: Vec<u64> = self.clients.keys().copied().collect();
+        for id in ids {
+            self.send_to(id, v.clone());
         }
     }
 
@@ -532,16 +544,18 @@ async fn serve_client(sock: TcpStream, id: u64, expected: String, events: mpsc::
     };
     let Ok(ws) = accept_hdr_async(MaybeTlsStream::Plain(sock), check).await else { return };
     let (mut sink, mut stream) = ws.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    let (tx, mut rx) = mpsc::channel::<Message>(CLIENT_QUEUE);
     if events.send(Event::Joined(id, tx)).is_err() {
         return;
     }
     let writer = tokio::spawn(async move {
         while let Some(m) = rx.recv().await {
             if sink.send(m).await.is_err() {
-                break;
+                return;
             }
         }
+        // 허브가 이 클라이언트를 버림(큐 넘침) → 닫아서 클라이언트가 다시 연결하게
+        let _ = sink.close().await;
     });
     while let Some(Ok(msg)) = stream.next().await {
         match msg {
@@ -648,6 +662,25 @@ mod tests {
 
         let bad = HubInfo { port: info.port, secret: "wrong".into() };
         assert!(connect_local(&bad).await.is_err(), "비밀값이 틀리면 거절");
+    }
+
+    #[test]
+    fn client_that_stops_reading_is_dropped_not_buffered_forever() {
+        let store = TokenStore::new(std::env::temp_dir().join(format!("toss-hub-slow-{}", std::process::id())));
+        let mut hub = Hub::new(TokenCache::with_store("cid".into(), "secret".into(), Some(store)));
+        let (tx, mut rx) = mpsc::channel(2);
+        hub.on_event(Event::Joined(7, tx));
+        hub.on_event(Event::Text(7, r#"[{"type":"trade:kr","codes":["005930"]}]"#.into()));
+        let frame = r#"{"type":"message","topic":"trade:kr:005930","data":{}}"#;
+        hub.on_upstream(Some(Ok(Message::Text(frame.into()))));
+        hub.on_upstream(Some(Ok(Message::Text(frame.into()))));
+        assert!(hub.clients.contains_key(&7), "큐 안에서는 그대로");
+        hub.on_upstream(Some(Ok(Message::Text(frame.into()))));
+        assert!(!hub.clients.contains_key(&7), "큐가 넘치면 끊음");
+        assert!(hub.subs.union().is_empty(), "끊긴 클라이언트의 구독도 뺌");
+        // 이미 쌓인 것은 받고, 그다음 채널이 닫혀 쓰기 태스크가 끝남
+        assert!(rx.try_recv().is_ok() && rx.try_recv().is_ok());
+        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)));
     }
 
     /// 토스 연결이 조용히 죽으면(핸드셰이크 뒤 아무 응답 없음) 허브가 끊고 클라이언트에게 "down"을 알림

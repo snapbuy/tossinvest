@@ -318,6 +318,66 @@ impl Live {
     }
 }
 
+/// 오래 걸리는 REST 재동기화를 실시간 루프 밖(별도 태스크)에서 돌린다.
+///
+/// 루프의 `select!` 분기 안에서 바로 `await`하면 수십 종목 일봉을 받는 몇 초 동안 체결 반영도 화면 갱신도 멈춘다.
+/// 조회에 필요한 상태(토큰 캐시 등)를 태스크로 빌려 줬다가 끝나면 돌려받는다 — 토큰 캐시를 복제하지 않으므로
+/// 한 프로세스가 토큰을 두 번 발급해 서로 끊는 일이 없다. 빌려 준 동안 [`state`](Self::state)는 None.
+///
+/// ```ignore
+/// let mut bg = Background::new(auth);
+/// tokio::select! {
+///     _ = resync.tick() => { bg.start(|mut auth| async move { let r = fetch(&mut auth).await; (auth, r) }); }
+///     r = bg.done() => { /* r 반영 */ }
+/// }
+/// ```
+pub struct Background<S, T> {
+    state: Option<S>,
+    task: Option<tokio::task::JoinHandle<(S, T)>>,
+}
+
+impl<S: Send + 'static, T: Send + 'static> Background<S, T> {
+    pub fn new(state: S) -> Self {
+        Self { state: Some(state), task: None }
+    }
+
+    /// 빌려 주지 않은 상태 (조회 중이면 None)
+    pub fn state(&mut self) -> Option<&mut S> {
+        self.state.as_mut()
+    }
+
+    pub fn busy(&self) -> bool {
+        self.task.is_some()
+    }
+
+    /// 조회를 시작한다. 이미 돌고 있으면 아무것도 하지 않고 false
+    pub fn start<F, Fut>(&mut self, f: F) -> bool
+    where
+        F: FnOnce(S) -> Fut,
+        Fut: std::future::Future<Output = (S, T)> + Send + 'static,
+    {
+        let Some(state) = self.state.take() else { return false };
+        self.task = Some(tokio::spawn(f(state)));
+        true
+    }
+
+    /// 조회가 끝나면 결과 (돌고 있는 조회가 없으면 영영 기다림). 취소돼도 안전하다
+    pub async fn done(&mut self) -> T {
+        let Some(h) = self.task.as_mut() else { return std::future::pending().await };
+        let r = h.await;
+        self.task = None;
+        match r {
+            Ok((state, out)) => {
+                self.state = Some(state);
+                out
+            }
+            // 조회 중 패닉은 루프에서 났을 때처럼 그대로 올린다
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(e) => panic!("REST 재동기화 태스크가 취소됨: {e}"),
+        }
+    }
+}
+
 fn far_future() -> Instant {
     Instant::now() + Duration::from_secs(86_400)
 }
@@ -453,6 +513,24 @@ mod tests {
         assert!(matches!(next_ev(&mut l).await, Event::Disconnected));
         assert!(!l.is_connected() && l.invalidate);
         assert!(l.status().contains("토큰이 무효"), "{}", l.status());
+    }
+
+    #[tokio::test]
+    async fn background_lends_state_and_returns_it() {
+        let mut bg: Background<u32, String> = Background::new(1);
+        assert_eq!(bg.state().copied(), Some(1));
+        assert!(bg.start(|n| async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            (n + 1, format!("done {n}"))
+        }));
+        assert!(bg.busy() && bg.state().is_none(), "빌려 준 동안은 쓸 수 없음");
+        assert!(!bg.start(|n| async move { (n, String::new()) }), "돌고 있으면 새로 시작하지 않음");
+        // done()이 다른 분기에 취소돼도 결과를 잃지 않음
+        assert!(tokio::time::timeout(Duration::from_millis(5), bg.done()).await.is_err());
+        assert_eq!(bg.done().await, "done 1");
+        assert_eq!(bg.state().copied(), Some(2));
+        assert!(!bg.busy());
+        assert!(tokio::time::timeout(Duration::from_millis(20), bg.done()).await.is_err(), "조회가 없으면 기다리기만");
     }
 
     #[tokio::test]

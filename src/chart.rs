@@ -12,7 +12,7 @@ use std::{
 use anyhow::{anyhow, bail, Result};
 use serde_json::Value;
 use tokio::time::interval;
-use toss_ticker::live::{Event, Live};
+use toss_ticker::live::{Background, Event, Live};
 use toss_ticker::{is_kr, normalize_code, trade_declaration, with_commas, TokenCache};
 
 use toss_ticker::api_get;
@@ -56,7 +56,7 @@ pub const USAGE: &str = "\
 
 // ───────────────────────── 옵션 ─────────────────────────
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Opts {
     symbol: String,
     minute: bool,
@@ -610,21 +610,9 @@ fn time_axis(cs: &[Candle], xs: &[usize], pw: usize, minute: bool) -> String {
 
 // ───────────────────────── 실행 ─────────────────────────
 
-/// 터미널 (열, 행). COLUMNS/LINES 환경변수 → `stty size` → 기본 100×30
+/// 터미널 (열, 행). COLUMNS/LINES 환경변수 → `stty size`(창 크기가 바뀔 때만 다시 읽음) → 기본 100×30
 pub(crate) fn term_size() -> (usize, usize) {
-    let env = |k: &str| std::env::var(k).ok().and_then(|s| s.parse::<usize>().ok());
-    if let (Some(c), Some(l)) = (env("COLUMNS"), env("LINES")) {
-        return (c, l);
-    }
-    let stty = std::fs::File::open("/dev/tty").ok().and_then(|tty| {
-        let out = std::process::Command::new("stty").arg("size").stdin(tty).output().ok()?;
-        let s = String::from_utf8(out.stdout).ok()?;
-        let mut it = s.split_whitespace().map(|x| x.parse::<usize>().ok());
-        let (rows, cols) = (it.next()??, it.next()??);
-        (rows > 0 && cols > 0).then_some((cols, rows))
-    });
-    let (c, l) = stty.unwrap_or((100, 30));
-    (env("COLUMNS").unwrap_or(c), env("LINES").unwrap_or(l))
+    toss_ticker::book_box::term_size_or((100, 30))
 }
 
 /// 체결 1건을 봉에 반영. 분봉은 분이 바뀌면 새 봉을 붙이고(가장 오래된 봉은 버림), 일봉은 마지막 봉만 고친다.
@@ -710,6 +698,7 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
     // ── 실시간: 웹소켓 체결로 마지막 봉 갱신 + 주기적 REST 재동기화 ──
     let (d, r) = if color { (DIM, RST) } else { ("", "") };
     let every = o.every.unwrap_or(RESYNC_SECS);
+    let mut rest = Background::new(auth);
     let mut live = Live::new(trade_declaration("chart-1", std::slice::from_ref(&o.symbol)))
         .waiting_text("실시간 연결됨 · 체결 대기 중 (장 시간이 아니면 체결이 오지 않음)")
         .fallback(format!(" (차트는 {every}초마다 REST로 갱신)"));
@@ -723,8 +712,11 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
     print!("\x1b[?25l\x1b[2J"); // 커서 숨김 (종료 시 main에서 복구)
 
     loop {
-        if live.ensure(&mut auth).await.is_some() {
-            dirty = true;
+        // REST 재동기화가 토큰 캐시를 빌려 간 동안에는 재연결을 미룬다 (조회가 끝나면 곧바로)
+        if let Some(auth) = rest.state() {
+            if live.ensure(auth).await.is_some() {
+                dirty = true;
+            }
         }
 
         tokio::select! {
@@ -761,7 +753,15 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
                 }
             }
             _ = resync.tick() => {
-                match fetch(&http, &mut auth, &o, lay.count).await {
+                // 별도 태스크에서 (그동안 체결 반영·화면 갱신은 계속)
+                let (http, o, count) = (http.clone(), o.clone(), lay.count);
+                rest.start(move |mut auth| async move {
+                    let r = fetch(&http, &mut auth, &o, count).await;
+                    (auth, r)
+                });
+            }
+            r = rest.done() => {
+                match r {
                     Ok((fresh, _)) => {
                         if !fresh.is_empty() {
                             cs = fresh;

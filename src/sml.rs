@@ -21,7 +21,7 @@ use anyhow::{anyhow, bail, Result};
 use serde_json::Value;
 use tokio::time::interval;
 use toss_ticker::candles::{fetch_daily, fetch_daily_token};
-use toss_ticker::live::{Event, Live};
+use toss_ticker::live::{Background, Event, Live};
 use toss_ticker::{api_get, fetch_all, is_kr, normalize_code, trade_declaration, TokenCache, MAX_SUBS_PER_CONN};
 
 use crate::{
@@ -820,6 +820,7 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
     let (dim, rst) = if color { ("\x1b[2m", "\x1b[0m") } else { ("", "") };
     let mut rest_status = String::new();
     let mut last_trade: Option<String> = None;
+    let mut rest = Background::new(auth);
     let mut live = Live::new(trade_declaration("sml-1", &live))
         .waiting_text("실시간 연결됨 · 체결 대기 중 (장이 닫혀 있으면 마지막 종가 기준)");
     let mut dirty = true;
@@ -840,8 +841,11 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
     let mut sel: Option<usize> = None;
 
     loop {
-        if live.ensure(&mut auth).await.is_some() {
-            dirty = true;
+        // REST 재동기화가 토큰 캐시를 빌려 간 동안에는 재연결을 미룬다 (조회가 끝나면 곧바로)
+        if let Some(auth) = rest.state() {
+            if live.ensure(auth).await.is_some() {
+                dirty = true;
+            }
         }
 
         tokio::select! {
@@ -885,7 +889,14 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
                 dirty = true;
             }
             _ = resync.tick() => {
-                let (fresh, note) = resync_groups(&http, &mut auth, &specs, o.window(), &groups).await;
+                // 일봉 전체를 다시 받는 데 몇 초 걸리므로 별도 태스크에서 (그동안 체결 반영·화면 갱신은 계속)
+                let (http, specs, w, prev) = (http.clone(), specs.clone(), o.window(), groups.clone());
+                rest.start(move |mut auth| async move {
+                    let r = resync_groups(&http, &mut auth, &specs, w, &prev).await;
+                    (auth, r)
+                });
+            }
+            (fresh, note) = rest.done() => {
                 groups = fresh;
                 rest_status = note;
                 dirty = true;
@@ -894,8 +905,11 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
                 if let (Some(h), Some((_, b))) = (&quote_http, board.as_mut()) {
                     dirty |= b.refresh(h).await;
                     if b.fx.is_some() && fx_at.elapsed() >= Duration::from_secs(quotes::FX_POLL_SECS) {
-                        fx_at = Instant::now();
-                        dirty |= b.set_fx(fetch_fx(&http, &mut auth).await);
+                        // 재동기화가 토큰 캐시를 빌려 갔으면 다음 차례에
+                        if let Some(auth) = rest.state() {
+                            fx_at = Instant::now();
+                            dirty |= b.set_fx(fetch_fx(&http, auth).await);
+                        }
                     }
                 }
             }
