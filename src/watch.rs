@@ -22,8 +22,9 @@ use tokio::time::interval;
 use toss_ticker::live::{Background, Event, Live};
 use toss_ticker::{is_kr, normalize_code, trade_declaration, TokenCache, MAX_SUBS_PER_CONN};
 
-use crate::chart::fmt_price;
+use crate::chart::{fmt_price, term_size};
 use crate::fundamentals;
+use crate::quotes::fit_screen;
 use toss_ticker::{api_get, api_get_token, fetch_all};
 
 const MAX_PRICE_SYMBOLS: usize = 200; // GET /api/v1/prices 다건 조회 한도
@@ -885,6 +886,7 @@ pub async fn run(cmd: Cmd, m: Market, auth: TokenCache) -> Result<()> {
     let mut frame = interval(Duration::from_millis(FRAME_MS));
     let mut resync = interval(Duration::from_secs(every)); // 첫 tick 즉시 → 시작값 조회
     let mut rest = Background::new(f);
+    let mut size = term_size(); // SIGWINCH 때만 다시 읽으므로 프레임마다 물어도 됨
     print!("\x1b[?25l\x1b[2J"); // 커서 숨김 (종료 시 main에서 복구)
 
     loop {
@@ -926,10 +928,17 @@ pub async fn run(cmd: Cmd, m: Market, auth: TokenCache) -> Result<()> {
                     screen += "\n";
                     screen += &render_table(&shown, color);
                     screen += &note;
-                    // 지우고 다시 그리면 깜빡이므로 덮어쓰고 줄 끝만 지운다
-                    let body = screen.replace('\n', "\x1b[K\n");
+                    // 덮어쓰기로 다시 그리되, 터미널보다 넓거나 긴 줄은 잘라 자동 줄바꿈·스크롤이 없게 한다
+                    // (줄바꿈·스크롤이 생기면 \x1b[H가 맨 위가 아니게 되어 화면이 겹겹이 쌓인다)
+                    let new_size = term_size();
+                    if new_size != size {
+                        size = new_size;
+                        print!("\x1b[2J");
+                    }
+                    let screen = fit_height(&screen, size.1, dim, rst);
+                    let body = fit_screen(&screen, size.0, size.1);
                     let mut out = std::io::stdout().lock();
-                    let _ = write!(out, "\x1b[H{body}\x1b[K\x1b[J");
+                    let _ = write!(out, "\x1b[?2026h\x1b[H{body}\x1b[J\x1b[?2026l");
                     let _ = out.flush();
                     dirty = false;
                 }
@@ -971,6 +980,19 @@ pub async fn run(cmd: Cmd, m: Market, auth: TokenCache) -> Result<()> {
             }
         }
     }
+}
+
+/// 화면이 터미널 높이(rows)보다 길면 마지막 줄을 "… N줄 더" 안내로 바꿔 rows줄에 맞춘다
+pub fn fit_height(screen: &str, rows: usize, dim: &str, rst: &str) -> String {
+    let lines: Vec<&str> = screen.trim_end_matches('\n').split('\n').collect();
+    let rows = rows.max(2);
+    if lines.len() <= rows {
+        return screen.to_string();
+    }
+    let keep = rows - 1;
+    let mut out = lines[..keep].join("\n");
+    out += &format!("\n{dim}… {}줄 더 (창을 키우면 모두 보임){rst}", lines.len() - keep);
+    out
 }
 
 // ───────────────────────── 실시간 ─────────────────────────
@@ -1113,6 +1135,13 @@ mod tests {
 
     fn row(code: &str, price: f64, base: Option<f64>) -> Row {
         Row { code: code.into(), price: Some(price), base, ..Default::default() }
+    }
+
+    #[test]
+    fn fit_height_cuts_long_screen_with_hint() {
+        let s = "a\nb\nc\nd\ne\n";
+        assert_eq!(fit_height(s, 10, "", ""), s);
+        assert_eq!(fit_height(s, 3, "", ""), "a\nb\n… 3줄 더 (창을 키우면 모두 보임)");
     }
 
     #[test]
