@@ -223,9 +223,13 @@ impl TokenCache {
         }
     }
 
-    /// 같은 자격증명·같은 공유 파일을 쓰는 새 캐시 (웹소켓 허브 등 다른 작업용)
+    /// 같은 자격증명·같은 공유 파일을 쓰는 새 캐시 (웹소켓 허브 등 다른 작업용).
+    /// 지금 가진 유효 토큰과 무효 표시도 넘겨, 새 캐시가 파일을 다시 읽거나 무효 토큰을 다시 쓰지 않게 한다
     pub fn fork(&self) -> Self {
-        Self::with_store(self.client_id.clone(), self.client_secret.clone(), self.store.clone())
+        let mut c = Self::with_store(self.client_id.clone(), self.client_secret.clone(), self.store.clone());
+        c.token = self.token.clone();
+        c.revoked = self.revoked.clone();
+        c
     }
 
     /// 웹소켓 인증은 handshake 때 1회뿐 → 재연결할 때마다 호출. 유효하면 캐시 재사용.
@@ -321,6 +325,16 @@ impl TokenCache {
             self.revoked = Some(tok);
         }
     }
+
+    /// `failed` 토큰으로 401·auth-revoked를 받았을 때. 여러 요청이 같은 캐시를 같이 쓰면, 늦게 도착한 401이
+    /// 그 사이 다른 요청이 새로 받아 둔 토큰을 무효로 만들어 연쇄 재발급(다른 프로그램 토큰까지 끊김)을 일으킨다.
+    /// 그래서 캐시의 토큰이 실패한 토큰과 같을 때만 버리고, 무효 표시는 실패한 토큰에만 한다.
+    pub fn invalidate_token(&mut self, failed: &str) {
+        if self.token.as_ref().is_some_and(|(t, _)| t == failed) {
+            self.token = None;
+        }
+        self.revoked = Some(failed.to_string());
+    }
 }
 
 #[cfg(test)]
@@ -392,6 +406,39 @@ mod token_tests {
         st.write("cid", "new", 3600, unix_now()).unwrap();
         a.invalidate();
         assert_eq!(a.get().await.unwrap(), "new");
+    }
+
+    #[tokio::test]
+    async fn late_401_for_an_old_token_keeps_the_newer_token() {
+        let st = temp_store("late401");
+        st.write("cid", "old", 3600, unix_now()).unwrap();
+        let mut c = cache(&st);
+        assert_eq!(c.get().await.unwrap(), "old");
+        // 요청 B가 401 → 다른 곳에서 새 토큰이 발급돼 캐시가 "new"를 가짐
+        c.invalidate_token("old");
+        st.write("cid", "new", 3600, unix_now()).unwrap();
+        assert_eq!(c.get().await.unwrap(), "new");
+        // 늦게 도착한 요청 A의 401("old")은 새 토큰을 버리지 않는다 (재발급하면 네트워크를 타서 실패)
+        c.invalidate_token("old");
+        assert_eq!(c.get().await.unwrap(), "new");
+        // 지금 토큰이 실패하면 버리고, 파일의 같은 토큰도 다시 쓰지 않음
+        c.invalidate_token("new");
+        let now = unix_now();
+        assert!(!c.usable(&StoredToken { token: "new".into(), expires_at: now + 3600 }, now));
+    }
+
+    #[test]
+    fn fork_carries_cached_token_and_revocation() {
+        let st = temp_store("fork");
+        let mut c = cache(&st);
+        c.set_cached("tok", Instant::now() + Duration::from_secs(60));
+        let f = c.fork();
+        assert_eq!(f.token.as_ref().map(|(t, _)| t.as_str()), Some("tok"));
+        c.invalidate_token("tok");
+        let f = c.fork();
+        assert!(f.token.is_none());
+        let now = unix_now();
+        assert!(!f.usable(&StoredToken { token: "tok".into(), expires_at: now + 3600 }, now));
     }
 
     #[test]
