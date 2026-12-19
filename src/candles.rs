@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use anyhow::Result;
 use serde_json::Value;
 
-use crate::{api_get_token, is_not_found, is_unauthorized, TokenCache};
+use crate::{api_get_token_with, is_not_found, is_unauthorized, GetOpts, TokenCache};
 
 /// 한 번 요청에 받을 수 있는 최대 봉 수
 pub const PAGE: usize = 200;
@@ -76,7 +76,9 @@ pub async fn fetch_daily_token(http: &reqwest::Client, token: &str, symbol: &str
         if let Some(b) = &before {
             q.push(("before", b.as_str()));
         }
-        let result = match api_get_token(http, token, "/api/v1/candles", &q).await {
+        // 이어받는 페이지의 404는 대개 "더 이전 이력 없음"이라 0.5초 기다려 다시 묻지 않는다
+        let opts = GetOpts { retry_404: before.is_none(), ..Default::default() };
+        let result = match api_get_token_with(http, token, "/api/v1/candles", &q, opts).await {
             Ok(r) => r,
             // 갓 상장한 종목은 상장일 이전 페이지를 404로 답하기도 한다: 받은 데까지가 전체 이력
             Err(e) if before.is_some() && !out.is_empty() && is_not_found(&e) => break,

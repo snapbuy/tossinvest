@@ -32,9 +32,7 @@ use tokio::{
     time::{timeout_at, Instant},
 };
 use tokio_tungstenite::tungstenite::Message;
-use toss_ticker::{
-    declaration, load_credentials, normalize_code, with_commas, TokenCache, API_BASE, MAX_SUBS_PER_CONN,
-};
+use toss_ticker::{declaration, load_credentials, normalize_code, with_commas, TokenCache, MAX_SUBS_PER_CONN};
 
 const SERVER_NAME: &str = "toss-invest";
 const SUPPORTED_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -94,31 +92,18 @@ async fn api_get(auth: &SharedAuth, path: &str, query: &[(&str, &str)]) -> Resul
 }
 
 /// 계좌 컨텍스트 API용: `X-Tossinvest-Account: <accountSeq>` 헤더를 붙인다.
+/// 429(Retry-After)·일시적 404 재시도는 공용 [`toss_ticker::api_get_token_with`]가 맡는다.
 async fn api_get_as(auth: &SharedAuth, path: &str, query: &[(&str, &str)], account: Option<i64>) -> Result<Value> {
-    for attempt in 0..2 {
-        let tok = token(auth).await?;
-        let mut req = http().get(format!("{API_BASE}{path}")).query(query).bearer_auth(&tok);
-        if let Some(seq) = account {
-            req = req.header("X-Tossinvest-Account", seq.to_string());
-        }
-        let resp = req.send().await.map_err(|e| anyhow!("{path} 요청 실패: {e}"))?;
-        let status = resp.status();
-        if status.as_u16() == 401 && attempt == 0 {
+    let opts = toss_ticker::GetOpts { account, ..Default::default() };
+    let tok = token(auth).await?;
+    match toss_ticker::api_get_token_with(http(), &tok, path, query, opts).await {
+        Err(e) if toss_ticker::is_unauthorized(&e) => {
             invalidate(auth, &tok).await;
-            continue;
+            let tok = token(auth).await?;
+            toss_ticker::api_get_token_with(http(), &tok, path, query, opts).await
         }
-        let body = toss_ticker::read_body(resp).await;
-        if !status.is_success() {
-            match status.as_u16() {
-                403 => bail!("403: 허용 IP 미등록 (WTS > Open API > 허용 IP 관리 확인)"),
-                429 => bail!("429: 요청 한도 초과, 잠시 후 다시 시도하세요"),
-                _ => bail!("{path} 실패: HTTP {status} {body}"),
-            }
-        }
-        let v: Value = serde_json::from_str(&body).map_err(|e| anyhow!("{path} 응답 파싱 실패: {e}"))?;
-        return Ok(v["result"].clone());
+        r => r,
     }
-    bail!("인증 실패 (401)")
 }
 
 /// 종목별 현재가(장 마감 후엔 마지막 가격) — GET /api/v1/prices, 최대 200종목 1회 호출
