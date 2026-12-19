@@ -589,8 +589,8 @@ struct Fetcher {
     http: reqwest::Client,
     auth: TokenCache,
     names: HashMap<String, String>,
-    bases: HashMap<String, Daily>,
-    bases_at: Option<Instant>,
+    /// 종목별 일봉 요약과 받은 시각
+    bases: HashMap<String, (Daily, Instant)>,
     /// 네이버 증권용 (토스 API 토큰을 쓰지 않음)
     naver: reqwest::Client,
     eps: HashMap<String, Option<f64>>,
@@ -619,49 +619,53 @@ impl Fetcher {
         }
     }
 
-    /// 최근·직전 종가와 RSI·200일선용 일봉 200개. 10분마다 다시 받음 (실패한 종목은 등락 없이 표시)
-    async fn fill_bases(&mut self, codes: &[String]) {
-        let stale = self.bases_at.is_none_or(|t| t.elapsed() > Duration::from_secs(BASE_REFRESH_SECS));
-        if stale {
-            self.bases.clear();
-            self.bases_at = Some(Instant::now());
-        }
-        let missing: Vec<String> = codes.iter().filter(|c| !self.bases.contains_key(*c)).cloned().collect();
-        if missing.is_empty() {
+    /// 최근·직전 종가와 RSI·200일선용 일봉 200개.
+    /// 일봉은 새 거래일이 시작될 때만 바뀌므로(오늘 봉 종가 자리는 현재가로 대신함) 받아 둔 일봉의 마지막 날짜보다
+    /// 현재가 시각이 뒤인 종목만, 그것도 [`BASE_REFRESH_SECS`]가 지난 뒤에 다시 받는다.
+    /// 다시 받다가 실패하면 이전 값을 그대로 둔다 (등락·RSI가 잠깐 비지 않게).
+    async fn fill_bases(&mut self, codes: &[String], prices: &HashMap<String, Value>) {
+        let refresh = Duration::from_secs(BASE_REFRESH_SECS);
+        let due: Vec<String> = codes
+            .iter()
+            .filter(|c| match self.bases.get(*c) {
+                None => true,
+                Some((d, at)) => at.elapsed() >= refresh && new_session(d, prices.get(*c)),
+            })
+            .cloned()
+            .collect();
+        if due.is_empty() {
             return;
         }
         let http = &self.http;
-        let results = fetch_all(&mut self.auth, missing, CANDLE_FETCH_CONCURRENCY, |code, token| async move {
+        let results = fetch_all(&mut self.auth, due, CANDLE_FETCH_CONCURRENCY, |code, token| async move {
             let n = DAILY_COUNT.to_string();
             let q = [("symbol", code.as_str()), ("interval", "1d"), ("count", n.as_str()), ("adjusted", "true")];
             api_get_token(http, &token, "/api/v1/candles", &q).await
         })
         .await;
+        let now = Instant::now();
         for (code, result) in results {
             if let Ok(r) = result {
                 let d = parse_daily(&r);
                 if d.last.is_some() {
-                    self.bases.insert(code, d);
+                    self.bases.insert(code, (d, now));
                 }
             }
         }
     }
 
-    /// EPS. 1시간마다 다시 받음. 조회에 실패한 종목은 다음 갱신 때 다시 시도
-    async fn fill_eps(&mut self, codes: &[String]) {
-        if self.eps_at.is_none_or(|t| t.elapsed() > Duration::from_secs(EPS_REFRESH_SECS)) {
-            self.eps.clear();
+    /// 다시 받을 EPS 목록. 1시간마다 전부, 그 사이에는 아직 못 받은 종목만.
+    /// 다시 받다가 실패한 종목은 이전 값을 그대로 둔다
+    fn eps_due(&mut self, codes: &[String]) -> Vec<String> {
+        let all = self.eps_at.is_none_or(|t| t.elapsed() > Duration::from_secs(EPS_REFRESH_SECS));
+        if all {
             self.eps_at = Some(Instant::now());
         }
-        let missing: Vec<String> = codes.iter().filter(|c| !self.eps.contains_key(*c)).cloned().collect();
-        if missing.is_empty() {
-            return;
-        }
-        self.eps.extend(fundamentals::fetch_many(&self.naver, &missing).await);
+        codes.iter().filter(|c| all || !self.eps.contains_key(*c)).cloned().collect()
     }
 
-    /// (행, 현재가 조회 에러). 현재가가 없거나 조회가 실패한 종목은 최근 일봉 종가로 대신 채운다.
-    async fn rows(&mut self, codes: &[String]) -> Result<(Vec<Row>, Option<String>)> {
+    /// 토스 API 쪽: 현재가 → 이름 → 일봉. (현재가 응답, 현재가 조회 에러)
+    async fn fetch_toss(&mut self, codes: &[String]) -> (HashMap<String, Value>, Option<String>) {
         let mut prices: HashMap<String, Value> = HashMap::new();
         let mut price_err = None;
         for chunk in codes.chunks(MAX_PRICE_SYMBOLS) {
@@ -678,12 +682,28 @@ impl Fetcher {
             }
         }
         self.fill_names(codes).await;
-        self.fill_bases(codes).await;
-        self.fill_eps(codes).await;
+        self.fill_bases(codes, &prices).await;
+        (prices, price_err)
+    }
+
+    /// (행, 현재가 조회 에러). 현재가가 없거나 조회가 실패한 종목은 최근 일봉 종가로 대신 채운다.
+    async fn rows(&mut self, codes: &[String]) -> Result<(Vec<Row>, Option<String>)> {
+        // EPS(네이버)는 토스 토큰과 상관없으므로 토스 조회와 동시에
+        let eps_due = self.eps_due(codes);
+        let naver = self.naver.clone();
+        let eps_fut = async move {
+            if eps_due.is_empty() {
+                Vec::new()
+            } else {
+                fundamentals::fetch_many(&naver, &eps_due).await
+            }
+        };
+        let (eps, (prices, price_err)) = tokio::join!(eps_fut, self.fetch_toss(codes));
+        self.eps.extend(eps);
         let rows: Vec<Row> = codes
             .iter()
             .map(|c| {
-                let mut r = build_row(c, self.names.get(c), prices.get(c), self.bases.get(c));
+                let mut r = build_row(c, self.names.get(c), prices.get(c), self.bases.get(c).map(|(d, _)| d));
                 r.eps = self.eps.get(c).copied().flatten();
                 r
             })
@@ -694,6 +714,17 @@ impl Fetcher {
             }
         }
         Ok((rows, price_err))
+    }
+}
+
+/// 받아 둔 일봉 뒤로 새 거래일이 시작됐는지: 현재가 시각의 날짜가 마지막 봉 날짜보다 뒤.
+/// 현재가가 없으면(휴장·조회 실패) 바뀔 일봉도 없다. 날짜를 비교할 수 없으면 다시 받는 쪽으로
+pub fn new_session(d: &Daily, price: Option<&Value>) -> bool {
+    let Some(ts) = price.and_then(|p| p["timestamp"].as_str()) else { return false };
+    let day = |s: &str| s.get(..10).map(str::to_string);
+    match (day(ts), d.last.as_ref().and_then(|(_, t)| day(t))) {
+        (Some(now), Some(last)) => now > last,
+        _ => true,
     }
 }
 
@@ -825,7 +856,6 @@ pub async fn run(cmd: Cmd, m: Market, auth: TokenCache) -> Result<()> {
         auth,
         names: HashMap::new(),
         bases: HashMap::new(),
-        bases_at: None,
         naver: crate::quotes::client()?,
         eps: HashMap::new(),
         eps_at: None,
@@ -1251,6 +1281,16 @@ mod tests {
         let d = trade_declaration("watch-1", &s(&["005930", "AAPL"]));
         assert!(d.contains("trade:kr") && d.contains("trade:us"));
         assert!(!d.contains("orderbook"));
+    }
+
+    #[test]
+    fn daily_bars_are_refetched_only_after_a_new_session_starts() {
+        let d = Daily { last: Some((100.0, "2026-12-18T00:00:00+09:00".into())), prev: Some(99.0), tech: None };
+        let p = |ts: &str| json!({"lastPrice": "101", "timestamp": ts});
+        assert!(!new_session(&d, Some(&p("2026-12-18T14:30:00+09:00"))), "같은 거래일");
+        assert!(new_session(&d, Some(&p("2026-12-21T09:00:01+09:00"))), "다음 거래일 장 시작");
+        assert!(!new_session(&d, None), "현재가 없음(휴장·조회 실패)");
+        assert!(new_session(&d, Some(&p("?"))), "날짜를 모르면 다시 받음");
     }
 
     #[test]

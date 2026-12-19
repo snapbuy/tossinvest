@@ -212,6 +212,29 @@ where
     results
 }
 
+/// `/api/v1/stocks` 다건 조회 한도보다 넉넉히 작게 나눠 보내는 묶음 크기
+const NAMES_CHUNK: usize = 50;
+
+/// 종목명 (코드 → 이름). 조회에 실패한 묶음은 빠진다 (이름은 없어도 화면은 그릴 수 있으므로)
+pub async fn fetch_names(
+    http: &reqwest::Client,
+    auth: &mut TokenCache,
+    codes: &[String],
+) -> std::collections::HashMap<String, String> {
+    let mut m = std::collections::HashMap::new();
+    for chunk in codes.chunks(NAMES_CHUNK) {
+        let joined = chunk.join(",");
+        if let Ok(list) = api_get(http, auth, "/api/v1/stocks", &[("symbols", &joined)]).await {
+            for s in list.as_array().into_iter().flatten() {
+                if let (Some(sym), Some(name)) = (s["symbol"].as_str(), s["name"].as_str()) {
+                    m.insert(crate::normalize_code(sym), name.to_string());
+                }
+            }
+        }
+    }
+    m
+}
+
 /// 401로 실패한 키들
 fn unauthorized_keys<T>(results: &[(String, Result<T>)]) -> Vec<String> {
     results.iter().filter(|(_, r)| r.as_ref().err().is_some_and(is_unauthorized)).map(|(k, _)| k.clone()).collect()

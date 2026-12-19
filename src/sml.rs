@@ -473,21 +473,6 @@ async fn fetch_fx(http: &reqwest::Client, auth: &mut TokenCache) -> Result<quote
     quotes::parse_fx(&v).ok_or_else(|| anyhow!("토스 환율 응답 형식이 바뀜"))
 }
 
-async fn fetch_names(http: &reqwest::Client, auth: &mut TokenCache, codes: &[String]) -> HashMap<String, String> {
-    let mut m = HashMap::new();
-    for chunk in codes.chunks(50) {
-        let joined = chunk.join(",");
-        if let Ok(list) = api_get(http, auth, "/api/v1/stocks", &[("symbols", &joined)]).await {
-            for s in list.as_array().into_iter().flatten() {
-                if let (Some(sym), Some(name)) = (s["symbol"].as_str(), s["name"].as_str()) {
-                    m.insert(normalize_code(sym), name.to_string());
-                }
-            }
-        }
-    }
-    m
-}
-
 /// 시장 하나(국내/해외)의 원자료. 실시간 체결은 이 봉들의 마지막 종가를 고친다
 #[derive(Clone)]
 pub struct Group {
@@ -794,7 +779,7 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
 
     let mut all: Vec<String> = symbols.clone();
     all.extend(specs.iter().map(|g| g.1.clone()));
-    let names = fetch_names(&http, &mut auth, &all).await;
+    let names = toss_ticker::fetch_names(&http, &mut auth, &all).await;
 
     // sml kr|us: 표 옆 지수·선물 시세 상자 (네이버 공개 시세, 토스 API에는 지수·선물이 없음)
     let mut board = o.list.map(|m| {

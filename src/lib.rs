@@ -24,8 +24,8 @@ pub mod ws;
 
 pub use auth::{credentials_path, load_credentials, StoredToken, TokenCache, TokenStore, TOKEN_URL};
 pub use http::{
-    api_get, api_get_token, api_get_token_with, decode_body, fetch_all, is_not_found, is_unauthorized, read_body,
-    ApiError, GetOpts, API_BASE,
+    api_get, api_get_token, api_get_token_with, decode_body, fetch_all, fetch_names, is_not_found, is_unauthorized,
+    read_body, ApiError, GetOpts, API_BASE,
 };
 pub use symbol::{is_kr, normalize_code, with_commas};
 pub use ws::{declaration, trade_declaration, ws_error_is_auth, ws_error_is_benign, MAX_SUBS_PER_CONN, WS_URL};

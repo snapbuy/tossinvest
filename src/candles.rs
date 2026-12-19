@@ -65,6 +65,21 @@ pub async fn fetch_daily(
     }
 }
 
+/// 여러 종목의 일봉 count개를 동시에(최대 `concurrency`개) 받는다. 결과는 `symbols` 순서 그대로.
+/// 도중에 토큰이 만료된 종목은 새 토큰으로 한 번 더 받는다.
+pub async fn fetch_daily_many(
+    http: &reqwest::Client,
+    auth: &mut TokenCache,
+    symbols: &[String],
+    count: usize,
+    concurrency: usize,
+) -> Vec<(String, Result<Vec<Candle>>)> {
+    crate::fetch_all(auth, symbols.to_vec(), concurrency, |sym, token| async move {
+        fetch_daily_token(http, &token, &sym, count).await
+    })
+    .await
+}
+
 /// 일봉 count개를 주어진 토큰으로 페이지를 넘기며 받는다 (오래된 봉이 먼저)
 pub async fn fetch_daily_token(http: &reqwest::Client, token: &str, symbol: &str, count: usize) -> Result<Vec<Candle>> {
     let mut before: Option<String> = None;
