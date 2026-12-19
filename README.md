@@ -42,13 +42,14 @@ npm ci
 ```bash
 toss-ticker 005930 AAPL                # 실시간 호가 상자, kiwoom-ticker와 같은 양식 (생략하면 관심종목)
 toss-ticker watch add 005930 TSLA      # 관심종목 추가 / watch rm, list, clear
-toss-ticker watch                      # 관심종목 실시간 표 (EPS·PER 네이버 증권 기준, RSI(14): 200일선 위 빨강·아래 파랑)
+toss-ticker watch                      # 관심종목 실시간 표 (EPS·PER 네이버 증권 기준, RSI(14): 200일선 위 빨강·아래 파랑, MA(5)·MA(20) 열)
 toss-ticker watch kr                   # 위와 같음 (기본 국내 시가총액 상위 30, watch kr add/rm으로 수정, reset으로 되돌림)
 toss-ticker watch us                   # 미국 시가총액 상위 30종목 (watch us add/rm으로 수정, reset으로 되돌림)
 toss-ticker chart 005930               # 가격 차트 (-m 분봉)
 toss-ticker histo 005930               # 최근 250거래일 전일 대비 종가 수익률 분포 (-n 거래일, -w 구간폭)
 toss-ticker prob 005930               # 지금 사면 1거래일 안에 비용 빼고 +N% 수익·-N% 손절에 닿을 과거 확률 (가격 사다리 표 + 막대, -t 1,2 -s 1,2 -d 거래일)
 toss-ticker rsi14 005930 NVDA          # RSI(14) 한 줄씩 (rsi2면 RSI(2)), 200일선 위 빨강·아래 파랑
+toss-ticker ma 30 005930 NVDA          # 30일 종가 이동평균·괴리 한 줄씩 (ma 60, ma 5 20 60도 가능, 종목 생략 시 관심종목)
 toss-ticker per 005930 NVDA            # 현재가·EPS·PER·추정PER 한 줄씩 (EPS 네이버 증권 기준, PER = 현재가 ÷ EPS)
 toss-ticker eps 005930 NVDA            # 현재가·EPS·추정EPS 한 줄씩 (추정치는 국내 종목만)
 toss-ticker sml 005930 AAPL            # 증권시장선(베타 vs 수익률)
