@@ -11,6 +11,7 @@ use toss_ticker::{candles::Candle, is_kr, normalize_code, prob::norm_cdf, with_c
 use crate::{chart, watch};
 
 const DEFAULT_DAYS: usize = 250;
+const FETCH_CONCURRENCY: usize = 8;
 const MAX_DAYS: usize = 2000;
 const MAX_BINS: usize = 200;
 const TRADING_DAYS_PER_YEAR: f64 = 252.0;
@@ -423,15 +424,6 @@ pub fn render(title: &str, rs: &[Ret], bin: Option<f64>, v: &View) -> String {
 
 // ───────────────────────── 실행 ─────────────────────────
 
-async fn fetch_name(http: &reqwest::Client, auth: &mut TokenCache, symbol: &str) -> Option<String> {
-    let list = toss_ticker::api_get(http, auth, "/api/v1/stocks", &[("symbols", symbol)]).await.ok()?;
-    list.as_array()?
-        .iter()
-        .find(|s| s["symbol"].as_str() == Some(symbol))
-        .and_then(|s| s["name"].as_str())
-        .map(String::from)
-}
-
 pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
     let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
     let tty = std::io::stdout().is_terminal();
@@ -439,12 +431,14 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
     // 제목 3줄 + x축·라벨·최근·범례 4줄 + 통계 6줄 + 프롬프트 1줄을 뺀 높이
     let height = o.height.unwrap_or_else(|| rows.saturating_sub(14).clamp(6, DEFAULT_HEIGHT));
     let color = tty && std::env::var_os("NO_COLOR").is_none();
-    for (i, sym) in o.symbols.iter().enumerate() {
-        let view = View { width: cols, krw: is_kr(sym), height, color, normal: o.normal };
-        let name = fetch_name(&http, &mut auth, sym).await;
-        let cs = toss_ticker::candles::fetch_daily(&http, &mut auth, sym, o.days + 1)
-            .await
-            .map_err(|e| anyhow!("{sym} 일봉 조회 실패: {e}"))?;
+    // 이름은 한 번에, 일봉은 종목별로 동시에 받는다
+    let names = toss_ticker::fetch_names(&http, &mut auth, &o.symbols).await;
+    let daily =
+        toss_ticker::candles::fetch_daily_many(&http, &mut auth, &o.symbols, o.days + 1, FETCH_CONCURRENCY).await;
+    for (i, (sym, result)) in daily.into_iter().enumerate() {
+        let view = View { width: cols, krw: is_kr(&sym), height, color, normal: o.normal };
+        let name = names.get(&sym);
+        let cs = result.map_err(|e| anyhow!("{sym} 일봉 조회 실패: {e}"))?;
         let rs = daily_returns(&cs);
         let title = format!(
             "{}{sym} · 최근 {}거래일 전일 대비 종가 수익률 분포",

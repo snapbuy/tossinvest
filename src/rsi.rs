@@ -9,6 +9,9 @@ use anyhow::{bail, Result};
 use serde_json::Value;
 use toss_ticker::{api_get, is_kr, normalize_code, TokenCache};
 
+/// 일봉을 동시에 받는 종목 수
+const FETCH_CONCURRENCY: usize = 8;
+
 use crate::chart::fmt_price;
 use crate::watch::{self, left, right, Tech, MA_PERIOD};
 
@@ -137,14 +140,7 @@ fn num(v: &Value) -> Option<f64> {
 pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
     let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
     let joined = o.symbols.join(",");
-    let mut names = std::collections::HashMap::new();
-    if let Ok(list) = api_get(&http, &mut auth, "/api/v1/stocks", &[("symbols", &joined)]).await {
-        for s in list.as_array().into_iter().flatten() {
-            if let (Some(sym), Some(name)) = (s["symbol"].as_str(), s["name"].as_str()) {
-                names.insert(normalize_code(sym), name.to_string());
-            }
-        }
-    }
+    let names = toss_ticker::fetch_names(&http, &mut auth, &o.symbols).await;
     let mut prices = std::collections::HashMap::new();
     if let Ok(list) = api_get(&http, &mut auth, "/api/v1/prices", &[("symbols", &joined)]).await {
         for p in list.as_array().into_iter().flatten() {
@@ -153,20 +149,19 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
             }
         }
     }
+    // 종목별 일봉은 동시에 받는다 (종목 수만큼 기다리지 않도록)
+    let daily =
+        toss_ticker::candles::fetch_daily_many(&http, &mut auth, &o.symbols, candle_count(o.period), FETCH_CONCURRENCY)
+            .await;
     let mut lines = Vec::new();
-    for sym in &o.symbols {
-        let mut line = Line {
-            code: sym.clone(),
-            name: names.get(sym).cloned().unwrap_or_default(),
-            price: None,
-            tech: None,
-            err: None,
-        };
-        match toss_ticker::candles::fetch_daily(&http, &mut auth, sym, candle_count(o.period)).await {
+    for (sym, result) in daily {
+        let mut line =
+            Line { name: names.get(&sym).cloned().unwrap_or_default(), code: sym, price: None, tech: None, err: None };
+        match result {
             Ok(cs) => {
                 let closes: Vec<f64> = cs.iter().map(|c| c.c).collect();
                 // 현재가가 없으면(휴장·조회 실패) 최근 종가 그대로
-                line.price = prices.get(sym).copied().or(closes.last().copied());
+                line.price = prices.get(&line.code).copied().or(closes.last().copied());
                 line.tech = Tech::with_period(&closes, o.period);
                 if line.rsi().is_none() {
                     line.err = Some(format!("일봉 {}개로는 RSI({}) 계산 불가", closes.len(), o.period));

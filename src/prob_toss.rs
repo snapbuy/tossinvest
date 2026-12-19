@@ -14,7 +14,7 @@ use anyhow::{anyhow, Result};
 use serde_json::Value;
 use tokio::time::interval;
 use toss_ticker::{
-    candles::{num, Candle},
+    candles::{fetch_daily_many, num, Candle},
     is_kr,
     live::{Event, Live},
     normalize_code,
@@ -24,6 +24,7 @@ use toss_ticker::{
 
 const FRAME_MS: u64 = 250; // 체결이 몰려도 화면은 초당 4번까지만
 const RESYNC_SECS: u64 = 60;
+const FETCH_CONCURRENCY: usize = 8;
 /// 마지막 체결이 이보다 오래되면 '장마감까지' 열을 숨김 (휴장일·거래정지 등)
 const LIVE_STALE: Duration = Duration::from_secs(300);
 
@@ -40,15 +41,6 @@ pub fn parse_args(args: &[String]) -> Result<prob::Opts> {
 }
 
 // ───────────────────────── 실행 ─────────────────────────
-
-async fn fetch_name(http: &reqwest::Client, auth: &mut TokenCache, symbol: &str) -> Option<String> {
-    let list = toss_ticker::api_get(http, auth, "/api/v1/stocks", &[("symbols", symbol)]).await.ok()?;
-    list.as_array()?
-        .iter()
-        .find(|s| s["symbol"].as_str() == Some(symbol))
-        .and_then(|s| s["name"].as_str())
-        .map(String::from)
-}
 
 struct Item {
     sym: String,
@@ -105,22 +97,15 @@ pub async fn run(o: prob::Opts, mut auth: TokenCache) -> Result<()> {
     let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
     let tty = std::io::stdout().is_terminal();
     let color = tty && std::env::var_os("NO_COLOR").is_none();
+    // 이름은 한 번에, 일봉은 종목별로 동시에 받는다
+    let names = toss_ticker::fetch_names(&http, &mut auth, &o.symbols).await;
+    let daily = fetch_daily_many(&http, &mut auth, &o.symbols, o.days, FETCH_CONCURRENCY).await;
     let mut items = Vec::new();
-    for sym in &o.symbols {
-        let krw = is_kr(sym);
-        let name = fetch_name(&http, &mut auth, sym).await;
-        let cs = toss_ticker::candles::fetch_daily(&http, &mut auth, sym, o.days)
-            .await
-            .map_err(|e| anyhow!("{sym} 일봉 조회 실패: {e}"))?;
-        let title = format!("{}{sym}", name.map(|n| format!("{n} ")).unwrap_or_default());
-        items.push(Item {
-            sym: sym.clone(),
-            title,
-            krw,
-            fee: o.fee.unwrap_or(prob::default_fee(krw)),
-            cs,
-            last_trade: None,
-        });
+    for (sym, result) in daily {
+        let krw = is_kr(&sym);
+        let cs = result.map_err(|e| anyhow!("{sym} 일봉 조회 실패: {e}"))?;
+        let title = format!("{}{sym}", names.get(&sym).map(|n| format!("{n} ")).unwrap_or_default());
+        items.push(Item { sym, title, krw, fee: o.fee.unwrap_or(prob::default_fee(krw)), cs, last_trade: None });
     }
     if o.once || !tty {
         print!("{}", screen(&items, &o, color, false));
@@ -178,9 +163,11 @@ pub async fn run(o: prob::Opts, mut auth: TokenCache) -> Result<()> {
             }
             _ = resync.tick() => {
                 rest_status.clear();
-                for it in items.iter_mut() {
-                    match toss_ticker::candles::fetch_daily(&http, &mut auth, &it.sym, o.days).await {
-                        Ok(fresh) if !fresh.is_empty() => it.cs = fresh,
+                let syms: Vec<String> = items.iter().map(|it| it.sym.clone()).collect();
+                let fresh = fetch_daily_many(&http, &mut auth, &syms, o.days, FETCH_CONCURRENCY).await;
+                for (it, (_, result)) in items.iter_mut().zip(fresh) {
+                    match result {
+                        Ok(cs) if !cs.is_empty() => it.cs = cs,
                         Ok(_) => {}
                         Err(e) => rest_status = format!("REST 갱신 실패: {e:#}"),
                     }
