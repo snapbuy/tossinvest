@@ -93,20 +93,44 @@ fn retry_after(resp: &reqwest::Response, attempt: u32) -> Duration {
     Duration::from_secs(hinted.unwrap_or(1 << attempt).clamp(1, 5))
 }
 
+/// [`api_get_token_with`] 옵션
+#[derive(Debug, Clone, Copy)]
+pub struct GetOpts {
+    /// 계좌 컨텍스트 API용 `X-Tossinvest-Account` 헤더
+    pub account: Option<i64>,
+    /// 404를 0.5초 뒤 한 번 더 시도할지. 404가 정상 응답인 경우(갓 상장한 종목의 과거 페이지 등)는 끈다
+    pub retry_404: bool,
+}
+
+impl Default for GetOpts {
+    fn default() -> Self {
+        Self { account: None, retry_404: true }
+    }
+}
+
 /// 주어진 토큰으로 GET 한 번 (429는 잠깐 쉬고 최대 2번 더, 404는 장 시작 직후 등에 일시적으로
 /// 나는 경우가 있어 0.5초 뒤 1번 더 시도). 성공하면 본문의 `result`.
 /// 401은 [`ApiError`]로 돌려주므로 토큰 갱신은 호출하는 쪽([`api_get`], [`fetch_all`])이 맡는다.
 pub async fn api_get_token(http: &reqwest::Client, token: &str, path: &str, query: &[(&str, &str)]) -> Result<Value> {
+    api_get_token_with(http, token, path, query, GetOpts::default()).await
+}
+
+/// [`api_get_token`]에 계좌 헤더·404 재시도 여부를 지정
+pub async fn api_get_token_with(
+    http: &reqwest::Client,
+    token: &str,
+    path: &str,
+    query: &[(&str, &str)],
+    opts: GetOpts,
+) -> Result<Value> {
     let mut attempt = 0;
-    let mut retried_404 = false;
+    let mut retried_404 = !opts.retry_404;
     loop {
-        let resp = http
-            .get(format!("{API_BASE}{path}"))
-            .query(query)
-            .bearer_auth(token)
-            .send()
-            .await
-            .with_context(|| format!("{path} 요청 실패"))?;
+        let mut req = http.get(format!("{API_BASE}{path}")).query(query).bearer_auth(token);
+        if let Some(seq) = opts.account {
+            req = req.header("X-Tossinvest-Account", seq.to_string());
+        }
+        let resp = req.send().await.with_context(|| format!("{path} 요청 실패"))?;
         let status = resp.status().as_u16();
         if status == 429 && attempt < MAX_429_RETRIES {
             tokio::time::sleep(retry_after(&resp, attempt)).await;
