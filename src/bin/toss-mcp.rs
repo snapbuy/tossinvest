@@ -68,10 +68,17 @@ async fn token(auth: &SharedAuth) -> Result<String> {
     guard.as_mut().expect("방금 채움").get().await
 }
 
-async fn invalidate(auth: &SharedAuth) {
+/// `failed` 토큰이 401을 받았을 때. 동시에 도는 다른 요청이 이미 새 토큰을 받아 뒀으면 그건 그대로 둔다
+async fn invalidate(auth: &SharedAuth, failed: &str) {
     if let Some(c) = auth.lock().await.as_mut() {
-        c.invalidate();
+        c.invalidate_token(failed);
     }
+}
+
+/// 공유 캐시를 복제한 캐시 (오래 걸리는 웹소켓 연결 동안 공유 잠금을 쥐지 않으려고)
+async fn fork_auth(auth: &SharedAuth) -> Result<TokenCache> {
+    token(auth).await?; // 자격증명 로드 + 유효 토큰 채움
+    Ok(auth.lock().await.as_ref().expect("token()이 채움").fork())
 }
 
 fn http() -> &'static reqwest::Client {
@@ -97,7 +104,7 @@ async fn api_get_as(auth: &SharedAuth, path: &str, query: &[(&str, &str)], accou
         let resp = req.send().await.map_err(|e| anyhow!("{path} 요청 실패: {e}"))?;
         let status = resp.status();
         if status.as_u16() == 401 && attempt == 0 {
-            invalidate(auth).await;
+            invalidate(auth, &tok).await;
             continue;
         }
         let body = toss_ticker::read_body(resp).await;
@@ -589,19 +596,25 @@ async fn get_quotes(auth: &SharedAuth, args: &Value) -> Result<Value> {
 
     // 로컬 허브를 거쳐 다른 toss 프로그램과 연결 하나를 같이 씀 (계정당 웹소켓 2개 제한).
     // 401이면 토큰을 버리고(connect가 처리) 한 번만 재시도
+    // 연결(최대 수십 초)하는 동안 공유 잠금을 쥐면 다른 도구 호출이 모두 기다리므로, 복제한 캐시로 연결한다
     let mut ws = None;
+    let mut ws_token = String::new();
     for attempt in 0..2 {
-        token(auth).await?; // 자격증명 로드
-        let r = {
-            let mut guard = auth.lock().await;
-            toss_ticker::hub::connect(guard.as_mut().expect("token()이 채움")).await
-        };
-        match r {
+        let mut cache = fork_auth(auth).await?;
+        let tok = cache.get().await?;
+        match toss_ticker::hub::connect(&mut cache).await {
             Ok(s) => {
                 ws = Some(s);
+                ws_token = tok;
                 break;
             }
-            Err(e) if attempt == 0 && toss_ticker::is_unauthorized(&e) => continue,
+            Err(e) if toss_ticker::is_unauthorized(&e) => {
+                invalidate(auth, &tok).await;
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(e);
+            }
             Err(e) => return Err(e),
         }
     }
@@ -649,7 +662,7 @@ async fn get_quotes(auth: &SharedAuth, args: &Value) -> Result<Value> {
             }
             "error" if toss_ticker::ws_error_is_auth(&f["error"]) => {
                 // 다른 프로그램이 토큰을 새로 받아 끊김 → 다음 호출은 공유 토큰 파일을 다시 읽음
-                invalidate(auth).await;
+                invalidate(auth, &ws_token).await;
                 bail!(
                     "토큰이 무효가 됨 (다른 프로그램이 재발급). 다시 호출하면 공유 토큰으로 연결합니다: {}",
                     f["error"]
