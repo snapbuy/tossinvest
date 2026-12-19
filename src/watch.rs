@@ -36,6 +36,8 @@ const BASE_REFRESH_SECS: u64 = 600;
 const CANDLE_FETCH_CONCURRENCY: usize = 8;
 const EPS_REFRESH_SECS: u64 = 3600; // EPS는 분기마다 바뀌므로 자주 받을 필요 없음
 pub const RSI_PERIOD: usize = 14;
+/// 표에 함께 보이는 단기 이동평균 기간 (MA(5)·MA(20))
+pub const SHORT_MAS: [usize; 2] = [5, 20];
 pub const MA_PERIOD: usize = 200;
 /// 일봉 요청 개수: 200일선에 필요한 만큼 (한 페이지 한도와 같음)
 const DAILY_COUNT: usize = MA_PERIOD;
@@ -65,6 +67,7 @@ pub const USAGE: &str = "\
   EPS·PER: EPS는 네이버 증권에서 받은 최근 결산 기준, PER은 현재가 ÷ EPS (적자면 -)
   RSI(14): 일봉 종가 14일 RSI (Wilder), 오늘 종가 자리에 현재가를 넣어 실시간 계산.
            현재가가 200일 이동평균보다 위면 빨간색, 아래면 파란색 (일봉이 200개 미만이면 색 없음)
+  MA(5)·MA(20): 5일·20일 종가 이동평균 (오늘 종가 자리에 현재가). 현재가가 선 위면 빨강, 아래면 파랑
 
   실시간: 터미널에서 실행하면 웹소켓 체결을 받아 현재가·등락을 바로 고칩니다(최대 100종목).
           장 마감·휴장이면 체결이 오지 않으므로 최근 종가를 보여 줍니다.
@@ -357,6 +360,8 @@ pub struct Tech {
     pub avg: Option<(f64, f64)>,
     /// 직전 거래일까지 최근 MA_PERIOD-1개 종가 합. 모자라면 None
     pub ma_sum: Option<f64>,
+    /// 직전 거래일까지 최근 (SHORT_MAS[i]-1)개 종가 합. 모자라면 None
+    pub short_sums: [Option<f64>; 2],
 }
 
 impl Tech {
@@ -388,7 +393,8 @@ impl Tech {
             None
         };
         let ma_sum = (hist.len() >= MA_PERIOD - 1).then(|| hist[hist.len() - (MA_PERIOD - 1)..].iter().sum());
-        Some(Tech { period, prev_close, avg, ma_sum })
+        let short_sums = SHORT_MAS.map(|n| (hist.len() >= n - 1).then(|| hist[hist.len() - (n - 1)..].iter().sum()));
+        Some(Tech { period, prev_close, avg, ma_sum, short_sums })
     }
 
     /// 현재가를 오늘 종가로 본 RSI (0~100)
@@ -413,6 +419,11 @@ impl Tech {
     pub fn ma(&self, price: f64) -> Option<f64> {
         Some((self.ma_sum? + price) / MA_PERIOD as f64)
     }
+
+    /// 현재가를 오늘 종가로 본 SHORT_MAS[i]일 이동평균
+    pub fn short_ma(&self, i: usize, price: f64) -> Option<f64> {
+        Some((self.short_sums[i]? + price) / SHORT_MAS[i] as f64)
+    }
 }
 
 impl Row {
@@ -435,6 +446,10 @@ impl Row {
     }
     pub fn rsi(&self) -> Option<f64> {
         self.tech?.rsi(self.price?)
+    }
+    /// 현재가를 오늘 종가로 본 SHORT_MAS[i]일 이동평균
+    pub fn short_ma(&self, i: usize) -> Option<f64> {
+        self.tech?.short_ma(i, self.price?)
     }
     /// 현재가가 200일선 위면 1, 아래면 -1, 같으면 0. 일봉이 모자라면 None
     pub fn vs_ma(&self) -> Option<i8> {
@@ -518,7 +533,7 @@ pub(crate) fn clip(s: &str, n: usize) -> String {
 pub fn render_table(rows: &[Row], color: bool) -> String {
     let (red, blue, rst) = if color { ("\x1b[31m", "\x1b[34m", "\x1b[0m") } else { ("", "", "") };
     let mut out = format!(
-        "{} {} {} {} {} {} {} {} {}\n",
+        "{} {} {} {} {} {} {} {} {} {} {}\n",
         right("", 3),
         left("종목", 8),
         left("종목명", 20),
@@ -527,9 +542,11 @@ pub fn render_table(rows: &[Row], color: bool) -> String {
         right("등락률", 9),
         right("EPS", 10),
         right("PER", 7),
-        right("RSI(14)", 7)
+        right("RSI(14)", 7),
+        right(&format!("MA({})", SHORT_MAS[0]), 11),
+        right(&format!("MA({})", SHORT_MAS[1]), 11)
     );
-    out += &"-".repeat(97);
+    out += &"-".repeat(121);
     out += "\n";
     for (i, r) in rows.iter().enumerate() {
         let krw = r.krw();
@@ -568,10 +585,30 @@ pub fn render_table(rows: &[Row], color: bool) -> String {
             Some(-1) if color => (blue, rst),
             _ => ("", ""),
         };
+        // 단기 이동평균: 현재가가 선 위면 빨강, 아래면 파랑
+        let mas: Vec<String> = (0..SHORT_MAS.len())
+            .map(|i| {
+                let Some(m) = r.short_ma(i) else { return right("-", 11) };
+                let v = if krw { fmt_price(m, true) } else { format!("${}", fmt_price(m, false)) };
+                let p = r.price.unwrap_or(m);
+                let c = if !color || p == m {
+                    ""
+                } else if p > m {
+                    red
+                } else {
+                    blue
+                };
+                if c.is_empty() {
+                    right(&v, 11)
+                } else {
+                    format!("{c}{}{rst}", right(&v, 11))
+                }
+            })
+            .collect();
         // 현재가가 없어 최근 일봉 종가로 대신한 종목은 가격 뒤에 *
         let price = if r.from_close && r.price.is_some() { format!("{price}*") } else { price };
         out += &format!(
-            "{} {} {} {c}{} {} {}{rst} {} {} {rc}{}{rr}\n",
+            "{} {} {} {c}{} {} {}{rst} {} {} {rc}{}{rr} {} {}\n",
             right(&(i + 1).to_string(), 3),
             left(&r.code, 8),
             left(&clip(&r.name, 20), 20),
@@ -581,6 +618,8 @@ pub fn render_table(rows: &[Row], color: bool) -> String {
             right(&eps, 10),
             right(&per, 7),
             right(&rsi, 7),
+            mas[0],
+            mas[1],
         );
     }
     out
@@ -1283,6 +1322,28 @@ mod tests {
         assert!(line("DN").contains(&format!("\x1b[34m{}{rsi_dn}\x1b[0m", " ".repeat(7 - rsi_dn.len()))), "{t}");
         assert!(!line("NA").contains("\x1b[31m") && !line("NA").contains("\x1b[34m"), "{t}");
         assert!(render_table(&[above], false).contains("RSI(14)"));
+    }
+
+    #[test]
+    fn table_shows_ma5_ma20_colored_by_price() {
+        let closes: Vec<f64> = (1..=30).map(|i| i as f64).collect();
+        let tech = Tech::from_closes(&closes);
+        // 5일선 = (26+27+28+29+p)/5, 20일선 = (11..=29 합 + p)/20
+        let t = tech.unwrap();
+        assert_eq!(t.short_ma(0, 30.0), Some(28.0));
+        assert_eq!(t.short_ma(1, 30.0), Some(20.5));
+        assert!(Tech::from_closes(&closes[..4]).unwrap().short_ma(0, 1.0).is_none());
+        assert!(Tech::from_closes(&closes[..5]).unwrap().short_ma(0, 1.0).is_some());
+        let mut mid = row("MID", 25.0, None); // 5일선(27) 아래, 20일선(20.25) 위
+        mid.currency = "USD".into();
+        mid.tech = tech;
+        let tb = render_table(&[mid, row("NA", 1.0, None)], true);
+        assert!(tb.contains("MA(5)") && tb.contains("MA(20)"), "{tb}");
+        let line = tb.lines().find(|l| l.get(4..).is_some_and(|x| x.starts_with("MID"))).unwrap();
+        assert!(line.contains("\x1b[34m     $27.00\x1b[0m"), "{line}");
+        assert!(line.contains("\x1b[31m     $20.25\x1b[0m"), "{line}");
+        let plain = render_table(&[row("NA", 1.0, None)], false);
+        assert_eq!(plain.lines().next().map(width), plain.lines().nth(1).map(width), "{plain}");
     }
 
     #[test]
