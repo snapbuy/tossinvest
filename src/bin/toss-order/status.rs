@@ -16,24 +16,21 @@ use std::{
 };
 
 use anyhow::Result;
-use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::{
     sync::mpsc,
     time::{interval, sleep_until, Instant},
 };
-use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use toss_ticker::{
     book_box::{draw, now_hms, term_size},
-    hub::Ws,
-    normalize_code, with_commas, ws_error_is_auth, ws_error_is_benign,
+    live::{Event, Live},
+    normalize_code, with_commas,
 };
 
 use crate::{api::Api, cli::Args, order::order_line};
 
 const MAX_EVENTS: usize = 15;
 const BALANCE_DELAY: Duration = Duration::from_millis(1500);
-const PING_EVERY: Duration = Duration::from_secs(60);
 
 /// 화면에 그릴 상태 (네트워크와 분리해 테스트한다)
 #[derive(Default)]
@@ -392,18 +389,9 @@ async fn sync_all(api: &mut Api, b: &mut Board) {
     }
 }
 
-async fn connect_ws(api: &mut Api, account: i64) -> Result<Ws> {
-    let mut ws = toss_ticker::hub::connect(&mut api.auth).await?;
-    let decl = json!([{"id": "order-status"}, {"type": "personal:order", "codes": [account.to_string()]}]);
-    ws.send(Message::Text(decl.to_string().into())).await?;
-    Ok(ws)
-}
-
-async fn next_msg(ws: &mut Option<Ws>) -> Option<Result<Message, WsError>> {
-    match ws {
-        Some(s) => s.next().await,
-        None => std::future::pending().await,
-    }
+/// 계좌 주문 채널 구독 선언
+fn order_declaration(account: i64) -> String {
+    json!([{"id": "order-status"}, {"type": "personal:order", "codes": [account.to_string()]}]).to_string()
 }
 
 /// 키를 한 글자씩 받도록 터미널을 바꾸고(에코 끔), 끝날 때 되돌린다. Ctrl-C는 그대로 동작.
@@ -503,14 +491,13 @@ pub async fn status(api: &mut Api, a: &Args) -> Result<()> {
     print!("\x1b[?25l\x1b[2J");
     let _cursor = CursorGuard;
 
-    let mut ws: Option<Ws> = None;
-    let mut retry_at = Instant::now();
-    let mut backoff = 1u64;
+    let mut live = Live::new(order_declaration(account))
+        .waiting_text("실시간 연결됨 · 주문 이벤트 대기 중")
+        .fallback(format!(" ({}초마다 REST 갱신)", every.as_secs()));
+    let mut sub_note = String::new();
     let mut balance_due: Option<Instant> = None;
     let mut resync = interval(every);
     resync.tick().await;
-    let mut ping = interval(PING_EVERY);
-    ping.tick().await;
     let mut frame = interval(Duration::from_millis(200));
     let mut sec = interval(Duration::from_secs(1));
     let mut dirty = true;
@@ -518,31 +505,24 @@ pub async fn status(api: &mut Api, a: &Args) -> Result<()> {
     b.status = "웹소켓 연결 중".into();
 
     loop {
-        if ws.is_none() && Instant::now() >= retry_at {
-            match connect_ws(api, account).await {
-                Ok(s) => {
-                    ws = Some(s);
-                    backoff = 1;
-                    b.status = "실시간 연결됨 · 주문 이벤트 대기 중".into();
-                    // 끊긴 동안의 이벤트는 다시 오지 않으므로 REST로 맞춘다
-                    sync_all(api, &mut b).await;
-                }
-                Err(e) => {
-                    b.status = format!(
-                        "웹소켓 연결 실패: {e:#} — {backoff}초 후 재시도 ({}초마다 REST 갱신)",
-                        every.as_secs()
-                    );
-                    retry_at = Instant::now() + Duration::from_secs(backoff);
-                    backoff = (backoff * 2).min(60);
-                }
+        if let Some(r) = live.ensure(&mut api.auth).await {
+            if r.is_ok() {
+                // 끊긴 동안의 이벤트는 다시 오지 않으므로 REST로 맞춘다
+                sync_all(api, &mut b).await;
             }
             dirty = true;
         }
-        let reconnect_at = ws.is_none().then_some(retry_at);
 
         tokio::select! {
             _ = frame.tick() => {
                 if dirty {
+                    b.status = match live.status() {
+                        "실시간" => "실시간 연결됨".to_string(),
+                        s => s.to_string(),
+                    };
+                    if !sub_note.is_empty() {
+                        b.status += &format!(" · {sub_note}");
+                    }
                     draw(&render(&b, color, interactive), size);
                     dirty = false;
                 }
@@ -565,14 +545,6 @@ pub async fn status(api: &mut Api, a: &Args) -> Result<()> {
                     b.notice = format!("잔고 조회 실패: {e:#}");
                 }
                 dirty = true;
-            }
-            _ = sleep_until(reconnect_at.unwrap_or_else(far_future)), if reconnect_at.is_some() => {}
-            _ = ping.tick(), if ws.is_some() => {
-                if let Some(s) = ws.as_mut() {
-                    if s.send(Message::Text("PING".into())).await.is_err() {
-                        ws = None;
-                    }
-                }
             }
             k = recv_key(&mut key_rx) => {
                 let Some(k) = k else { key_rx = None; continue };
@@ -608,28 +580,10 @@ pub async fn status(api: &mut Api, a: &Args) -> Result<()> {
                     _ => {}
                 }
             }
-            msg = next_msg(&mut ws) => {
-                let text = match msg {
-                    Some(Ok(Message::Text(t))) => t,
-                    Some(Ok(Message::Close(_))) | None => {
-                        ws = None;
-                        b.status = "웹소켓이 닫힘 — 재연결".into();
-                        dirty = true;
-                        continue;
-                    }
-                    Some(Ok(_)) => continue,
-                    Some(Err(e)) => {
-                        ws = None;
-                        b.status = format!("웹소켓 끊김: {e} — 재연결");
-                        retry_at = Instant::now() + Duration::from_secs(backoff);
-                        dirty = true;
-                        continue;
-                    }
-                };
-                let Ok(f) = serde_json::from_str::<Value>(&text) else { continue };
-                match f["type"].as_str().unwrap_or("") {
-                    "message" if f["topic"].as_str().is_some_and(|t| t.starts_with("personal:order")) => {
-                        match b.apply(&f["data"], &now_hms()) {
+            ev = live.next() => {
+                match ev {
+                    Event::Message { topic, data } if topic.starts_with("personal:order") => {
+                        match b.apply(&data, &now_hms()) {
                             Applied::BalanceChanged { filled } => {
                                 if filled {
                                     print!("\x07"); // 체결 알림음
@@ -641,35 +595,14 @@ pub async fn status(api: &mut Api, a: &Args) -> Result<()> {
                             }
                             _ => {}
                         }
-                        b.status = "실시간 연결됨".into();
-                        dirty = true;
                     }
-                    "subscriptions" => {
-                        if let Some(rej) = f["rejected"].as_array().filter(|a| !a.is_empty()) {
-                            b.status = format!(
-                                "실시간 구독 거부: {} — {}초마다 REST로만 갱신",
-                                Value::Array(rej.clone()),
-                                every.as_secs()
-                            );
-                            dirty = true;
-                        }
+                    Event::Rejected(rej) => {
+                        sub_note = format!("실시간 구독 거부: {} — {}초마다 REST로만 갱신", Value::Array(rej), every.as_secs());
                     }
-                    "error" if ws_error_is_benign(&f["error"]) => {
-                        b.status = format!("웹소켓 오류(연결 유지): {}", f["error"]);
-                        dirty = true;
-                    }
-                    "error" => {
-                        if ws_error_is_auth(&f["error"]) {
-                            api.auth.invalidate();
-                        }
-                        ws = None;
-                        b.status = format!("웹소켓 오류: {} — 재연결", f["error"]);
-                        retry_at = Instant::now() + Duration::from_secs(backoff);
-                        backoff = (backoff * 2).min(60);
-                        dirty = true;
-                    }
+                    Event::Idle => continue,
                     _ => {}
                 }
+                dirty = true;
             }
         }
     }

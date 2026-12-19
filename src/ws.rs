@@ -24,6 +24,20 @@ pub fn declaration(codes: &[String]) -> String {
     Value::Array(body).to_string()
 }
 
+/// 체결(trade)만 구독하는 선언 — 종목당 1건이라 연결당 100종목. `id`는 요청 구분용
+pub fn trade_declaration(id: &str, codes: &[String]) -> String {
+    let kr: Vec<&String> = codes.iter().filter(|c| is_kr(c)).collect();
+    let us: Vec<&String> = codes.iter().filter(|c| !is_kr(c)).collect();
+    let mut body = vec![json!({"id": id})];
+    if !kr.is_empty() {
+        body.push(json!({"type": "trade:kr", "codes": kr}));
+    }
+    if !us.is_empty() {
+        body.push(json!({"type": "trade:us", "codes": us}));
+    }
+    Value::Array(body).to_string()
+}
+
 /// 웹소켓 `"error"` 프레임의 `error`가 토큰 무효(다른 프로세스가 재발급 등)를 뜻하는지.
 /// 그렇다면 [`TokenCache::invalidate`] 후 다시 연결해야 한다.
 pub fn ws_error_is_auth(err: &Value) -> bool {

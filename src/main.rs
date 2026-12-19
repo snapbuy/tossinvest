@@ -46,20 +46,17 @@ use std::{
 };
 
 use anyhow::{bail, Result};
-use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
-use tokio::time::{interval, sleep};
-use tokio_tungstenite::tungstenite::Message;
+use tokio::time::interval;
 use toss_ticker::book_box::{self, BoxView, Level, BOLD, DIM, RST};
-use toss_ticker::hub;
+use toss_ticker::live::{Event, Live};
 use toss_ticker::{
-    api_get, api_get_token, declaration, fetch_all, is_kr, is_unauthorized, load_credentials, normalize_code,
-    ws_error_is_auth, ApiError, TokenCache, MAX_SUBS_PER_CONN,
+    api_get, api_get_token, declaration, fetch_all, is_kr, load_credentials, normalize_code, ApiError, TokenCache,
+    MAX_SUBS_PER_CONN,
 };
 
 const FRAME_MS: u64 = 250; // 체결이 몰려도 화면은 초당 4번까지만
 const CANDLE_FETCH_CONCURRENCY: usize = 8;
-const PING_SECS: u64 = 60; // 서버는 클라이언트로부터 180초간 수신이 없으면 끊음 (권장 60초)
 
 // ───────────────────────── 시세 상태 ─────────────────────────
 
@@ -348,78 +345,6 @@ async fn seed_quotes(
     }
 }
 
-// ───────────────────────── 웹소켓 세션 ─────────────────────────
-
-async fn run_session(mut ws: hub::Ws, codes: &mut Vec<String>, quotes: &mut BTreeMap<String, Quote>) -> Result<()> {
-    ws.send(Message::Text(declaration(codes).into())).await?;
-    render(quotes, "연결됨");
-
-    let mut ping = interval(Duration::from_secs(PING_SECS));
-    ping.tick().await; // 첫 tick은 즉시 완료되므로 소비
-    let mut frame = interval(Duration::from_millis(FRAME_MS));
-    frame.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut dirty = false; // 마지막으로 그린 뒤 바뀐 게 있는지
-
-    loop {
-        tokio::select! {
-            _ = frame.tick(), if dirty => {
-                render(quotes, "실시간 수신 중");
-                dirty = false;
-            }
-            _ = ping.tick() => {
-                // JSON이 아니라 따옴표 없는 텍스트 PING
-                ws.send(Message::Text("PING".into())).await?;
-            }
-            msg = ws.next() => {
-                let Some(msg) = msg else { bail!("서버가 연결을 닫음"); };
-                match msg? {
-                    Message::Text(txt) => {
-                        let Ok(f) = serde_json::from_str::<Value>(&txt) else { continue };
-                        match f["type"].as_str().unwrap_or("") {
-                            "message" => {
-                                let topic = f["topic"].as_str().unwrap_or("");
-                                apply_message(quotes, topic, &f["data"]);
-                                dirty = true;
-                            }
-                            "subscriptions" => {
-                                // 거부된 항목은 다음 선언에서도 또 거부되므로 목록에서 제거
-                                if let Some(rej) = f["rejected"].as_array() {
-                                    for r in rej {
-                                        if let Some(target) = r["target"].as_str() {
-                                            if let Some(code) = target.rsplit(':').next() {
-                                                codes.retain(|c| c != code);
-                                                quotes.remove(code);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            "error" => {
-                                let code = f["error"]["code"].as_str().unwrap_or("unknown");
-                                match code {
-                                    "server-shutdown" => bail!("서버 배포로 종료 (server-shutdown)"),
-                                    "rate-limit-exceeded" => {
-                                        sleep(Duration::from_secs(1)).await;
-                                        ws.send(Message::Text(declaration(codes).into())).await?;
-                                    }
-                                    _ if ws_error_is_auth(&f["error"]) => {
-                                        // 다른 프로그램이 토큰을 새로 받아 이 토큰이 끊김 → 호출한 쪽이 토큰을 버리고 재연결
-                                        return Err(ApiError { status: 401, path: "웹소켓".into(), body: f["error"].to_string() }.into());
-                                    }
-                                    _ => bail!("서버 에러: {}", f["error"]),
-                                }
-                            }
-                            _ => {} // "pong" 등
-                        }
-                    }
-                    Message::Close(_) => bail!("close 프레임 수신"),
-                    _ => {} // 표준 ping/pong은 라이브러리가 처리
-                }
-            }
-        }
-    }
-}
-
 // ───────────────────────── main ─────────────────────────
 
 #[tokio::main]
@@ -546,32 +471,52 @@ async fn main() -> Result<()> {
 
     let mut auth = TokenCache::new(client_id, client_secret);
     let mut quotes: BTreeMap<String, Quote> = BTreeMap::new();
-    let mut backoff = 1u64;
     let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
     seed_quotes(&http, &mut auth, &codes, &mut quotes).await;
 
+    // 로컬 허브를 거쳐 다른 toss 프로그램과 연결 하나를 같이 씀 (계정당 웹소켓 2개 제한)
+    let mut live = Live::new(declaration(&codes)).waiting_text("연결됨");
     let work = async {
+        let mut frame = interval(Duration::from_millis(FRAME_MS));
+        frame.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut dirty = true; // 마지막으로 그린 뒤 바뀐 게 있는지
         loop {
-            let started = Instant::now();
-            // 로컬 허브를 거쳐 다른 toss 프로그램과 연결 하나를 같이 씀 (계정당 웹소켓 2개 제한)
-            let result = match hub::connect(&mut auth).await {
-                Ok(ws) => run_session(ws, &mut codes, &mut quotes).await,
-                Err(e) => Err(e),
-            };
-            let Err(e) = result else { continue };
-
-            if is_unauthorized(&e) {
-                auth.invalidate(); // 공유 토큰 파일을 다시 읽고, 그것도 무효면 재발급
+            match live.ensure(&mut auth).await {
+                Some(Err(e)) if e.downcast_ref::<ApiError>().is_some_and(|a| a.status == 403) => {
+                    return Err(e); // 허용 IP 미등록: 재시도해도 소용없음
+                }
+                Some(_) => dirty = true,
+                None => {}
             }
-            if e.downcast_ref::<ApiError>().is_some_and(|a| a.status == 403) {
-                return Err(e); // 허용 IP 미등록: 재시도해도 소용없음
+            tokio::select! {
+                _ = frame.tick(), if dirty => {
+                    let status = match live.status() {
+                        "실시간" => "실시간 수신 중",
+                        s => s,
+                    };
+                    render(&quotes, status);
+                    dirty = false;
+                }
+                ev = live.next() => match ev {
+                    Event::Message { topic, data } => {
+                        apply_message(&mut quotes, &topic, &data);
+                        dirty = true;
+                    }
+                    Event::Rejected(rej) => {
+                        // 거부된 항목은 다음 선언에서도 또 거부되므로 목록에서 빼고 다시 선언
+                        for r in &rej {
+                            if let Some(code) = r["target"].as_str().and_then(|t| t.rsplit(':').next()) {
+                                codes.retain(|c| c != code);
+                                quotes.remove(code);
+                            }
+                        }
+                        live.set_declaration(declaration(&codes));
+                        dirty = true;
+                    }
+                    Event::Idle => {}
+                    _ => dirty = true,
+                },
             }
-            if started.elapsed() > Duration::from_secs(10) {
-                backoff = 1; // 한동안 정상 동작했다면 백오프 초기화
-            }
-            render(&quotes, &format!("끊김: {e:#} — {backoff}초 후 재연결"));
-            sleep(Duration::from_secs(backoff)).await;
-            backoff = (backoff * 2).min(60);
         }
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())

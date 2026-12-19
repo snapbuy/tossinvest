@@ -10,14 +10,10 @@ use std::{
 };
 
 use anyhow::{anyhow, bail, Result};
-use futures_util::{SinkExt, StreamExt};
-use serde_json::{json, Value};
-use tokio::{net::TcpStream, time::interval};
-use tokio_tungstenite::{
-    tungstenite::{Error as WsError, Message},
-    MaybeTlsStream, WebSocketStream,
-};
-use toss_ticker::{is_kr, normalize_code, with_commas, ws_error_is_auth, ws_error_is_benign, TokenCache};
+use serde_json::Value;
+use tokio::time::interval;
+use toss_ticker::live::{Event, Live};
+use toss_ticker::{is_kr, normalize_code, trade_declaration, with_commas, TokenCache};
 
 use toss_ticker::api_get;
 
@@ -27,7 +23,6 @@ const VOL_ROWS: usize = 3;
 const MIN_EVERY_SECS: u64 = 5;
 const RESYNC_SECS: u64 = 60;
 const FRAME_MS: u64 = 250; // 체결이 몰려도 화면은 초당 4번까지만
-const PING_SECS: u64 = 60;
 
 pub const USAGE: &str = "\
 사용법: toss-ticker chart <종목> [옵션]
@@ -664,24 +659,6 @@ pub fn apply_trade(cs: &mut Vec<Candle>, price: f64, vol: f64, ts: &str, minute:
     true
 }
 
-type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
-
-async fn connect_ws(auth: &mut TokenCache, symbol: &str) -> Result<Ws> {
-    // 로컬 허브를 거쳐 다른 toss 프로그램과 연결 하나를 같이 씀 (계정당 웹소켓 2개 제한)
-    let mut ws = toss_ticker::hub::connect(auth).await?;
-    let market = if is_kr(symbol) { "kr" } else { "us" };
-    let decl = json!([{"id": "chart-1"}, {"type": format!("trade:{market}"), "codes": [symbol]}]);
-    ws.send(Message::Text(decl.to_string().into())).await?;
-    Ok(ws)
-}
-
-async fn next_msg(ws: &mut Option<Ws>) -> Option<Result<Message, WsError>> {
-    match ws {
-        Some(s) => s.next().await,
-        None => std::future::pending().await,
-    }
-}
-
 struct Layout {
     width: usize,
     height: usize,
@@ -733,35 +710,20 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
     // ── 실시간: 웹소켓 체결로 마지막 봉 갱신 + 주기적 REST 재동기화 ──
     let (d, r) = if color { (DIM, RST) } else { ("", "") };
     let every = o.every.unwrap_or(RESYNC_SECS);
-    let mut ws: Option<Ws> = None;
-    let mut status = String::from("웹소켓 연결 중");
+    let mut live = Live::new(trade_declaration("chart-1", std::slice::from_ref(&o.symbol)))
+        .waiting_text("실시간 연결됨 · 체결 대기 중 (장 시간이 아니면 체결이 오지 않음)")
+        .fallback(format!(" (차트는 {every}초마다 REST로 갱신)"));
+    let mut rest_status = String::new();
     let mut last_trade: Option<String> = None;
-    let mut backoff = 1u64;
-    let mut retry_at = Instant::now();
     let mut dirty = true;
     let mut frame = interval(Duration::from_millis(FRAME_MS));
     let mut resync = interval(Duration::from_secs(every));
     resync.tick().await;
-    let mut ping = interval(Duration::from_secs(PING_SECS));
-    ping.tick().await;
     let mut size_checked = Instant::now();
     print!("\x1b[?25l\x1b[2J"); // 커서 숨김 (종료 시 main에서 복구)
 
     loop {
-        if ws.is_none() && Instant::now() >= retry_at {
-            match connect_ws(&mut auth, &o.symbol).await {
-                Ok(s) => {
-                    ws = Some(s);
-                    status = "실시간 연결됨 · 체결 대기 중 (장 시간이 아니면 체결이 오지 않음)".into();
-                    backoff = 1;
-                }
-                Err(e) => {
-                    status =
-                        format!("웹소켓 연결 실패: {e:#} — {backoff}초 후 재시도 (차트는 {every}초마다 REST로 갱신)");
-                    retry_at = Instant::now() + Duration::from_secs(backoff);
-                    backoff = (backoff * 2).min(60);
-                }
-            }
+        if live.ensure(&mut auth).await.is_some() {
             dirty = true;
         }
 
@@ -777,14 +739,18 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
                     size_checked = Instant::now();
                 }
                 if dirty {
+                    let status = live.status();
                     let mut screen = render(&title, &cs, &view(&lay, krw));
-                    let live = match &last_trade {
+                    let live_s = match &last_trade {
                         Some(t) => format!("● 실시간 · 마지막 체결 {}", t.get(11..19).unwrap_or(t)),
                         None => format!("○ {status}"),
                     };
-                    screen += &format!("{d}{live} · REST 재동기화 {every}초 · Ctrl+C 종료{r}");
+                    screen += &format!("{d}{live_s} · REST 재동기화 {every}초 · Ctrl+C 종료{r}");
                     if last_trade.is_some() && !status.starts_with("실시간") {
                         screen += &format!("\n{d}{status}{r}");
+                    }
+                    if !rest_status.is_empty() {
+                        screen += &format!("\n{d}{rest_status}{r}");
                     }
                     // 지우고 다시 그리면 깜빡이므로 덮어쓰고 줄 끝만 지운다
                     let body = screen.replace('\n', "\x1b[K\n");
@@ -796,78 +762,33 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
             }
             _ = resync.tick() => {
                 match fetch(&http, &mut auth, &o, lay.count).await {
-                    Ok((fresh, _)) if !fresh.is_empty() => cs = fresh,
-                    Ok(_) => {}
-                    Err(e) => status = format!("REST 갱신 실패: {e:#}"),
+                    Ok((fresh, _)) => {
+                        if !fresh.is_empty() {
+                            cs = fresh;
+                        }
+                        rest_status.clear();
+                    }
+                    Err(e) => rest_status = format!("REST 갱신 실패: {e:#}"),
                 }
                 dirty = true;
             }
-            _ = ping.tick(), if ws.is_some() => {
-                if let Some(s) = ws.as_mut() {
-                    if s.send(Message::Text("PING".into())).await.is_err() {
-                        ws = None;
-                    }
-                }
-            }
-            msg = next_msg(&mut ws) => {
-                let text = match msg {
-                    Some(Ok(Message::Text(t))) => t,
-                    Some(Ok(Message::Close(_))) | None => {
-                        ws = None;
-                        status = "웹소켓이 닫힘 — 재연결".into();
-                        dirty = true;
-                        continue;
-                    }
-                    Some(Ok(_)) => continue,
-                    Some(Err(e)) => {
-                        ws = None;
-                        status = format!("웹소켓 끊김: {e} — 재연결");
-                        retry_at = Instant::now() + Duration::from_secs(backoff);
-                        dirty = true;
-                        continue;
-                    }
-                };
-                let Ok(f) = serde_json::from_str::<Value>(&text) else { continue };
-                match f["type"].as_str().unwrap_or("") {
-                    "message" if f["topic"].as_str().is_some_and(|t| t.starts_with("trade:")) => {
-                        let data = &f["data"];
+            ev = live.next() => {
+                match ev {
+                    Event::Message { topic, data } if topic.starts_with("trade:") => {
                         if let (Some(p), Some(ts)) = (num(&data["price"]), data["timestamp"].as_str()) {
                             let v = num(&data["volume"]).unwrap_or(0.0);
                             if apply_trade(&mut cs, p, v, ts, o.minute, lay.count) {
                                 last_trade = Some(ts.to_string());
-                                status = "실시간".into();
-                                dirty = true;
                             }
                         }
                     }
-                    "subscriptions" => {
-                        if let Some(rej) = f["rejected"].as_array().filter(|a| !a.is_empty()) {
-                            status = format!("실시간 구독 거부: {} — REST {every}초 갱신만 동작", Value::Array(rej.clone()));
-                            dirty = true;
-                        }
+                    Event::Rejected(rej) => {
+                        rest_status = format!("실시간 구독 거부: {} — REST {every}초 갱신만 동작", Value::Array(rej));
                     }
-                    "error" if ws_error_is_benign(&f["error"]) => {
-                        // 없는 종목(404) 등 종목 단위 오류: 연결은 그대로 두고 나머지 종목 체결을 계속 받음
-                        status = format!("웹소켓 오류(연결 유지): {}", f["error"]);
-                        dirty = true;
-                    }
-                    "error" if ws_error_is_auth(&f["error"]) => {
-                        // 다른 프로그램이 토큰을 새로 받아 이 토큰이 끊김 → 공유 토큰 파일을 다시 읽어 곧바로 재연결
-                        auth.invalidate();
-                        ws = None;
-                        status = "토큰이 무효가 됨 (다른 프로그램이 재발급) — 공유 토큰으로 재연결".to_string();
-                        retry_at = Instant::now() + Duration::from_secs(1);
-                        dirty = true;
-                    }
-                    "error" => {
-                        ws = None;
-                        status = format!("웹소켓 오류: {} — 재연결", f["error"]);
-                        retry_at = Instant::now() + Duration::from_secs(backoff);
-                        backoff = (backoff * 2).min(60);
-                        dirty = true;
-                    }
-                    _ => {} // pong 등
+                    Event::Idle => continue,
+                    _ => {}
                 }
+                dirty = true;
             }
         }
     }
