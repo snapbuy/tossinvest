@@ -546,7 +546,7 @@ pub fn render_table(rows: &[Row], color: bool) -> String {
         right(&format!("MA({})", SHORT_MAS[0]), 11),
         right(&format!("MA({})", SHORT_MAS[1]), 11)
     );
-    out += &"-".repeat(121);
+    out += &"-".repeat(120);
     out += "\n";
     for (i, r) in rows.iter().enumerate() {
         let krw = r.krw();
