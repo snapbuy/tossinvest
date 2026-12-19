@@ -332,18 +332,115 @@ pub fn screen(boxes: &[Vec<String>], status: &str, cols: usize) -> String {
     out
 }
 
-/// 터미널 크기 (cols, rows). COLUMNS·LINES 환경변수가 있으면 그 값
+/// 터미널 크기 (cols, rows). COLUMNS·LINES 환경변수가 있으면 그 값, 터미널이 아니면 120×40
 pub fn term_size() -> (usize, usize) {
+    term_size_or((120, 40))
+}
+
+/// [`term_size`]인데 터미널 크기를 모를 때 쓸 값을 지정.
+///
+/// 크기는 `stty`를 띄워 읽으므로, 실시간 화면이 1초마다 물어도 매번 띄우지 않게 캐시해 두고 창 크기가 바뀌었다는
+/// 신호(SIGWINCH)를 받았을 때만 다시 읽는다. 신호를 받을 수 없으면(tokio 런타임 밖 등) 예전처럼 매번 읽는다.
+pub fn term_size_or(fallback: (usize, usize)) -> (usize, usize) {
     let env = |k: &str| std::env::var(k).ok().and_then(|s| s.parse::<usize>().ok());
-    let stty = std::fs::File::open("/dev/tty").ok().and_then(|tty| {
-        let out = std::process::Command::new("stty").arg("size").stdin(tty).output().ok()?;
-        let s = String::from_utf8(out.stdout).ok()?;
-        let mut it = s.split_whitespace().map(|x| x.parse::<usize>().ok());
-        let (rows, cols) = (it.next()??, it.next()??);
-        (rows > 0 && cols > 0).then_some((cols, rows))
-    });
-    let (c, r) = stty.unwrap_or((120, 40));
+    if let (Some(c), Some(r)) = (env("COLUMNS"), env("LINES")) {
+        return (c, r);
+    }
+    let (c, r) = resize::cached(stty_size).unwrap_or(fallback);
     (env("COLUMNS").unwrap_or(c), env("LINES").unwrap_or(r))
+}
+
+/// `stty size`로 읽은 (cols, rows). 터미널이 아니면 None
+fn stty_size() -> Option<(usize, usize)> {
+    let tty = std::fs::File::open("/dev/tty").ok()?;
+    let out = std::process::Command::new("stty").arg("size").stdin(tty).output().ok()?;
+    let s = String::from_utf8(out.stdout).ok()?;
+    let mut it = s.split_whitespace().map(|x| x.parse::<usize>().ok());
+    let (rows, cols) = (it.next()??, it.next()??);
+    (rows > 0 && cols > 0).then_some((cols, rows))
+}
+
+/// 창 크기 캐시: SIGWINCH를 받으면 다음 조회 때 다시 읽는다
+mod resize {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex, Once,
+    };
+
+    static DIRTY: AtomicBool = AtomicBool::new(true);
+    /// 신호 감시가 동작 중인지. 아니면 캐시를 믿지 않고 매번 읽는다
+    static WATCHING: AtomicBool = AtomicBool::new(false);
+    static START: Once = Once::new();
+    static SIZE: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+
+    fn start_watch() {
+        #[cfg(unix)]
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            START.call_once(|| {
+                rt.spawn(async {
+                    use tokio::signal::unix::{signal, SignalKind};
+                    let Ok(mut s) = signal(SignalKind::window_change()) else { return };
+                    WATCHING.store(true, Ordering::SeqCst);
+                    while s.recv().await.is_some() {
+                        DIRTY.store(true, Ordering::SeqCst);
+                    }
+                    WATCHING.store(false, Ordering::SeqCst);
+                });
+            });
+        }
+    }
+
+    pub(super) fn cached(read: impl FnOnce() -> Option<(usize, usize)>) -> Option<(usize, usize)> {
+        start_watch();
+        let mut g = SIZE.lock().unwrap_or_else(|e| e.into_inner());
+        // 먼저 깨끗하다고 표시한 뒤 읽는다: 읽는 사이에 온 신호는 다음 조회에서 반영
+        if DIRTY.swap(false, Ordering::SeqCst) || !WATCHING.load(Ordering::SeqCst) {
+            *g = read();
+        }
+        *g
+    }
+
+    #[cfg(all(test, unix))]
+    mod tests {
+        use super::*;
+
+        #[tokio::test]
+        async fn size_is_reread_only_after_sigwinch() {
+            let reads = std::sync::atomic::AtomicUsize::new(0);
+            let read = || {
+                reads.fetch_add(1, Ordering::SeqCst);
+                Some((80, 24))
+            };
+            assert_eq!(cached(read), Some((80, 24)));
+            // 감시 태스크가 신호 등록을 마칠 때까지
+            for _ in 0..100 {
+                if WATCHING.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(WATCHING.load(Ordering::SeqCst));
+            cached(read); // 등록 전에 읽은 값일 수 있어 한 번 더 맞춤
+            let before = reads.load(Ordering::SeqCst);
+            for _ in 0..5 {
+                assert_eq!(cached(read), Some((80, 24)));
+            }
+            assert_eq!(reads.load(Ordering::SeqCst), before, "신호가 없으면 다시 읽지 않음");
+            send_sigwinch_to_self();
+            for _ in 0..100 {
+                if DIRTY.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            cached(read);
+            assert_eq!(reads.load(Ordering::SeqCst), before + 1, "창 크기가 바뀌면 다시 읽음");
+        }
+
+        fn send_sigwinch_to_self() {
+            std::process::Command::new("kill").args(["-WINCH", &std::process::id().to_string()]).status().unwrap();
+        }
+    }
 }
 
 /// 한 프레임을 터미널 크기에 맞춰 그림: 넘치는 줄은 잘라 자동 줄바꿈·스크롤로 깜박이지 않게

@@ -16,7 +16,7 @@ use tokio::time::interval;
 use toss_ticker::{
     candles::{fetch_daily_many, num, Candle},
     is_kr,
-    live::{Event, Live},
+    live::{Background, Event, Live},
     normalize_code,
     prob::{self, View},
     trade_declaration, TokenCache,
@@ -114,6 +114,7 @@ pub async fn run(o: prob::Opts, mut auth: TokenCache) -> Result<()> {
 
     // ── 실시간: 웹소켓 체결로 오늘 봉 갱신 + 주기적 REST 재동기화 ──
     let (d, r) = if color { ("\x1b[2m", "\x1b[0m") } else { ("", "") };
+    let mut rest = Background::new(auth);
     let mut live = Live::new(trade_declaration("prob-1", &o.symbols))
         .waiting_text("실시간 연결됨 · 체결 대기 중 (장 시간이 아니면 체결이 오지 않음)")
         .fallback(format!(" ({RESYNC_SECS}초마다 REST로 갱신)"));
@@ -128,8 +129,11 @@ pub async fn run(o: prob::Opts, mut auth: TokenCache) -> Result<()> {
     print!("\x1b[?25l\x1b[2J"); // 커서 숨김 (종료 시 main에서 복구)
 
     loop {
-        if live.ensure(&mut auth).await.is_some() {
-            dirty = true;
+        // REST 재동기화가 토큰 캐시를 빌려 간 동안에는 재연결을 미룬다 (조회가 끝나면 곧바로)
+        if let Some(auth) = rest.state() {
+            if live.ensure(auth).await.is_some() {
+                dirty = true;
+            }
         }
 
         tokio::select! {
@@ -162,9 +166,16 @@ pub async fn run(o: prob::Opts, mut auth: TokenCache) -> Result<()> {
                 dirty = true;
             }
             _ = resync.tick() => {
-                rest_status.clear();
+                // 별도 태스크에서 (그동안 체결 반영·화면 갱신은 계속)
                 let syms: Vec<String> = items.iter().map(|it| it.sym.clone()).collect();
-                let fresh = fetch_daily_many(&http, &mut auth, &syms, o.days, FETCH_CONCURRENCY).await;
+                let (http, days) = (http.clone(), o.days);
+                rest.start(move |mut auth| async move {
+                    let r = fetch_daily_many(&http, &mut auth, &syms, days, FETCH_CONCURRENCY).await;
+                    (auth, r)
+                });
+            }
+            fresh = rest.done() => {
+                rest_status.clear();
                 for (it, (_, result)) in items.iter_mut().zip(fresh) {
                     match result {
                         Ok(cs) if !cs.is_empty() => it.cs = cs,
