@@ -14,6 +14,9 @@
 //! - 로컬 인증: 허브가 만든 임의 비밀값을 `ws_hub.json`(0600)에 적고, 클라이언트는 그 값을
 //!   `Authorization: Bearer`로 보낸다. 같은 사용자만 읽을 수 있다.
 //! - 끄기: `TOSS_WS_HUB=off`면 이전처럼 각자 토스에 직접 연결한다.
+//! - 토스 연결 상태 알림: 클라이언트의 `PING`에는 허브가 바로 답하므로, 토스 연결이 끊긴 것을 클라이언트가
+//!   알 수 없다. 그래서 끊기면 `{"type":"hub","upstream":"down"}`, 다시 붙으면 `"up"`을 보낸다
+//!   (모르는 타입은 무시하므로 이전 클라이언트와도 호환).
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -46,7 +49,9 @@ use crate::{ws_error_is_auth, ws_error_is_benign, ApiError, TokenCache, TokenSto
 pub type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const PING_EVERY: Duration = Duration::from_secs(60);
+const PING_EVERY: Duration = crate::live::PING_EVERY;
+/// 토스 연결에서 이 시간 동안 아무것도 받지 못하면 죽은 연결로 보고 다시 연결
+const STALL_AFTER: Duration = crate::live::STALL_AFTER;
 /// 선언은 초당 5번까지 → 여러 클라이언트의 변경을 모아 250ms에 한 번
 const DECLARE_GAP: Duration = Duration::from_millis(250);
 const MAX_BACKOFF_SECS: u64 = 30;
@@ -89,7 +94,7 @@ pub async fn connect_direct(auth: &mut TokenCache) -> Result<Ws> {
     connect_url(WS_URL, auth).await
 }
 
-async fn connect_url(url: &str, auth: &mut TokenCache) -> Result<Ws> {
+pub(crate) async fn connect_url(url: &str, auth: &mut TokenCache) -> Result<Ws> {
     let token = auth.get().await?;
     let mut req = url.into_client_request()?;
     req.headers_mut().insert("Authorization", HeaderValue::from_str(&format!("Bearer {token}"))?);
@@ -254,6 +259,12 @@ struct Hub {
     subs: Subs,
     clients: HashMap<u64, mpsc::UnboundedSender<Message>>,
     upstream: Option<Ws>,
+    /// 토스 연결에서 마지막으로 프레임을 받은 시각 (무응답 감지)
+    upstream_rx: Instant,
+    stall_after: Duration,
+    ping_every: Duration,
+    /// 클라이언트에게 "down"을 알렸는지 (다시 붙으면 "up")
+    announced_down: bool,
     backoff: u64,
     retry_at: Instant,
     declare_due: Option<Instant>,
@@ -268,6 +279,10 @@ impl Hub {
             subs: Subs::default(),
             clients: HashMap::new(),
             upstream: None,
+            upstream_rx: Instant::now(),
+            stall_after: STALL_AFTER,
+            ping_every: PING_EVERY,
+            announced_down: false,
             backoff: 1,
             retry_at: Instant::now(),
             declare_due: None,
@@ -285,7 +300,7 @@ impl Hub {
                 tokio::spawn(serve_client(sock, next_id, expected.clone(), tx.clone()));
             }
         });
-        let mut ping = tokio::time::interval(PING_EVERY);
+        let mut ping = tokio::time::interval(self.ping_every);
         loop {
             // 구독할 게 있는데 끊겨 있으면 다시 연결
             if self.upstream.is_none() && !self.subs.union().is_empty() && Instant::now() >= self.retry_at {
@@ -299,8 +314,13 @@ impl Hub {
                 },
                 msg = next_upstream(&mut self.upstream) => self.on_upstream(msg),
                 _ = ping.tick() => {
-                    if let Some(ws) = self.upstream.as_mut() {
-                        if ws.send(Message::Text("PING".into())).await.is_err() {
+                    if self.upstream.is_some() && self.upstream_rx.elapsed() >= self.stall_after {
+                        self.drop_upstream(); // 반쯤 열린 연결: 닫힘도 오류도 없이 조용함
+                    } else if let Some(ws) = self.upstream.as_mut() {
+                        // 텍스트 PING은 토스 규약, Ping 프레임은 웹소켓 표준(서버가 반드시 Pong으로 답함)
+                        if ws.send(Message::Text("PING".into())).await.is_err()
+                            || ws.send(Message::Ping(Default::default())).await.is_err()
+                        {
                             self.drop_upstream();
                         }
                     }
@@ -343,6 +363,11 @@ impl Hub {
                             "message": format!("허브: 모든 프로그램의 구독 합계가 연결당 한도 {MAX_SUBS_PER_CONN}건을 넘습니다")}}),
                     ),
                     Ok(changed) => {
+                        if self.upstream.is_none() && Instant::now() < self.retry_at {
+                            // 토스 연결이 끊겨 재시도를 기다리는 중: 새 클라이언트에게도 알림
+                            self.send_to(id, json!({"type": "hub", "upstream": "down"}));
+                            self.announced_down = true;
+                        }
                         if changed {
                             self.schedule_declare();
                         } else if self.upstream.is_some() {
@@ -356,6 +381,9 @@ impl Hub {
     }
 
     fn on_upstream(&mut self, msg: Option<Result<Message, WsError>>) {
+        if matches!(msg, Some(Ok(_))) {
+            self.upstream_rx = Instant::now();
+        }
         let txt = match msg {
             Some(Ok(Message::Text(t))) => t,
             Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
@@ -441,8 +469,17 @@ impl Hub {
         }
     }
 
+    fn broadcast(&self, v: Value) {
+        for id in self.clients.keys() {
+            self.send_to(*id, v.clone());
+        }
+    }
+
     fn drop_upstream(&mut self) {
-        self.upstream = None;
+        if self.upstream.take().is_some() && !self.clients.is_empty() {
+            self.broadcast(json!({"type": "hub", "upstream": "down"}));
+            self.announced_down = true;
+        }
         self.retry_at = Instant::now() + Duration::from_secs(self.backoff) + jitter();
         self.backoff = (self.backoff * 2).min(MAX_BACKOFF_SECS);
     }
@@ -451,6 +488,10 @@ impl Hub {
         match connect_url(&self.upstream_url, &mut self.auth).await {
             Ok(ws) => {
                 self.upstream = Some(ws);
+                self.upstream_rx = Instant::now();
+                if std::mem::take(&mut self.announced_down) {
+                    self.broadcast(json!({"type": "hub", "upstream": "up"}));
+                }
                 self.backoff = 1;
                 self.declare_due = None;
                 self.declare().await;
@@ -465,7 +506,7 @@ fn far_future() -> Instant {
 }
 
 /// 0~500ms 지터 (여러 허브·클라이언트가 동시에 재연결하지 않도록)
-fn jitter() -> Duration {
+pub(crate) fn jitter() -> Duration {
     use std::hash::{BuildHasher, Hasher};
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
     h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
@@ -607,6 +648,47 @@ mod tests {
 
         let bad = HubInfo { port: info.port, secret: "wrong".into() };
         assert!(connect_local(&bad).await.is_err(), "비밀값이 틀리면 거절");
+    }
+
+    /// 토스 연결이 조용히 죽으면(핸드셰이크 뒤 아무 응답 없음) 허브가 끊고 클라이언트에게 "down"을 알림
+    #[tokio::test]
+    async fn hub_announces_silent_upstream_as_down() {
+        let up = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let up_port = up.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut keep = Vec::new();
+            while let Ok((sock, _)) = up.accept().await {
+                // 핸드셰이크만 하고 읽지 않음 (Ping에 Pong도 안 함)
+                keep.push(tokio_tungstenite::accept_async(MaybeTlsStream::Plain(sock)).await.unwrap());
+            }
+        });
+        let store = TokenStore::new(std::env::temp_dir().join(format!("toss-hub-stall-{}", std::process::id())));
+        store.write("cid", "tok", 3600, crate::auth::unix_now()).unwrap();
+        let mut hub = Hub::new(TokenCache::with_store("cid".into(), "secret".into(), Some(store)));
+        hub.upstream_url = format!("ws://127.0.0.1:{up_port}/");
+        hub.stall_after = Duration::from_millis(300);
+        hub.ping_every = Duration::from_millis(100);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let info = HubInfo { port: listener.local_addr().unwrap().port(), secret: random_secret() };
+        let secret = info.secret.clone();
+        tokio::spawn(async move { hub.run(listener, secret).await });
+
+        let mut a = connect_local(&info).await.unwrap();
+        a.send(Message::Text(r#"[{"type":"trade:kr","codes":["005930"]}]"#.into())).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let m = tokio::time::timeout_at(deadline, a.next()).await.expect("down 알림이 와야 함").unwrap().unwrap();
+            if m.to_text().unwrap().contains(r#""upstream":"down""#) {
+                break;
+            }
+        }
+        // 다시 붙으면 "up"
+        loop {
+            let m = tokio::time::timeout_at(deadline, a.next()).await.expect("up 알림이 와야 함").unwrap().unwrap();
+            if m.to_text().unwrap().contains(r#""upstream":"up""#) {
+                break;
+            }
+        }
     }
 
     /// 가짜 토스 서버를 띄워 허브가 구독을 합쳐 선언하고, 체결을 구독한 클라이언트에게만 보내는지 확인

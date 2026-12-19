@@ -3,6 +3,7 @@
 //! - [`auth`]: 자격증명·토큰 발급·프로세스 간 토큰 공유
 //! - [`http`]: REST 호출, 에러 판별, 재시도
 //! - [`ws`]: 웹소켓 구독 선언·에러 프레임 분류
+//! - [`live`]: 실시간 연결 관리 (재연결·PING·무응답 감지, 모든 실시간 화면 공용)
 //! - [`kiwoom`]: 키움증권 REST 토큰 관리·실시간 웹소켓 클라이언트
 //! - [`prob`]: 지금 사면 N거래일 안에 +목표% 수익 낼 확률 (toss-ticker·kiwoom-ticker 공용)
 //! - [`symbol`]: 종목코드 정규화·숫자 표기
@@ -15,6 +16,7 @@ pub mod candles;
 pub mod http;
 pub mod hub;
 pub mod kiwoom;
+pub mod live;
 pub mod prob;
 pub mod strategy;
 pub mod symbol;
@@ -26,4 +28,4 @@ pub use http::{
     ApiError, GetOpts, API_BASE,
 };
 pub use symbol::{is_kr, normalize_code, with_commas};
-pub use ws::{declaration, ws_error_is_auth, ws_error_is_benign, MAX_SUBS_PER_CONN, WS_URL};
+pub use ws::{declaration, trade_declaration, ws_error_is_auth, ws_error_is_benign, MAX_SUBS_PER_CONN, WS_URL};
