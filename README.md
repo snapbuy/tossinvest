@@ -4,7 +4,7 @@ TOSS 증권 API를 사용해서 시장 모니터링 및 전략매매를 Rust로 
 
 | 바이너리 | 하는 일 |
 |---|---|
-| `toss-ticker` | 터미널 시세 화면: 실시간 시세·호가, `watch`(관심종목), `chart`, `histo`(수익률 분포), `prob`(목표 수익 확률), `sml`(증권시장선), `--rank`(순위) |
+| `toss-ticker` | 터미널 시세 화면: 실시간 시세·호가, `watch`(관심종목), `chart`, `histo`(수익률 분포), `prob`(목표 수익 확률), `sml`(증권시장선), `alpha`(젠센 알파), `--rank`(순위) |
 | `toss-order` | 주문 CLI: 매수·매도, 익절 조건주문, 미체결 조회·취소, 이동평균 교차 전략·백테스트 |
 | `toss-mcp` | Claude 같은 MCP 클라이언트용 **읽기 전용** 시세·잔고 서버 (주문 기능 없음) |
 
@@ -53,6 +53,7 @@ toss-ticker ma 30 005930 NVDA          # 30일 종가 이동평균·괴리 한 �
 toss-ticker per 005930 NVDA            # 현재가·EPS·PER·추정PER 한 줄씩 (EPS 네이버 증권 기준, PER = 현재가 ÷ EPS)
 toss-ticker eps 005930 NVDA            # 현재가·EPS·추정EPS 한 줄씩 (추정치는 국내 종목만)
 toss-ticker sml 005930 AAPL            # 증권시장선(베타 vs 수익률)
+toss-ticker alpha                      # 젠센 알파 표, 알파 큰 순 (sml과 같은 계산, alpha kr|us, 종목 지정도 가능)
 toss-ticker --rank KR gainers          # 시장 순위
 ```
 

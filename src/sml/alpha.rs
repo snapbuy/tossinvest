@@ -1,0 +1,187 @@
+//! `toss-ticker alpha [kr|us] [종목...]`: 종목별 젠센 알파를 표로 출력
+//!
+//! `toss-ticker sml`과 같은 계산(같은 기간·rf·시장 ETF·β)으로 알파 = 실현수익률 − SML 기대수익률을 구해
+//! 그래프 없이 알파가 큰 순서로 한 번 출력한다.
+
+use std::{io::IsTerminal, time::Duration};
+
+use anyhow::Result;
+use toss_ticker::{is_kr, TokenCache};
+
+use super::render::{padl, padr, pctf};
+use super::{build, load_all, parse_args, pick_symbols, Group, Opts, Sml, Spec};
+use crate::watch;
+
+pub const USAGE: &str = "\
+사용법: toss-ticker alpha [kr|us] [종목...] [옵션]
+
+  종목별 젠센 알파를 알파가 큰 순서로 출력합니다 (toss-ticker sml 표의 알파와 같은 값).
+    알파 = 실현수익률 − SML 기대수익률,  SML 기대수익률 = rf + β × (Rm − rf)
+    + 면 위험(β) 대비 시장보다 잘했고(빨강), − 면 못했습니다(파랑).
+  종목을 생략하면 관심종목(toss-ticker watch)을 씁니다. 국내·해외는 시장별로 따로 계산합니다.
+    kr / us   국내·해외 목록만 (sml kr / sml us와 같은 목록)
+
+  옵션 (sml과 같음):
+    -n, --days N       분석 기간(거래일, 기본 250 ≈ 1년, 30~1000)
+    --rf PCT           무위험수익률(연 %, 국내·해외 공통)
+    --rf-kr PCT        국내 무위험수익률 (기본 3.6 — 국고채 3년)
+    --rf-us PCT        해외 무위험수익률 (기본 4.3 — 미 국채 3개월)
+    --rm PCT           시장수익률(연 %)을 직접 지정 (기본: 같은 기간 시장 ETF 실현수익률)
+    --market-kr CODE   국내 시장 대용 종목 (기본 069500 KODEX 200)
+    --market-us CODE   해외 시장 대용 종목 (기본 SPY)
+
+  수익률은 연율화(60거래일 미만 상장 종목은 그 기간 그대로, 표에 '기간'으로 표시), 수정주가·배당 미포함.
+
+  예: toss-ticker alpha
+      toss-ticker alpha us
+      toss-ticker alpha 005930 000660 NVDA -n 120";
+
+/// 첫 인자가 alpha 명령인지
+pub fn is_cmd(cmd: &str) -> bool {
+    matches!(cmd, "alpha" | "--alpha")
+}
+
+/// args[0]은 "alpha". 도움말이면 Ok(None)
+pub fn parse(args: &[String]) -> Result<Option<Opts>> {
+    let rest = &args[1.min(args.len())..];
+    if rest.iter().any(|a| a == "-h" || a == "--help") {
+        return Ok(None);
+    }
+    for a in rest {
+        if matches!(a.as_str(), "-t" | "--trail" | "--trail-step" | "--no-trail" | "-H" | "--height" | "-e" | "--every")
+        {
+            anyhow::bail!("alpha에서는 쓰지 않는 옵션입니다: {a}\n\n{USAGE}");
+        }
+    }
+    let mut o = parse_args(rest)?;
+    o.trail = 0;
+    o.once = true;
+    Ok(Some(o))
+}
+
+pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
+    let symbols = pick_symbols(&o, |m| watch::load_market(m).unwrap_or_default())?;
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(15)).build()?;
+    let tty = std::io::stdout().is_terminal();
+    let color = tty && std::env::var_os("NO_COLOR").is_none();
+    let specs: Vec<Spec> = [
+        ("국내", o.market_kr.clone(), o.rf_kr, symbols.iter().filter(|c| is_kr(c)).cloned().collect::<Vec<_>>()),
+        ("해외", o.market_us.clone(), o.rf_us, symbols.iter().filter(|c| !is_kr(c)).cloned().collect()),
+    ]
+    .into_iter()
+    .filter(|g| !g.3.is_empty())
+    .collect();
+    let mut all = symbols.clone();
+    all.extend(specs.iter().map(|g| g.1.clone()));
+    let names = toss_ticker::fetch_names(&http, &mut auth, &all).await;
+    let groups: Vec<Group> = load_all(&http, &mut auth, &specs, o.window(), tty).await?;
+    let out: Vec<String> = groups.iter().map(|g| render(&build(g, &names, o.rm), color)).collect();
+    print!("{}", out.join("\n"));
+    Ok(())
+}
+
+/// 시장 하나의 알파 표 (알파 큰 순)
+pub fn render(s: &Sml, color: bool) -> String {
+    let col = |c: &'static str| if color { c } else { "" };
+    let (b, d, r) = (col("\x1b[1m"), col("\x1b[2m"), col("\x1b[0m"));
+    let mut out = format!(
+        "{b}젠센 알파 · {}{r}  {d}시장 {} · {} ~ {} ({}거래일) · rf {} · Rm {}{}{r}\n",
+        s.title.trim_start_matches("증권시장선 · "),
+        s.market,
+        s.period.0,
+        s.period.1,
+        s.days,
+        pctf(s.rf),
+        pctf(s.rm),
+        if s.rm_given { " (지정)" } else { "" },
+    );
+    out += &format!(
+        "{b}{}{}{}{}{}{}{}{}{r}\n",
+        padl("#", 3),
+        padr("  종목", 18),
+        padr("종목코드", 10),
+        padl("β", 7),
+        padl("R²", 6),
+        padl("실현", 10),
+        padl("SML기대", 10),
+        padl("알파", 10),
+    );
+    let mut pts: Vec<_> = s.points.iter().map(|p| (p, s.alpha(p), s.expected_for(p))).collect();
+    pts.sort_by(|a, b| b.1.total_cmp(&a.1));
+    for (i, (p, alpha, exp)) in pts.iter().enumerate() {
+        let c = if *alpha >= 0.0 { col("\x1b[31m") } else { col("\x1b[34m") };
+        let name: String = p.name.chars().take(7).collect();
+        out += &format!(
+            "{}  {}{}{:>7.2}{:>6.2}{:>10}{:>10}{c}{}{r}{}\n",
+            padl(&(i + 1).to_string(), 3),
+            padr(&name, 16),
+            padr(&p.code, 10),
+            p.beta,
+            p.r2,
+            pctf(p.ret),
+            pctf(*exp),
+            padl(&pctf(*alpha), 10),
+            if p.periodic { format!(" {d}기간 {}일{r}", p.days) } else { String::new() },
+        );
+    }
+    for (code, why) in &s.skipped {
+        out += &format!("{d}     {code:<10}제외: {why}{r}\n");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sml::Point;
+
+    fn pt(code: &str, beta: f64, ret: f64) -> Point {
+        Point {
+            code: code.into(),
+            name: String::new(),
+            beta,
+            r2: 0.5,
+            ret,
+            mret: 0.10,
+            days: 250,
+            short: false,
+            periodic: false,
+            trail: vec![],
+            price: 1.0,
+            chg: None,
+        }
+    }
+
+    #[test]
+    fn sorted_by_alpha_and_matches_sml() {
+        let s = Sml {
+            title: "증권시장선 · 해외".into(),
+            market: "SPY".into(),
+            rf: 0.04,
+            rm: 0.10,
+            rm_given: false,
+            period: ("2025-12-19".into(), "2026-12-18".into()),
+            days: 250,
+            points: vec![pt("AAA", 1.0, 0.05), pt("BBB", 2.0, 0.40)],
+            skipped: vec![("CCC".into(), "x".into())],
+        };
+        let t = render(&s, false);
+        // BBB: 0.40 − (0.04 + 2×0.06) = +24.0%, AAA: 0.05 − 0.10 = −5.0%
+        let bbb = t.find("BBB").unwrap();
+        let aaa = t.find("AAA").unwrap();
+        assert!(bbb < aaa, "{t}");
+        assert!(t.contains("+24.0%") && t.contains("-5.0%"), "{t}");
+        assert!(t.contains("제외: x") && !t.contains('\x1b'), "{t}");
+    }
+
+    #[test]
+    fn parses() {
+        let a = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(is_cmd("alpha") && !is_cmd("alphas"));
+        assert!(parse(&a(&["alpha", "-h"])).unwrap().is_none());
+        let o = parse(&a(&["alpha", "us", "-n", "120"])).unwrap().unwrap();
+        assert_eq!(o.days, 120);
+        assert_eq!(o.trail, 0);
+        assert!(parse(&a(&["alpha", "--trail", "3"])).is_err());
+    }
+}
