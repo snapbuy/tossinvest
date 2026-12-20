@@ -58,7 +58,7 @@ toss-ticker alpha                      # 젠센 알파 표, 알파 큰 순 (sml�
 toss-ticker --rank KR gainers          # 시장 순위
 ```
 
-`sml`·`alpha`는 받은 일봉을 `~/.cache/tossinvest/daily`에 두고, 다음 실행부터는 종목마다 최근 10개 봉만 받아 붙입니다
+`sml`·`alpha`·`prob`·`histo`·`sd`·`rsi`·`ma`와 `toss-order` 신호·백테스트는 받은 일봉을 `~/.cache/tossinvest/daily`에 두고, 다음 실행부터는 종목마다 최근 10개 봉만 받아 붙입니다
 (수정주가가 바뀌어 겹치는 봉 종가가 다르면 전부 다시 받음). 다른 폴더는 `TOSS_CANDLE_CACHE=경로`, 끄려면 `TOSS_CANDLE_CACHE=off`.
 일봉 요청은 토스 한도(초당 20회) 아래인 초당 18회로 간격을 맞춰 보내 429 대기가 생기지 않게 합니다.
 

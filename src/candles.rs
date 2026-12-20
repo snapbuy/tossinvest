@@ -47,7 +47,7 @@ pub fn parse_candles(result: &Value) -> Vec<Candle> {
         .collect()
 }
 
-/// 일봉 count개 (오래된 봉이 먼저). 401이면 토큰을 새로 받아 한 번 더.
+/// 일봉 count개 (오래된 봉이 먼저). 디스크 캐시([`fetch_daily_cached`])를 쓴다. 401이면 토큰을 새로 받아 한 번 더.
 pub async fn fetch_daily(
     http: &reqwest::Client,
     auth: &mut TokenCache,
@@ -55,17 +55,17 @@ pub async fn fetch_daily(
     count: usize,
 ) -> Result<Vec<Candle>> {
     let token = auth.get().await?;
-    match fetch_daily_token(http, &token, symbol, count).await {
+    match fetch_daily_cached(http, &token, symbol, count).await {
         Err(e) if is_unauthorized(&e) => {
             auth.invalidate();
             let token = auth.get().await?;
-            fetch_daily_token(http, &token, symbol, count).await
+            fetch_daily_cached(http, &token, symbol, count).await
         }
         r => r,
     }
 }
 
-/// 여러 종목의 일봉 count개를 동시에(최대 `concurrency`개) 받는다. 결과는 `symbols` 순서 그대로.
+/// 여러 종목의 일봉 count개를 동시에(최대 `concurrency`개) 디스크 캐시를 써서 받는다. 결과는 `symbols` 순서 그대로.
 /// 도중에 토큰이 만료된 종목은 새 토큰으로 한 번 더 받는다.
 pub async fn fetch_daily_many(
     http: &reqwest::Client,
@@ -75,7 +75,7 @@ pub async fn fetch_daily_many(
     concurrency: usize,
 ) -> Vec<(String, Result<Vec<Candle>>)> {
     crate::fetch_all(auth, symbols.to_vec(), concurrency, |sym, token| async move {
-        fetch_daily_token(http, &token, &sym, count).await
+        fetch_daily_cached(http, &token, &sym, count).await
     })
     .await
 }
@@ -117,7 +117,7 @@ pub async fn fetch_daily_token(http: &reqwest::Client, token: &str, symbol: &str
 
 // ───────────────────────── 일봉 캐시 ─────────────────────────
 //
-// sml·alpha는 종목마다 일봉 250~330개(요청 2번)를 받는데, 지난 봉은 바뀌지 않으므로 디스크에 두고
+// sml·alpha·prob·histo·sd·backtest는 종목마다 일봉 250~750개(요청 2~4번)를 받는데, 지난 봉은 바뀌지 않으므로 디스크에 두고
 // 다음 실행부터는 최근 봉 몇 개(요청 1번)만 받아 뒤에 붙인다. 수정주가(분할·배당 반영)로 과거 종가가
 // 바뀌었으면 겹치는 봉의 종가가 달라지므로 그때는 전부 다시 받는다.
 

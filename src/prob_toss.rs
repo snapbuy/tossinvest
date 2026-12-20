@@ -97,9 +97,13 @@ pub async fn run(o: prob::Opts, mut auth: TokenCache) -> Result<()> {
     let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
     let tty = std::io::stdout().is_terminal();
     let color = tty && std::env::var_os("NO_COLOR").is_none();
-    // 이름은 한 번에, 일봉은 종목별로 동시에 받는다
-    let names = toss_ticker::fetch_names(&http, &mut auth, &o.symbols).await;
-    let daily = fetch_daily_many(&http, &mut auth, &o.symbols, o.days, FETCH_CONCURRENCY).await;
+    // 이름은 한 번에, 일봉은 종목별로, 둘은 서로 기다리지 않게 동시에 받는다
+    let _ = auth.get().await;
+    let mut auth_names = auth.fork();
+    let (names, daily) = tokio::join!(
+        toss_ticker::fetch_names(&http, &mut auth_names, &o.symbols),
+        fetch_daily_many(&http, &mut auth, &o.symbols, o.days, FETCH_CONCURRENCY),
+    );
     let mut items = Vec::new();
     for (sym, result) in daily {
         let krw = is_kr(&sym);

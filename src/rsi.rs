@@ -140,19 +140,23 @@ fn num(v: &Value) -> Option<f64> {
 pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
     let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
     let joined = o.symbols.join(",");
-    let names = toss_ticker::fetch_names(&http, &mut auth, &o.symbols).await;
+    let price_q = [("symbols", joined.as_str())];
+    // 이름·현재가·일봉은 서로 기다리지 않게 동시에 받는다 (토큰을 먼저 받아 두면 갈래마다 다시 발급하지 않음)
+    let _ = auth.get().await;
+    let (mut auth_names, mut auth_prices) = (auth.fork(), auth.fork());
+    let (names, price_list, daily) = tokio::join!(
+        toss_ticker::fetch_names(&http, &mut auth_names, &o.symbols),
+        api_get(&http, &mut auth_prices, "/api/v1/prices", &price_q),
+        toss_ticker::candles::fetch_daily_many(&http, &mut auth, &o.symbols, candle_count(o.period), FETCH_CONCURRENCY),
+    );
     let mut prices = std::collections::HashMap::new();
-    if let Ok(list) = api_get(&http, &mut auth, "/api/v1/prices", &[("symbols", &joined)]).await {
+    if let Ok(list) = price_list {
         for p in list.as_array().into_iter().flatten() {
             if let (Some(sym), Some(v)) = (p["symbol"].as_str(), num(&p["lastPrice"])) {
                 prices.insert(normalize_code(sym), v);
             }
         }
     }
-    // 종목별 일봉은 동시에 받는다 (종목 수만큼 기다리지 않도록)
-    let daily =
-        toss_ticker::candles::fetch_daily_many(&http, &mut auth, &o.symbols, candle_count(o.period), FETCH_CONCURRENCY)
-            .await;
     let mut lines = Vec::new();
     for (sym, result) in daily {
         let mut line =
