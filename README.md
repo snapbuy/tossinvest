@@ -54,7 +54,7 @@ toss-ticker sd 005930 NVDA             # 250일 표준편차(σ)와 비용 뺀 �
 toss-ticker per 005930 NVDA            # 현재가·EPS·PER·추정PER 한 줄씩 (EPS 네이버 증권 기준, PER = 현재가 ÷ EPS)
 toss-ticker eps 005930 NVDA            # 현재가·EPS·추정EPS 한 줄씩 (추정치는 국내 종목만)
 toss-ticker sml 005930 AAPL            # 증권시장선(베타 vs 수익률)
-toss-ticker alpha                      # 젠센 알파 표, 알파 큰 순 (sml과 같은 계산, alpha kr|us, 종목 지정도 가능)
+toss-ticker alpha                      # 젠센 알파 표, 알파 큰 순 (sml과 같은 계산, alpha kr|us, alpha 100 NVDA = 100거래일)
 toss-ticker --rank KR gainers          # 시장 순위
 ```
 
