@@ -19,8 +19,10 @@ use std::{
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::Value;
+use tokio::sync::mpsc;
 use tokio::time::interval;
 use toss_ticker::candles::{fetch_daily, fetch_daily_token};
+use toss_ticker::kiwoom;
 use toss_ticker::live::{Background, Event, Live};
 use toss_ticker::{api_get, fetch_all, is_kr, normalize_code, trade_declaration, TokenCache, MAX_SUBS_PER_CONN};
 
@@ -762,6 +764,95 @@ fn pick_symbols(o: &Opts, load: impl Fn(watch::Market) -> Vec<String>) -> Result
     Ok(symbols)
 }
 
+/// 키움 실시간 업종지수 작업이 보내는 일
+enum KwEv {
+    /// 연결 상태 문구 (헤더에 표시). `off`면 지수 상자를 네이버로 되돌림
+    Status {
+        text: String,
+        off: bool,
+    },
+    Real(kiwoom::RealData),
+}
+
+/// 키움 키가 있으면 업종지수(`0J`) 실시간을 백그라운드에서 받는다. 키가 없거나
+/// `TOSS_KIWOOM_INDEX=off`면 None (네이버만).
+///
+/// 키움은 앱키당 웹소켓 하나라, 같은 키로 두 번 접속하면 먼저 붙은 쪽이 끊긴다. 그래서
+///   - kiwoom-ticker가 실행 중이면([`kiwoom::ticker_running`]) 접속하지 않고 네이버를 쓴다.
+///   - 지수를 키움으로 받는 sml 창은 하나만 ([`kiwoom::try_index_lock`]). 나머지 창은 네이버.
+///   - 접속해 있는 동안 kiwoom-ticker가 뜨면 서버가 이쪽을 닫는다(Replaced). 다시 붙지 않고 네이버로
+///     돌아갔다가, kiwoom-ticker가 끝나면 [`KIWOOM_RETRY`]마다 확인해서 다시 붙는다.
+fn spawn_kiwoom_index(codes: Vec<&'static str>) -> Option<mpsc::UnboundedReceiver<KwEv>> {
+    if codes.is_empty() || std::env::var("TOSS_KIWOOM_INDEX").is_ok_and(|v| matches!(v.trim(), "off" | "0" | "false")) {
+        return None;
+    }
+    let cfg = kiwoom::Config::from_env().ok()?;
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let status = |text: &str, off: bool| KwEv::Status { text: text.to_string(), off };
+        let mut tokens: Option<kiwoom::TokenManager> = None;
+        let mut _index_lock: Option<std::fs::File> = None;
+        let mut first = true;
+        loop {
+            if !first {
+                tokio::time::sleep(KIWOOM_RETRY).await;
+                if tx.is_closed() {
+                    return;
+                }
+            }
+            first = false;
+            if _index_lock.is_none() {
+                _index_lock = kiwoom::try_index_lock();
+                if _index_lock.is_none() {
+                    let _ = tx.send(status("키움 지수는 다른 sml 창이 받는 중 · 이 창은 네이버", true));
+                    continue;
+                }
+            }
+            if kiwoom::ticker_running() {
+                let _ =
+                    tx.send(status("kiwoom-ticker 실행 중이라 키움 지수 쉼 (같은 키 연결 하나) · 네이버 사용", true));
+                continue;
+            }
+            if tokens.is_none() {
+                match kiwoom::TokenManager::start(cfg.clone()).await {
+                    Ok(t) => tokens = Some(t),
+                    Err(e) => {
+                        let _ = tx.send(status(&format!("키움 지수 꺼짐 ({e:#}) · 네이버 사용"), true));
+                        return;
+                    }
+                }
+            }
+            let t = tokens.clone().expect("위에서 받음");
+            let (rt, mut ev) = kiwoom::Realtime::spawn(t.clone(), t.config().ws_url());
+            rt.register("9", &codes, &[quotes::KIWOOM_INDEX_TYPE]);
+            while let Some(e) = ev.recv().await {
+                let msg = match e {
+                    kiwoom::Event::Connected => status("키움 지수 실시간", false),
+                    kiwoom::Event::Disconnected(r) => {
+                        status(&format!("키움 지수 끊김, 다시 접속 중 ({r}) · 네이버 사용"), true)
+                    }
+                    kiwoom::Event::Notice(n) => status(&format!("키움 지수: {n}"), false),
+                    kiwoom::Event::Replaced(_) => {
+                        let _ =
+                            tx.send(status("다른 프로그램이 같은 키움 키로 접속해 키움 지수 쉼 · 네이버 사용", true));
+                        break;
+                    }
+                    kiwoom::Event::Real(r) => KwEv::Real(r),
+                };
+                if tx.send(msg).is_err() {
+                    rt.shutdown();
+                    return;
+                }
+            }
+            rt.shutdown();
+        }
+    });
+    Some(rx)
+}
+
+/// 키움 지수를 쉬는 동안(kiwoom-ticker 실행 중 등) 다시 확인하는 간격
+const KIWOOM_RETRY: Duration = Duration::from_secs(60);
+
 pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
     let symbols = pick_symbols(&o, |m| watch::load_market(m).unwrap_or_default())?;
     let http = reqwest::Client::builder().timeout(Duration::from_secs(15)).build()?;
@@ -803,6 +894,9 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
         print!("{}", screen(&groups, &names, &o, color, board.as_ref().map(|(m, b)| (*m, b)), term_size(), 1, None));
         return Ok(());
     }
+    // 국내 지수는 키움 키가 있으면 키움 실시간 업종지수로 (선물·미국 지수는 키움에 없음)
+    let mut kw_rx = board.as_ref().and_then(|(_, b)| spawn_kiwoom_index(b.kiwoom_codes()));
+    let mut kw_status = String::new();
     let mut quote_tick = interval(Duration::from_secs(quotes::POLL_SECS));
     quote_tick.tick().await; // 방금 받았으므로 첫 tick 소비
 
@@ -873,6 +967,9 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
                     if !rest_status.is_empty() {
                         scr += &format!("{dim}{rest_status}{rst}\n");
                     }
+                    if !kw_status.is_empty() {
+                        scr += &format!("{dim}{kw_status}{rst}\n");
+                    }
                     let top = scr.lines().count();
                     scr += &screen(&groups, &names, &o, color, board.as_ref().map(|(m, b)| (*m, b)), size, top, sel);
                     // 덮어쓰기로 다시 그리되, 터미널보다 넓거나 긴 줄은 잘라 스크롤·자동 줄바꿈이 없게 한다.
@@ -900,6 +997,25 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
                 groups = fresh;
                 rest_status = note;
                 dirty = true;
+            }
+            e = async { kw_rx.as_mut()?.recv().await }, if kw_rx.is_some() => {
+                match e {
+                    Some(KwEv::Real(r)) => {
+                        if let Some((_, b)) = board.as_mut() {
+                            dirty |= b.apply_kiwoom(&r.kind, &r.item, &r.values);
+                        }
+                    }
+                    Some(KwEv::Status { text, off }) => {
+                        if off {
+                            if let Some((_, b)) = board.as_mut() {
+                                b.kiwoom_off();
+                            }
+                        }
+                        kw_status = text;
+                        dirty = true;
+                    }
+                    None => kw_rx = None, // 작업 끝남 (멈춤 등)
+                }
             }
             _ = quote_tick.tick(), if quote_http.is_some() => {
                 if let (Some(h), Some((_, b))) = (&quote_http, board.as_mut()) {

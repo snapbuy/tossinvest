@@ -528,6 +528,8 @@ fn us_sym(b: &Book) -> Option<&str> {
 
 async fn run(opts: Opts) -> Result<()> {
     let cfg = Config::from_env()?;
+    // 실행 중임을 알림: toss-ticker sml kr의 지수 상자가 같은 키로 접속해 이 연결을 끊지 않도록
+    toss_ticker::kiwoom::hold_ticker_lock();
     // 토큰을 먼저 받아 키 문제를 화면 전에 바로 알린다 (KIWOOM_MOCK이 없으면 키에 맞는 서버를 찾음)
     let tokens = TokenManager::start(cfg).await?;
     let cfg = tokens.config().clone();
