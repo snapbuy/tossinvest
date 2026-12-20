@@ -9,14 +9,14 @@ use anyhow::Result;
 use toss_ticker::{is_kr, TokenCache};
 
 use super::render::{padl, padr, pctf};
-use super::{build, load_all, parse_args, pick_symbols, Group, Opts, Sml, Spec};
+use super::{build, load_all, parse_args, pick_symbols, Group, Opts, Sml, Spec, MAX_DAYS, MIN_DAYS};
 use crate::{chart::fmt_price, ma::sma, watch};
 
 /// 표에 함께 보이는 이동평균 기간
 const MA_N: usize = 5;
 
 pub const USAGE: &str = "\
-사용법: toss-ticker alpha [kr|us] [종목...] [옵션]
+사용법: toss-ticker alpha [kr|us] [기간] [종목...] [옵션]
 
   종목별 젠센 알파를 알파가 큰 순서로 출력합니다 (toss-ticker sml 표의 알파와 같은 값).
     알파 = 실현수익률 − SML 기대수익률,  SML 기대수익률 = rf + β × (Rm − rf)
@@ -24,6 +24,7 @@ pub const USAGE: &str = "\
   MA(5): 5일 종가 이동평균. 현재가(마지막 일봉 종가)가 선 위면 빨강, 아래면 파랑 (ma 5와 같은 계산)
   종목을 생략하면 관심종목(toss-ticker watch)을 씁니다. 국내·해외는 시장별로 따로 계산합니다.
     kr / us   국내·해외 목록만 (sml kr / sml us와 같은 목록)
+    기간      분석 기간(거래일, 30~1000, 기본 250). alpha 100 NVDA = 최근 100거래일. -n 100과 같음
 
   옵션 (sml과 같음):
     -n, --days N       분석 기간(거래일, 기본 250 ≈ 1년, 30~1000)
@@ -38,6 +39,7 @@ pub const USAGE: &str = "\
 
   예: toss-ticker alpha
       toss-ticker alpha us
+      toss-ticker alpha 100 NVDA
       toss-ticker alpha 005930 000660 NVDA -n 120";
 
 /// 첫 인자가 alpha 명령인지
@@ -57,10 +59,38 @@ pub fn parse(args: &[String]) -> Result<Option<Opts>> {
             anyhow::bail!("alpha에서는 쓰지 않는 옵션입니다: {a}\n\n{USAGE}");
         }
     }
-    let mut o = parse_args(rest)?;
+    let mut o = parse_args(&days_positional(rest)?)?;
     o.trail = 0;
     o.once = true;
     Ok(Some(o))
+}
+
+/// 값을 받는 옵션 (그 다음 숫자는 기간이 아님)
+const VALUE_OPTS: &[&str] = &["-n", "--days", "--rf", "--rf-kr", "--rf-us", "--rm", "--market-kr", "--market-us"];
+
+/// `alpha 100 NVDA`처럼 옵션 없이 쓴 숫자(5자리 이하, 6자리는 국내 종목코드)를 기간(`-n 100`)으로 바꾼다
+fn days_positional(args: &[String]) -> Result<Vec<String>> {
+    let mut out = Vec::with_capacity(args.len() + 1);
+    let mut days: Option<usize> = None;
+    let mut after_opt = false;
+    for a in args {
+        let is_days = !after_opt && !a.is_empty() && a.len() < 6 && a.bytes().all(|b| b.is_ascii_digit());
+        after_opt = VALUE_OPTS.contains(&a.as_str());
+        if !is_days {
+            out.push(a.clone());
+            continue;
+        }
+        let n: usize = a.parse()?;
+        if days.replace(n).is_some() {
+            anyhow::bail!("기간(거래일)은 하나만 적어 주세요: {a}\n\n{USAGE}");
+        }
+        if !(MIN_DAYS..=MAX_DAYS).contains(&n) {
+            anyhow::bail!("기간은 {MIN_DAYS}~{MAX_DAYS}거래일입니다: {n}");
+        }
+        out.push("-n".into());
+        out.push(a.clone());
+    }
+    Ok(out)
 }
 
 pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
@@ -232,5 +262,14 @@ mod tests {
         assert_eq!(o.days, 120);
         assert_eq!(o.trail, 0);
         assert!(parse(&a(&["alpha", "--trail", "3"])).is_err());
+        // 숫자만 쓰면 기간, 6자리는 종목코드, 옵션 값은 그대로
+        let o = parse(&a(&["alpha", "100", "nvda"])).unwrap().unwrap();
+        assert_eq!((o.days, o.symbols.clone()), (100, a(&["NVDA"])));
+        let o = parse(&a(&["alpha", "005930", "60"])).unwrap().unwrap();
+        assert_eq!((o.days, o.symbols.clone()), (60, a(&["005930"])));
+        let o = parse(&a(&["alpha", "us", "--rf", "4", "120"])).unwrap().unwrap();
+        assert_eq!((o.days, o.rf_us), (120, 4.0));
+        assert!(parse(&a(&["alpha", "100", "120", "NVDA"])).is_err());
+        assert!(parse(&a(&["alpha", "10", "NVDA"])).is_err());
     }
 }
