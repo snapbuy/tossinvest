@@ -13,7 +13,7 @@ use crate::{api_get_token_with, is_not_found, is_unauthorized, GetOpts, TokenCac
 /// 한 번 요청에 받을 수 있는 최대 봉 수
 pub const PAGE: usize = 200;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Candle {
     pub ts: String,
     pub o: f64,
@@ -113,4 +113,124 @@ pub async fn fetch_daily_token(http: &reqwest::Client, token: &str, symbol: &str
     out.truncate(count);
     out.reverse();
     Ok(out)
+}
+
+// ───────────────────────── 일봉 캐시 ─────────────────────────
+//
+// sml·alpha는 종목마다 일봉 250~330개(요청 2번)를 받는데, 지난 봉은 바뀌지 않으므로 디스크에 두고
+// 다음 실행부터는 최근 봉 몇 개(요청 1번)만 받아 뒤에 붙인다. 수정주가(분할·배당 반영)로 과거 종가가
+// 바뀌었으면 겹치는 봉의 종가가 달라지므로 그때는 전부 다시 받는다.
+
+/// 캐시가 있을 때 새로 받는 최근 봉 수 (며칠 쉬었다 실행해도 겹치는 봉이 남도록)
+const TAIL: usize = 10;
+/// 캐시에 둘 최대 봉 수
+const CACHE_MAX: usize = 1200;
+
+/// 캐시 폴더: `$TOSS_CANDLE_CACHE`, 없으면 `~/.cache/tossinvest/daily`. `TOSS_CANDLE_CACHE=off`면 쓰지 않음
+fn cache_dir() -> Option<std::path::PathBuf> {
+    match std::env::var("TOSS_CANDLE_CACHE") {
+        Ok(v) if matches!(v.trim(), "off" | "0" | "false") => None,
+        Ok(v) if !v.trim().is_empty() => Some(v.trim().into()),
+        _ => std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".cache/tossinvest/daily")),
+    }
+}
+
+fn cache_file(symbol: &str) -> Option<std::path::PathBuf> {
+    let safe: String = symbol.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '_' }).collect();
+    Some(cache_dir()?.join(format!("{safe}.json")))
+}
+
+fn read_cache(symbol: &str) -> Vec<Candle> {
+    cache_file(symbol)
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn write_cache(symbol: &str, cs: &[Candle]) {
+    let Some(path) = cache_file(symbol) else { return };
+    let Some(dir) = path.parent() else { return };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let cs = &cs[cs.len().saturating_sub(CACHE_MAX)..];
+    let Ok(body) = serde_json::to_vec(cs) else { return };
+    // 다른 창이 동시에 읽어도 반쯤 쓴 파일을 보지 않게 임시 파일에 쓰고 바꿔 넣는다
+    let tmp = path.with_extension(format!("json.{}", std::process::id()));
+    if std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// 캐시(오래된 봉이 먼저) 뒤에 새로 받은 최근 봉(`tail`, 오래된 봉이 먼저)을 붙인다.
+/// `tail`의 첫 봉이 캐시에 없거나(공백), 겹치는 봉의 종가가 다르면(수정주가 변경) None.
+/// 캐시의 마지막 봉은 장중에 받은 미완성 봉일 수 있어 비교하지 않고 새 값으로 바꾼다.
+pub fn merge_tail(cache: &[Candle], tail: &[Candle]) -> Option<Vec<Candle>> {
+    let first = tail.first()?;
+    let pos = cache.iter().rposition(|c| c.ts == first.ts)?;
+    let done = &cache[..cache.len() - 1]; // 완성된 봉
+    let mut checked = 0;
+    for (c, t) in done.iter().skip(pos).zip(tail) {
+        if c.ts != t.ts || (c.c - t.c).abs() > 1e-9 * c.c.abs().max(1.0) {
+            return None;
+        }
+        checked += 1;
+    }
+    if checked == 0 {
+        return None;
+    }
+    let mut out = cache[..pos].to_vec();
+    out.extend_from_slice(tail);
+    Some(out)
+}
+
+/// [`fetch_daily_token`]과 같지만 디스크 캐시를 써서, 캐시가 충분하면 요청 한 번(최근 봉 몇 개)으로 끝낸다
+pub async fn fetch_daily_cached(
+    http: &reqwest::Client,
+    token: &str,
+    symbol: &str,
+    count: usize,
+) -> Result<Vec<Candle>> {
+    let cache = read_cache(symbol);
+    if cache.len() >= count {
+        let tail = fetch_daily_token(http, token, symbol, TAIL).await?;
+        if let Some(merged) = merge_tail(&cache, &tail) {
+            write_cache(symbol, &merged);
+            return Ok(merged[merged.len().saturating_sub(count)..].to_vec());
+        }
+    }
+    let full = fetch_daily_token(http, token, symbol, count).await?;
+    // 캐시가 더 길고 앞부분이 그대로면(이번에 요청한 기간이 짧을 때) 앞쪽 이력을 남긴다
+    let keep = merge_tail(&cache, &full).filter(|m| m.len() > full.len()).unwrap_or_else(|| full.clone());
+    write_cache(symbol, &keep);
+    Ok(full)
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    fn cs(v: &[(u32, f64)]) -> Vec<Candle> {
+        v.iter().map(|&(d, c)| Candle { ts: format!("2026-12-{d:02}"), o: c, h: c, l: c, c, v: 0.0 }).collect()
+    }
+
+    #[test]
+    fn appends_new_days_and_replaces_partial_last_bar() {
+        let cache = cs(&[(1, 10.0), (2, 11.0), (3, 12.0), (4, 13.5)]); // 4일은 장중 값
+        let tail = cs(&[(2, 11.0), (3, 12.0), (4, 13.0), (5, 14.0)]);
+        let m = merge_tail(&cache, &tail).unwrap();
+        assert_eq!(m, cs(&[(1, 10.0), (2, 11.0), (3, 12.0), (4, 13.0), (5, 14.0)]));
+    }
+
+    #[test]
+    fn refetches_when_adjusted_prices_changed_or_gap() {
+        let cache = cs(&[(1, 10.0), (2, 11.0), (3, 12.0), (4, 13.0)]);
+        // 분할 등으로 과거 종가가 바뀜
+        assert!(merge_tail(&cache, &cs(&[(2, 5.5), (3, 6.0), (4, 6.5), (5, 7.0)])).is_none());
+        // 캐시가 너무 오래돼 겹치는 봉이 없음
+        assert!(merge_tail(&cache, &cs(&[(8, 15.0), (9, 16.0)])).is_none());
+        // 캐시 마지막(미완성일 수 있는) 봉하고만 겹치면 확인할 수 없어 다시 받음
+        assert!(merge_tail(&cache, &cs(&[(4, 13.0), (5, 14.0)])).is_none());
+        assert!(merge_tail(&cache, &[]).is_none());
+    }
 }

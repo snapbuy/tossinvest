@@ -21,7 +21,7 @@ use anyhow::{anyhow, bail, Result};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::time::interval;
-use toss_ticker::candles::{fetch_daily, fetch_daily_token};
+use toss_ticker::candles::fetch_daily_cached;
 use toss_ticker::kiwoom;
 use toss_ticker::live::{Background, Event, Live};
 use toss_ticker::{api_get, fetch_all, is_kr, normalize_code, trade_declaration, TokenCache, MAX_SUBS_PER_CONN};
@@ -601,7 +601,15 @@ async fn load_group(
 ) -> Result<(Group, Vec<String>)> {
     let (label, mcode, rf_pct, codes) = spec;
     let count = w.fetch_count();
-    let market = fetch_daily(http, auth, mcode, count).await?;
+    let token = auth.get().await?;
+    let market = match fetch_daily_cached(http, &token, mcode, count).await {
+        Err(e) if toss_ticker::is_unauthorized(&e) => {
+            auth.invalidate();
+            let token = auth.get().await?;
+            fetch_daily_cached(http, &token, mcode, count).await?
+        }
+        r => r?,
+    };
     if market.len() < MIN_PAIRS + 1 {
         bail!("시장 대용 {mcode}의 일봉이 부족합니다 ({}개)", market.len());
     }
@@ -615,7 +623,7 @@ async fn load_group(
         window: w,
     };
     let results = fetch_all(auth, codes.to_vec(), FETCH_CONCURRENCY, |code, token| async move {
-        fetch_daily_token(http, &token, &code, count).await
+        fetch_daily_cached(http, &token, &code, count).await
     })
     .await;
     let stale = collect_results(&mut g, results, prev);
@@ -699,15 +707,47 @@ async fn load_all(
     w: Window,
     progress: bool,
 ) -> Result<Vec<Group>> {
-    let mut groups = Vec::new();
-    for spec in specs {
-        if progress {
-            eprint!("{} 일봉 받는 중… ({}종목 + 시장 {})\x1b[K\r", spec.0, spec.3.len(), spec.1);
+    // 시장(국내·해외)과 시장 대용 ETF를 따로 차례로 받지 않고, 모든 종목을 한 번에 동시에 받는다
+    let mut codes: Vec<String> = Vec::new();
+    for (_, mcode, _, stocks) in specs {
+        for c in std::iter::once(mcode).chain(stocks) {
+            if !codes.contains(c) {
+                codes.push(c.clone());
+            }
         }
-        groups.push(load_group(http, auth, spec, w, None).await?.0);
     }
     if progress {
+        eprint!("일봉 받는 중… ({}종목)\x1b[K\r", codes.len());
+    }
+    let count = w.fetch_count();
+    let results = fetch_all(auth, codes, FETCH_CONCURRENCY, |code, token| async move {
+        fetch_daily_cached(http, &token, &code, count).await
+    })
+    .await;
+    if progress {
         eprint!("\x1b[K");
+    }
+    let by: HashMap<String, std::result::Result<Vec<Candle>, String>> =
+        results.into_iter().map(|(c, r)| (c, r.map_err(|e| format!("{e:#}")))).collect();
+    let get = |c: &str| by.get(c).cloned().unwrap_or_else(|| Err("결과 없음".into()));
+    let mut groups = Vec::new();
+    for (label, mcode, rf_pct, stocks) in specs {
+        let market = get(mcode).map_err(|e| anyhow!("시장 대용 {mcode} 일봉 조회 실패: {e}"))?;
+        if market.len() < MIN_PAIRS + 1 {
+            bail!("시장 대용 {mcode}의 일봉이 부족합니다 ({}개)", market.len());
+        }
+        let mut g = Group {
+            label,
+            mcode: mcode.clone(),
+            rf: rf_pct / 100.0,
+            market,
+            stocks: Vec::new(),
+            errors: Vec::new(),
+            window: w,
+        };
+        let rs = stocks.iter().map(|c| (c.clone(), get(c).map_err(|e| anyhow!(e)))).collect();
+        collect_results(&mut g, rs, None);
+        groups.push(g);
     }
     Ok(groups)
 }
