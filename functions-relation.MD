@@ -19,6 +19,7 @@ flowchart TD
         D -->|histo| HR[histo::parse_args → histo::run]
         D -->|prob| PR[prob_toss::parse_args → prob_toss::run]
         D -->|sml| SR[sml::parse_args → sml::run]
+        D -->|sd| SDV[sd::parse_args → sd::run]
         D -->|watch| WR[watch::split_market → parse_args]
         WR --> WL[watch::run_local]
         WL -->|원격 조회 필요| W[watch::run]
@@ -32,6 +33,8 @@ flowchart TD
         OD -->|take-profit| TP[cond::take_profit]
         OD -->|buy with TP| OTO[cond::build_oto → cond::place_oto]
         OD -->|sd / sdma| SIG[sigma::sd / sigma::sdma]
+        SIG -.->|σ 계산 공유| LSIG[lib sigma::daily_sigma]
+        SDV -.-> LSIG
         OD -->|signal / strategy / backtest| STR[strategy 모듈 함수]
         OD -->|list / cancel| OL[order::list / order::cancel]
         OD -->|조건 주문 list / cancel| CL[cond::list_cond / cond::cancel_cond]

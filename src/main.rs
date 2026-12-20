@@ -23,6 +23,9 @@
 //! 이동평균: toss-ticker ma <N...> [종목...]
 //!   (N일 종가 이동평균과 현재가 괴리. 예: ma 30 005930, ma 60. 종목 생략 시 관심종목. 자세한 옵션은 toss-ticker ma --help)
 //!
+//! 변동성(σ): toss-ticker sd [기간] <종목...> [-k 배수] [-f 비용%]
+//!   (최근 250거래일 일간 수익률 표준편차와 비용 뺀 σ 익절 수익률·감시가. 주문 없음, 주문은 toss-order sd. 자세한 옵션은 toss-ticker sd --help)
+//!
 //! 증권시장선: toss-ticker sml [kr|us] [종목...] [-n 거래일] [--rf PCT] [--rm PCT] [--once]
 //!   (베타 vs 실현수익률, CAPM. 실시간 체결로 수익률·알파 갱신. kr은 코스피·코스피200·코스피200 선물·코스닥, us는 나스닥100 선물·나스닥·S&P 500 시세 상자.
 //!    자세한 옵션은 toss-ticker sml --help)
@@ -42,6 +45,7 @@ mod prob_toss;
 mod quotes;
 mod rank;
 mod rsi;
+mod sd;
 mod sml;
 mod valuation;
 mod watch;
@@ -424,6 +428,19 @@ async fn main() -> Result<()> {
         let auth = TokenCache::new(client_id, client_secret);
         return tokio::select! {
             r = ma::run(opts, auth) => r,
+            _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
+        };
+    }
+
+    if args.first().is_some_and(|a| sd::is_cmd(a)) {
+        let Some(opts) = sd::parse_args(&args)? else {
+            println!("{}", sd::USAGE);
+            return Ok(());
+        };
+        let (client_id, client_secret) = load_credentials()?;
+        let auth = TokenCache::new(client_id, client_secret);
+        return tokio::select! {
+            r = sd::run(opts, auth) => r,
             _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
         };
     }

@@ -25,12 +25,7 @@ use crate::{
     strategy::date,
 };
 
-/// σ를 계산할 일간 수익률 개수 (거래일) 기본값. `sd 30 <종목>`이나 `--days 30`으로 바꾼다
-pub const SIGMA_DAYS: usize = 250;
-/// 산출기간 허용 범위 (거래일)
-pub const SIGMA_DAYS_RANGE: std::ops::RangeInclusive<usize> = 10..=1000;
-/// 상장 직후처럼 일봉이 적으면 σ가 불안정하므로 이보다 적으면 거부 (산출기간이 더 짧으면 그 기간만큼)
-pub const MIN_RETURNS: usize = 60;
+pub use toss_ticker::sigma::{MIN_RETURNS, SIGMA_DAYS, SIGMA_DAYS_RANGE};
 
 /// σ 산출기간: --days, 없으면 250
 pub fn sigma_days(a: &Args) -> Result<usize> {
@@ -117,11 +112,6 @@ impl SigmaTp {
         format!("+{:.2}% ({}일 {k}σ {:.2}% + 비용 {}%)", self.rate(), self.n, self.k * self.std, self.fee)
     }
 
-    /// `sd <종목>`(수량 없음) 출력: σ 한 줄
-    pub fn sigma_line(&self, symbol: &str) -> String {
-        format!("{symbol} {}일 σ {:.2}% ({} ~ {})", self.n, self.std, date(&self.from), date(&self.to))
-    }
-
     pub fn detail(&self, symbol: &str) -> String {
         format!(
             "{symbol} 변동성 익절: {} ~ {} 일간 수익률 {}개의 표준편차 σ = {:.2}%\n  \
@@ -142,20 +132,8 @@ impl SigmaTp {
 
 /// 오래된 봉이 먼저인 일봉 → 최근 days개 일간 수익률의 σ
 pub fn sigma_from_candles(cs: &[Candle], k: f64, fee: f64, days: usize) -> Option<SigmaTp> {
-    let start = cs.len().saturating_sub(days + 1);
-    let cs = &cs[start..];
-    let rs: Vec<(&str, f64)> =
-        cs.windows(2).filter(|w| w[0].c > 0.0).map(|w| (w[1].ts.as_str(), (w[1].c / w[0].c - 1.0) * 100.0)).collect();
-    if rs.len() < MIN_RETURNS.min(days) {
-        return None;
-    }
-    let n = rs.len() as f64;
-    let mean = rs.iter().map(|r| r.1).sum::<f64>() / n;
-    let std = (rs.iter().map(|r| (r.1 - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt();
-    if std.is_nan() || std <= 0.0 {
-        return None;
-    }
-    Some(SigmaTp { k, std, n: rs.len(), from: rs[0].0.to_string(), to: rs[rs.len() - 1].0.to_string(), fee })
+    let d = toss_ticker::sigma::daily_sigma(cs, days)?;
+    Some(SigmaTp { k, std: d.std, n: d.n, from: d.from, to: d.to, fee })
 }
 
 /// 일봉을 받아 σ 익절 수익률 계산 (끝난 봉만)
@@ -167,8 +145,8 @@ pub async fn fetch_sigma(api: &mut Api, symbol: &str, k: f64, fee: f64, days: us
     })
 }
 
-/// `sd [기간] <종목> [수량] [-p 가격]`: 수량이 없으면 σ 값만 보여 주고,
-/// 수량이 있으면 지정가(기본 현재가) 매수 + 체결 후 σ 익절 매도(OTO) 조건주문을 낸다
+/// `sd [기간] <종목> <수량> [-p 가격]`: 지정가(기본 현재가) 매수 + 체결 후 σ 익절 매도(OTO) 조건주문을 낸다.
+/// σ 값만 보려면 `toss-ticker sd <종목>`
 pub async fn sd(api: &mut Api, a: &Args) -> Result<()> {
     let symbol = normalize_code(a.positional.first().ok_or_else(|| anyhow!("종목이 필요합니다\n\n{USAGE}"))?);
     if a.positional.len() > 2 {
@@ -187,18 +165,18 @@ pub async fn sd(api: &mut Api, a: &Args) -> Result<()> {
     let fee = fee_pct(a.fee.as_deref(), kr)?;
     // 주문 입력(수량·가격)은 일봉을 받기 전에 확인
     let price_arg = a.price.as_deref().map(|p| crate::cli::decimal(p, "가격")).transpose()?;
-    let qty = a.positional.get(1).map(|q| crate::cli::decimal(q, "수량")).transpose()?;
-    if qty.as_deref().is_some_and(|q| q.contains('.')) {
+    let qty = match a.positional.get(1) {
+        Some(q) => crate::cli::decimal(q, "수량")?,
+        None => {
+            bail!("수량이 필요합니다: toss-order sd <종목> <수량> [-p 가격]\n  σ 값만 보려면: {SD_VIEW_HINT} {symbol}")
+        }
+    };
+    if qty.contains('.') {
         bail!("sd 매수는 정수 수량만 가능합니다 (조건주문)");
     }
     let expire = expire_date(a.expire.as_deref(), today_kst())?;
 
     let s = fetch_sigma(api, &symbol, k, fee, sigma_days(a)?).await?;
-    // 수량이 없으면 σ 값만 보여 주고 끝 (주문 없음)
-    let Some(qty) = qty else {
-        println!("{}", s.sigma_line(&symbol));
-        return Ok(());
-    };
     println!("{}", s.detail(&symbol));
 
     let price = match price_arg {
@@ -228,6 +206,9 @@ pub async fn sd(api: &mut Api, a: &Args) -> Result<()> {
     let (body, summary) = build_oto(&args, &client_order_id(), &expire, Some(&s))?;
     place_oto(api, &args, body, summary).await
 }
+
+/// σ 값만 보는 명령 (주문 없음)은 toss-ticker로 옮겼다
+pub const SD_VIEW_HINT: &str = "toss-ticker sd";
 
 /// sdma 전량 매수 수량 계산 때 시장가 체결가 상승·비용에 대비해 남겨 두는 여유 (%)
 pub const SDMA_BUFFER_PCT: f64 = 1.0;
@@ -625,7 +606,6 @@ mod tests {
         assert_eq!(s30.n, 30);
         assert!((s30.std - 3.0).abs() < 0.1, "{}", s30.std);
         assert!(s30.label().contains("30일 σ"), "{}", s30.label());
-        assert!(s30.sigma_line("005930").starts_with("005930 30일 σ 3.0"), "{}", s30.sigma_line("005930"));
         // 30일이면 수익률 30개만 있어도 됨
         assert!(sigma_from_candles(&candles(&closes[..31]), 1.0, 0.0, 30).is_some());
         assert!(sigma_from_candles(&candles(&closes[..30]), 1.0, 0.0, 30).is_none());
