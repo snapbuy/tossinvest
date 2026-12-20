@@ -6,6 +6,7 @@
 //! - [`live`]: 실시간 연결 관리 (재연결·PING·무응답 감지, 모든 실시간 화면 공용)
 //! - [`kiwoom`]: 키움증권 REST 토큰 관리·실시간 웹소켓 클라이언트
 //! - [`prob`]: 지금 사면 N거래일 안에 +목표% 수익 낼 확률 (toss-ticker·kiwoom-ticker 공용)
+//! - [`sigma`]: 일간 수익률 표준편차(σ) (toss-ticker sd·toss-order σ 익절 공용)
 //! - [`symbol`]: 종목코드 정규화·숫자 표기
 //!
 //! 자주 쓰는 항목은 루트에서 다시 내보내므로 `toss_ticker::api_get`처럼 바로 쓸 수 있다.
@@ -18,6 +19,7 @@ pub mod hub;
 pub mod kiwoom;
 pub mod live;
 pub mod prob;
+pub mod sigma;
 pub mod strategy;
 pub mod symbol;
 pub mod ws;

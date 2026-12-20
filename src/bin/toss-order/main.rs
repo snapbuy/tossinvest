@@ -15,8 +15,8 @@
 //!   toss-order buy <종목> <수량> -p 가격 --take-profit 3%          OTO: 지정가 매수 체결 후 +3% 지정가 매도 감시
 //!   toss-order take-profit <종목> 3% [수량|all] [--market] [--base 기준가]
 //!                                                                 보유분 익절: 평균단가(또는 기준가) +3%에 매도
-//!   toss-order sd <종목> [수량] [-p 가격]                          250일 일간 수익률 표준편차(σ)만큼 비용 빼고 수익 나면 자동 매도:
-//!                                                                 수량 없으면 σ 값만 보여 주고, 있으면 지정가(기본 현재가) 매수 + 익절 OTO
+//!   toss-order sd <종목> <수량> [-p 가격]                          250일 일간 수익률 표준편차(σ)만큼 비용 빼고 수익 나면 자동 매도:
+//!                                                                 지정가(기본 현재가) 매수 + 익절 OTO (σ 값만 보기는 toss-ticker sd)
 //!   sd·sdma 앞에 숫자를 붙이면 σ 산출기간(거래일): toss-order sdma 30 <종목> (기본 250, --days N과 같음)
 //!   toss-order sdma <종목> [수량|all]                              시장가 매수(기본 매수가능 금액 전부) → 체결되면 보유수량 전부를
 //!                                                                 평균단가 기준 σ 익절 지정가 매도 조건주문으로 자동 등록 (확인 y 한 번)
@@ -104,7 +104,14 @@ async fn main() -> Result<()> {
         sigma::take_days_prefix(&mut args)?;
     }
     if cmd == "sd" && args.positional.is_empty() {
-        bail!("종목이 필요합니다: toss-order sd <종목> [수량] [-p 가격]\n\n{USAGE}");
+        bail!("종목이 필요합니다: toss-order sd <종목> <수량> [-p 가격]\n\n{USAGE}");
+    }
+    if cmd == "sd" && args.positional.len() == 1 {
+        bail!(
+            "수량이 필요합니다: toss-order sd <종목> <수량> [-p 가격]\n  σ 값만 보기는 toss-ticker로 옮겼습니다: {} {}",
+            sigma::SD_VIEW_HINT,
+            args.positional[0]
+        );
     }
     if cmd == "sdma" && args.positional.is_empty() {
         bail!("종목이 필요합니다: toss-order sdma <종목> [수량|all]\n\n{USAGE}");
