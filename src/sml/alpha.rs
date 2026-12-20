@@ -3,14 +3,17 @@
 //! `toss-ticker sml`과 같은 계산(같은 기간·rf·시장 ETF·β)으로 알파 = 실현수익률 − SML 기대수익률을 구해
 //! 그래프 없이 알파가 큰 순서로 한 번 출력한다.
 
-use std::{io::IsTerminal, time::Duration};
+use std::{collections::HashMap, io::IsTerminal, time::Duration};
 
 use anyhow::Result;
 use toss_ticker::{is_kr, TokenCache};
 
 use super::render::{padl, padr, pctf};
 use super::{build, load_all, parse_args, pick_symbols, Group, Opts, Sml, Spec};
-use crate::watch;
+use crate::{chart::fmt_price, ma::sma, watch};
+
+/// 표에 함께 보이는 이동평균 기간
+const MA_N: usize = 5;
 
 pub const USAGE: &str = "\
 사용법: toss-ticker alpha [kr|us] [종목...] [옵션]
@@ -18,6 +21,7 @@ pub const USAGE: &str = "\
   종목별 젠센 알파를 알파가 큰 순서로 출력합니다 (toss-ticker sml 표의 알파와 같은 값).
     알파 = 실현수익률 − SML 기대수익률,  SML 기대수익률 = rf + β × (Rm − rf)
     + 면 위험(β) 대비 시장보다 잘했고(빨강), − 면 못했습니다(파랑).
+  MA(5): 5일 종가 이동평균. 현재가(마지막 일봉 종가)가 선 위면 빨강, 아래면 파랑 (ma 5와 같은 계산)
   종목을 생략하면 관심종목(toss-ticker watch)을 씁니다. 국내·해외는 시장별로 따로 계산합니다.
     kr / us   국내·해외 목록만 (sml kr / sml us와 같은 목록)
 
@@ -75,13 +79,35 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
     all.extend(specs.iter().map(|g| g.1.clone()));
     let names = toss_ticker::fetch_names(&http, &mut auth, &all).await;
     let groups: Vec<Group> = load_all(&http, &mut auth, &specs, o.window(), tty).await?;
-    let out: Vec<String> = groups.iter().map(|g| render(&build(g, &names, o.rm), color)).collect();
+    let out: Vec<String> = groups.iter().map(|g| render(&build(g, &names, o.rm), &ma_of(g), color)).collect();
     print!("{}", out.join("\n"));
     Ok(())
 }
 
-/// 시장 하나의 알파 표 (알파 큰 순)
-pub fn render(s: &Sml, color: bool) -> String {
+/// 종목별 MA(5) (마지막 봉 종가 기준)
+fn ma_of(g: &Group) -> HashMap<String, f64> {
+    g.stocks
+        .iter()
+        .filter_map(|(code, cs)| {
+            let closes: Vec<f64> = cs.iter().map(|c| c.c).collect();
+            let last = *closes.last()?;
+            Some((code.clone(), sma(&closes, last, MA_N)?))
+        })
+        .collect()
+}
+
+fn money(v: f64, code: &str) -> String {
+    let krw = is_kr(code);
+    let p = fmt_price(v, krw);
+    if krw {
+        p
+    } else {
+        format!("${p}")
+    }
+}
+
+/// 시장 하나의 알파 표 (알파 큰 순). `ma`는 종목별 MA(5)
+pub fn render(s: &Sml, ma: &HashMap<String, f64>, color: bool) -> String {
     let col = |c: &'static str| if color { c } else { "" };
     let (b, d, r) = (col("\x1b[1m"), col("\x1b[2m"), col("\x1b[0m"));
     let mut out = format!(
@@ -96,7 +122,7 @@ pub fn render(s: &Sml, color: bool) -> String {
         if s.rm_given { " (지정)" } else { "" },
     );
     out += &format!(
-        "{b}{}{}{}{}{}{}{}{}{r}\n",
+        "{b}{}{}{}{}{}{}{}{}{}{}{r}\n",
         padl("#", 3),
         padr("  종목", 18),
         padr("종목코드", 10),
@@ -105,14 +131,29 @@ pub fn render(s: &Sml, color: bool) -> String {
         padl("실현", 10),
         padl("SML기대", 10),
         padl("알파", 10),
+        padl("현재가", 12),
+        padl("MA(5)", 12),
     );
     let mut pts: Vec<_> = s.points.iter().map(|p| (p, s.alpha(p), s.expected_for(p))).collect();
     pts.sort_by(|a, b| b.1.total_cmp(&a.1));
     for (i, (p, alpha, exp)) in pts.iter().enumerate() {
         let c = if *alpha >= 0.0 { col("\x1b[31m") } else { col("\x1b[34m") };
         let name: String = p.name.chars().take(7).collect();
+        let (ma5, mc) = match ma.get(&p.code) {
+            Some(&m) => (
+                money(m, &p.code),
+                if p.price > m {
+                    col("\x1b[31m")
+                } else if p.price < m {
+                    col("\x1b[34m")
+                } else {
+                    ""
+                },
+            ),
+            None => ("-".into(), ""),
+        };
         out += &format!(
-            "{}  {}{}{:>7.2}{:>6.2}{:>10}{:>10}{c}{}{r}{}\n",
+            "{}  {}{}{:>7.2}{:>6.2}{:>10}{:>10}{c}{}{r}{}{mc}{}{r}{}\n",
             padl(&(i + 1).to_string(), 3),
             padr(&name, 16),
             padr(&p.code, 10),
@@ -121,6 +162,8 @@ pub fn render(s: &Sml, color: bool) -> String {
             pctf(p.ret),
             pctf(*exp),
             padl(&pctf(*alpha), 10),
+            padl(&if p.price > 0.0 { money(p.price, &p.code) } else { "-".into() }, 12),
+            padl(&ma5, 12),
             if p.periodic { format!(" {d}기간 {}일{r}", p.days) } else { String::new() },
         );
     }
@@ -165,13 +208,19 @@ mod tests {
             points: vec![pt("AAA", 1.0, 0.05), pt("BBB", 2.0, 0.40)],
             skipped: vec![("CCC".into(), "x".into())],
         };
-        let t = render(&s, false);
+        let ma = HashMap::from([("BBB".to_string(), 0.8)]);
+        let t = render(&s, &ma, false);
         // BBB: 0.40 − (0.04 + 2×0.06) = +24.0%, AAA: 0.05 − 0.10 = −5.0%
         let bbb = t.find("BBB").unwrap();
         let aaa = t.find("AAA").unwrap();
         assert!(bbb < aaa, "{t}");
         assert!(t.contains("+24.0%") && t.contains("-5.0%"), "{t}");
         assert!(t.contains("제외: x") && !t.contains('\x1b'), "{t}");
+        assert!(t.contains("MA(5)") && t.contains("$0.8000"), "{t}");
+        // 현재가 1.0 > MA 0.8 → 빨강
+        let c = render(&s, &ma, true);
+        let line = c.lines().find(|l| l.contains("BBB")).unwrap();
+        assert!(line.contains("\x1b[31m     $0.8000"), "{line:?}");
     }
 
     #[test]
