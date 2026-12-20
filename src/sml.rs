@@ -390,6 +390,7 @@ pub fn point(code: &str, name: &str, stock: &[Candle], market: &[Candle]) -> std
     })
 }
 
+pub mod alpha;
 mod render;
 #[cfg(test)]
 use render::{arrow, disp_w, line_cells, marker, render};
