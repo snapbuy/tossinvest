@@ -80,6 +80,30 @@ pub fn is_not_found(e: &anyhow::Error) -> bool {
 }
 
 const MAX_429_RETRIES: u32 = 2;
+
+/// 일봉·분봉(`/api/v1/candles`, MARKET_DATA_CHART 그룹)의 초당 요청 수. 문서 한도는 20/s인데
+/// 다른 창(watch 등) 몫과 시계 오차를 남겨 조금 낮게 잡는다.
+const CHART_PER_SEC: f64 = 18.0;
+
+/// 다음 요청을 보낼 수 있는 시각까지 기다린다. 한도를 넘겨 429를 받으면 1~2초씩 쉬고 3번째에는
+/// 실패하므로, 여러 종목을 동시에 받을 때 요청 시작 간격을 미리 벌려 한도 아래로 보낸다.
+/// 같은 프로세스 안에서만 맞춘다 (다른 프로세스와 겹쳐 난 429는 아래 재시도가 받는다).
+async fn pace(path: &str) {
+    use std::sync::Mutex;
+    use tokio::time::Instant;
+    static CHART_NEXT: Mutex<Option<Instant>> = Mutex::new(None);
+    if path != "/api/v1/candles" {
+        return;
+    }
+    let at = {
+        let mut next = CHART_NEXT.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let at = next.map_or(now, |n| n.max(now));
+        *next = Some(at + Duration::from_secs_f64(1.0 / CHART_PER_SEC));
+        at
+    };
+    tokio::time::sleep_until(at).await;
+}
 /// 게이트웨이가 가끔 내는 일시적 404에 대비해 한 번 더 시도하기 전 쉬는 시간
 const NOT_FOUND_RETRY_DELAY: Duration = Duration::from_millis(500);
 
@@ -126,6 +150,7 @@ pub async fn api_get_token_with(
     let mut attempt = 0;
     let mut retried_404 = !opts.retry_404;
     loop {
+        pace(path).await;
         let mut req = http.get(format!("{API_BASE}{path}")).query(query).bearer_auth(token);
         if let Some(seq) = opts.account {
             req = req.header("X-Tossinvest-Account", seq.to_string());
@@ -343,5 +368,23 @@ mod api_tests {
         let got: Vec<String> = out.into_iter().map(|(_, r)| r.unwrap()).collect();
         let want: Vec<String> = keys.iter().map(|k| format!("{k}:tok")).collect();
         assert_eq!(got, want);
+    }
+}
+
+#[cfg(test)]
+mod pace_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn candle_requests_are_spaced_under_the_chart_limit() {
+        let t0 = tokio::time::Instant::now();
+        for _ in 0..19 {
+            pace("/api/v1/candles").await;
+        }
+        // 18/s: 19번째 요청은 1초 뒤에야 나간다
+        assert!(t0.elapsed() >= Duration::from_secs(1), "{:?}", t0.elapsed());
+        let t1 = tokio::time::Instant::now();
+        pace("/api/v1/prices").await;
+        assert_eq!(t1.elapsed(), Duration::ZERO);
     }
 }
