@@ -431,10 +431,13 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
     // 제목 3줄 + x축·라벨·최근·범례 4줄 + 통계 6줄 + 프롬프트 1줄을 뺀 높이
     let height = o.height.unwrap_or_else(|| rows.saturating_sub(14).clamp(6, DEFAULT_HEIGHT));
     let color = tty && std::env::var_os("NO_COLOR").is_none();
-    // 이름은 한 번에, 일봉은 종목별로 동시에 받는다
-    let names = toss_ticker::fetch_names(&http, &mut auth, &o.symbols).await;
-    let daily =
-        toss_ticker::candles::fetch_daily_many(&http, &mut auth, &o.symbols, o.days + 1, FETCH_CONCURRENCY).await;
+    // 이름은 한 번에, 일봉은 종목별로, 둘은 서로 기다리지 않게 동시에 받는다
+    let _ = auth.get().await;
+    let mut auth_names = auth.fork();
+    let (names, daily) = tokio::join!(
+        toss_ticker::fetch_names(&http, &mut auth_names, &o.symbols),
+        toss_ticker::candles::fetch_daily_many(&http, &mut auth, &o.symbols, o.days + 1, FETCH_CONCURRENCY),
+    );
     for (i, (sym, result)) in daily.into_iter().enumerate() {
         let view = View { width: cols, krw: is_kr(&sym), height, color, normal: o.normal };
         let name = names.get(&sym);
