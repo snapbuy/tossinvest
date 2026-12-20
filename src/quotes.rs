@@ -6,8 +6,14 @@
 //!       네이버는 2026-12부터 비로그인에 가격만 준다)·나스닥 종합·S&P 500 지수
 //!   us 아래: 원/달러 환율 (토스 Open API `GET /api/v1/exchange-rate`, 1분마다 갱신되는 참고용 환율)
 //! 상자마다 체결 시각(KST)과 지연 여부를 함께 적는다.
+//!
+//! 키움 키(`KIWOOM_APP_KEY`·`KIWOOM_SECRET_KEY`)가 있으면 코스피·코스피200·코스닥 지수는 키움 실시간
+//! 업종지수(`0J`)로 받는다. 키움 시세가 한 번이라도 오면 그 상자는 네이버 폴링을 멈추고, 키움 연결이
+//! 끊기거나 밀려나면([`Board::kiwoom_off`]) 다시 네이버로 돌아간다. 장이 닫혀 `0J`가 오지 않는 동안은 네이버 값.
+//! 선물과 미국 지수는 키움 API에 없어서 계속 네이버·야후.
 
-use std::time::Duration;
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use futures_util::future::join_all;
@@ -36,7 +42,14 @@ pub struct Item {
     pub fallback: Option<&'static str>,
     /// 네이버보다 먼저 볼 야후 파이낸스 심볼 (예: "NQ=F"). 실패하면 네이버로 넘어감
     pub yahoo: Option<&'static str>,
+    /// 키움 실시간 업종지수(`0J`) 업종코드 (001 코스피, 101 코스닥, 201 코스피200)
+    pub kiwoom: Option<&'static str>,
 }
+
+/// 키움 업종지수 실시간 항목
+pub const KIWOOM_INDEX_TYPE: &str = "0J";
+/// 출처 표시
+pub const KIWOOM_SOURCE: &str = "키움";
 
 pub const KR: &[Item] = &[
     Item {
@@ -45,6 +58,7 @@ pub const KR: &[Item] = &[
         unit: "",
         note: None,
         fallback: None,
+        kiwoom: Some("001"),
         yahoo: None,
     },
     Item {
@@ -53,6 +67,7 @@ pub const KR: &[Item] = &[
         unit: "",
         note: None,
         fallback: None,
+        kiwoom: Some("201"),
         yahoo: None,
     },
     Item {
@@ -61,6 +76,7 @@ pub const KR: &[Item] = &[
         unit: "계약",
         note: Some("지연 시세"),
         fallback: None,
+        kiwoom: None,
         yahoo: None,
     },
     Item {
@@ -69,6 +85,7 @@ pub const KR: &[Item] = &[
         unit: "",
         note: None,
         fallback: None,
+        kiwoom: Some("101"),
         yahoo: None,
     },
 ];
@@ -80,6 +97,7 @@ pub const US: &[Item] = &[
         unit: "계약",
         note: None,
         fallback: Some("https://api.stock.naver.com/futures/NQcv1/basic"),
+        kiwoom: None,
         yahoo: Some("NQ=F"),
     },
     Item {
@@ -88,6 +106,7 @@ pub const US: &[Item] = &[
         unit: "",
         note: None,
         fallback: None,
+        kiwoom: None,
         yahoo: None,
     },
     Item {
@@ -96,6 +115,7 @@ pub const US: &[Item] = &[
         unit: "",
         note: None,
         fallback: None,
+        kiwoom: None,
         yahoo: None,
     },
 ];
@@ -187,11 +207,44 @@ pub struct Board {
     pub items: &'static [Item],
     pub states: Vec<State>,
     pub fx: Option<FxState>,
+    /// 상자마다 마지막 키움 실시간 수신 시각. [`KIWOOM_FRESH`] 안이면 네이버 폴링을 건너뜀
+    kiwoom_at: Vec<Option<Instant>>,
 }
+
+/// 키움 실시간이 이만큼 오지 않으면(장 마감·연결 끊김) 그 상자는 다시 네이버로 받는다
+pub const KIWOOM_FRESH: Duration = Duration::from_secs(60);
 
 impl Board {
     pub fn new(items: &'static [Item]) -> Self {
-        Board { items, states: vec![State::default(); items.len()], fx: None }
+        Board { items, states: vec![State::default(); items.len()], fx: None, kiwoom_at: vec![None; items.len()] }
+    }
+
+    /// 키움 실시간 업종지수로 받을 업종코드들
+    pub fn kiwoom_codes(&self) -> Vec<&'static str> {
+        self.items.iter().filter_map(|it| it.kiwoom).collect()
+    }
+
+    /// 키움 실시간 한 건 반영. 이 상자의 업종지수면 시세를 바꾸고 화면이 바뀌면 true
+    pub fn apply_kiwoom(&mut self, kind: &str, item: &str, values: &BTreeMap<String, String>) -> bool {
+        if kind != KIWOOM_INDEX_TYPE {
+            return false;
+        }
+        let Some(i) = self.items.iter().position(|it| it.kiwoom == Some(item)) else { return false };
+        let Some(q) = parse_kiwoom_index(values, unix_now()) else { return false };
+        self.kiwoom_at[i] = Some(Instant::now());
+        let st = &mut self.states[i];
+        let changed = st.quote.as_ref() != Some(&q) || st.error.is_some();
+        st.update(Ok(q));
+        changed
+    }
+
+    /// 키움 연결이 끊김·밀려남: 모든 상자를 바로 네이버로 되돌림 (다음 폴링부터)
+    pub fn kiwoom_off(&mut self) {
+        self.kiwoom_at.iter_mut().for_each(|t| *t = None);
+    }
+
+    fn kiwoom_fresh(&self, i: usize) -> bool {
+        self.kiwoom_at[i].is_some_and(|t| t.elapsed() < KIWOOM_FRESH)
     }
 
     /// 환율 상자도 그림
@@ -215,10 +268,14 @@ impl Board {
     }
 
     /// 모두 한꺼번에 다시 받기. 화면이 바뀌면 true
+    /// 키움 실시간이 살아 있는 상자는 건너뜀
     pub async fn refresh(&mut self, http: &reqwest::Client) -> bool {
-        let got = join_all(self.items.iter().map(|it| fetch(http, it))).await;
+        let todo: Vec<usize> = (0..self.items.len()).filter(|&i| !self.kiwoom_fresh(i)).collect();
+        let items = self.items;
+        let got = join_all(todo.iter().map(|&i| fetch(http, &items[i]))).await;
         let mut changed = false;
-        for (st, r) in self.states.iter_mut().zip(got) {
+        for (&i, r) in todo.iter().zip(got) {
+            let st = &mut self.states[i];
             let (before, had_err) = (st.quote.clone(), st.error.is_some());
             st.update(r);
             changed |= st.quote != before || st.error.is_some() != had_err;
@@ -291,6 +348,43 @@ pub fn parse_basic(v: &Value) -> Option<Quote> {
     })
 }
 
+/// 키움 실시간 업종지수(`0J`) 값 → 시세. 가격·시고저는 부호가 방향을 뜻하므로 절댓값,
+/// 대비·등락률은 부호 그대로. 체결시간(20, HHmmss)에 오늘 한국 날짜를 붙임. 누적거래량(13)은 천주
+pub fn parse_kiwoom_index(v: &BTreeMap<String, String>, now: i64) -> Option<Quote> {
+    let f = |k: &str| v.get(k)?.trim().trim_start_matches('+').parse::<f64>().ok();
+    let price = f("10")?.abs();
+    let t = v.get("20").map(|s| s.trim()).filter(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_digit()));
+    let today = iso_local(now, 9 * 3600);
+    let at = match t {
+        Some(t) => format!("{}T{}:{}:{}+09:00", &today[..10], &t[..2], &t[2..4], &t[4..]),
+        None => today,
+    };
+    let volume = v
+        .get("13")
+        .and_then(|s| s.trim().trim_start_matches(['+', '-']).parse::<u64>().ok())
+        .and_then(|n| toss_ticker::symbol::with_commas(&n.to_string()))
+        .map(|n| format!("{n}천주"))
+        .unwrap_or_default();
+    Some(Quote {
+        price,
+        change: f("11").unwrap_or(0.0),
+        rate: f("12").unwrap_or(0.0),
+        open: f("16").unwrap_or(0.0).abs(),
+        high: f("17").unwrap_or(0.0).abs(),
+        low: f("18").unwrap_or(0.0).abs(),
+        volume,
+        at,
+        open_now: true, // 실시간이 오는 동안은 장중
+        delay_min: 0,
+        limited: false,
+        source: KIWOOM_SOURCE,
+    })
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
 pub fn client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder().timeout(Duration::from_secs(5)).user_agent("toss-ticker").build()?)
 }
@@ -336,7 +430,7 @@ pub fn parse_yahoo(v: &Value, now: i64) -> Option<Quote> {
         let s = n.to_string();
         let mut out = String::new();
         for (i, ch) in s.chars().enumerate() {
-            if i > 0 && (s.len() - i) % 3 == 0 {
+            if i > 0 && (s.len() - i).is_multiple_of(3) {
                 out.push(',');
             }
             out.push(ch);
@@ -920,5 +1014,49 @@ mod tests {
         let t2 = "head\n1 x\n* note that is long\n";
         assert_eq!(beside(t2, 2, &bx, 13, 8), "head      [a]\n1 x       [b]\n          [c]\n* note that is long\n");
         assert_eq!(vis_w("\x1b[31m삼성\x1b[0m│"), 5);
+    }
+
+    fn kw(vals: &[(&str, &str)]) -> BTreeMap<String, String> {
+        vals.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn parses_kiwoom_index_realtime() {
+        // 2026-12-20 01:04:30 UTC = 10:04:30 KST (유닉스 초)
+        let now = 1_797_728_670;
+        let v = kw(&[
+            ("20", "100430"),
+            ("10", "-2412.61"),
+            ("11", "-18.51"),
+            ("12", "-0.76"),
+            ("13", "725277"),
+            ("16", "+2431.28"),
+            ("17", "+2433.00"),
+            ("18", "-2405.13"),
+        ]);
+        let q = parse_kiwoom_index(&v, now).unwrap();
+        assert_eq!((q.price, q.change, q.rate), (2412.61, -18.51, -0.76));
+        assert_eq!((q.open, q.high, q.low), (2431.28, 2433.0, 2405.13));
+        assert_eq!(q.volume, "725,277천주");
+        assert_eq!(q.at, "2026-12-20T10:04:30+09:00");
+        assert_eq!(kst_time(&q.at).as_deref(), Some("10:04:30"));
+        assert_eq!(q.source, KIWOOM_SOURCE);
+        assert!(parse_kiwoom_index(&kw(&[("20", "100430")]), now).is_none());
+    }
+
+    #[test]
+    fn kiwoom_quote_replaces_naver_box_until_off() {
+        let mut b = Board::new(KR);
+        assert_eq!(b.kiwoom_codes(), vec!["001", "201", "101"]);
+        let v = kw(&[("20", "100430"), ("10", "+2412.61"), ("11", "+1.00"), ("12", "+0.04")]);
+        assert!(!b.apply_kiwoom("0B", "001", &v), "업종지수가 아닌 항목은 무시");
+        assert!(!b.apply_kiwoom("0J", "999", &v), "상자에 없는 업종은 무시");
+        assert!(b.apply_kiwoom("0J", "101", &v));
+        assert_eq!(b.states[3].quote.as_ref().unwrap().price, 2412.61, "코스닥 상자");
+        assert!(b.kiwoom_fresh(3) && !b.kiwoom_fresh(0));
+        assert!(!b.apply_kiwoom("0J", "101", &v), "같은 값이면 다시 그리지 않음");
+        assert!(b.render(false).iter().any(|l| l.contains("장중 · 키움")));
+        b.kiwoom_off();
+        assert!(!b.kiwoom_fresh(3), "끊기면 다음 폴링부터 네이버");
     }
 }

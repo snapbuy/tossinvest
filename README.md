@@ -76,6 +76,12 @@ kiwoom-ticker prob 005930 NVDA -t 1,2     # 키움 일봉으로 1거래일 안�
 키움은 같은 앱키로 웹소켓을 하나만 유지합니다. 다른 창에서 같은 키로 접속하면 먼저 띄운 쪽이 끊기는데,
 서로 밀어내지 않도록 그쪽은 다시 접속하지 않고 멈춥니다(Enter를 누르면 다시 접속해서 상대를 끊습니다).
 
+`toss-ticker sml kr`의 코스피·코스피200·코스닥 지수 상자는 키움 키가 있으면 키움 실시간 업종지수(`0J`)로 받습니다
+(선물·미국 지수는 키움 API에 없어서 네이버·야후 그대로, `TOSS_KIWOOM_INDEX=off`면 지수도 네이버만).
+같은 키 연결이 하나뿐이라 kiwoom-ticker가 우선입니다. kiwoom-ticker가 떠 있으면(`~/.config/kiwoom/ws.lock`)
+sml은 키움에 접속하지 않고 네이버를 쓰고, sml이 붙어 있는 중에 kiwoom-ticker를 띄우면 sml 쪽이 물러나
+네이버로 돌아갔다가 kiwoom-ticker가 끝나면 1분 안에 다시 붙습니다. 키움 지수는 sml 창 하나만 받습니다.
+
 ## toss-order (실제 주문)
 
 ```bash

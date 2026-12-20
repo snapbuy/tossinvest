@@ -124,6 +124,60 @@ impl Config {
     }
 }
 
+// ───────────────────────── 웹소켓 자리 ─────────────────────────
+//
+// 키움은 앱키당 웹소켓을 하나만 둔다. 같은 키로 두 번째 접속이 오면 서버가 먼저 붙은 쪽을 닫는다.
+// 그래서 kiwoom-ticker가 실행 중이면 다른 프로그램(toss-ticker sml kr의 지수 상자)은 접속하지 않는다:
+//   - `ws.lock`: kiwoom-ticker가 실행 내내 잡는다 ([`hold_ticker_lock`]).
+//     다른 프로그램은 [`ticker_running`]으로 잠깐 확인만 하고 잡지 않는다.
+//   - `index.lock`: 지수 상자를 키움으로 받는 프로그램 하나만 잡는다 (sml kr 창 두 개가 서로 밀어내지 않게).
+// 위치: `$KIWOOM_LOCK_DIR`, 없으면 `~/.config/kiwoom`.
+
+fn lock_path(name: &str) -> Option<std::path::PathBuf> {
+    let dir = match std::env::var_os("KIWOOM_LOCK_DIR") {
+        Some(d) => std::path::PathBuf::from(d),
+        None => std::path::Path::new(&std::env::var_os("HOME")?).join(".config/kiwoom"),
+    };
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join(name))
+}
+
+fn open_lock(name: &str) -> Option<std::fs::File> {
+    std::fs::OpenOptions::new().create(true).append(true).open(lock_path(name)?).ok()
+}
+
+/// kiwoom-ticker 시작 때 부름: 프로세스가 끝날 때까지 `ws.lock`을 잡는다.
+/// 다른 프로그램이 확인하느라 잠깐 잡고 있을 수 있어서 별도 스레드에서 기다려 잡는다
+pub fn hold_ticker_lock() {
+    let Some(f) = open_lock("ws.lock") else { return };
+    std::thread::spawn(move || {
+        if f.lock().is_ok() {
+            loop {
+                std::thread::park(); // 잠금을 쥔 채로 프로세스 끝까지
+            }
+        }
+    });
+}
+
+/// kiwoom-ticker가 실행 중인지 (`ws.lock`이 잡혀 있는지). 확인한 뒤 곧바로 놓는다
+pub fn ticker_running() -> bool {
+    let Some(f) = open_lock("ws.lock") else { return false };
+    match f.try_lock() {
+        Ok(()) => {
+            let _ = f.unlock();
+            false
+        }
+        Err(_) => true,
+    }
+}
+
+/// 지수 상자용 자리 (`index.lock`). 얻으면 파일을 쥐고 있는 동안 내 차지, 다른 프로세스가 쥐고 있으면 None
+pub fn try_index_lock() -> Option<std::fs::File> {
+    let f = open_lock("index.lock")?;
+    f.try_lock().ok()?;
+    Some(f)
+}
+
 // ───────────────────────── 토큰 ─────────────────────────
 
 #[derive(Clone, PartialEq)]
