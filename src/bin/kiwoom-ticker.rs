@@ -28,7 +28,10 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use toss_ticker::book_box::{self, draw, now_hms, term_size, BoxView, BOLD, DIM, RST};
 use toss_ticker::candles::Candle;
-use toss_ticker::kiwoom::{us_item, Config, Event, Realtime, TokenManager};
+use toss_ticker::kiwoom::{
+    is_kr_code, is_no_symbol, num, split_us, us_item, us_snapshot_found, Config, Event, Realtime, TokenManager,
+    US_EXCHANGES,
+};
 use toss_ticker::prob;
 
 const FRAME_MS: u64 = 250; // 호가가 몰려도 화면은 초당 4번까지만
@@ -38,12 +41,6 @@ const GRP: &str = "1";
 const REST_GAP: Duration = Duration::from_millis(250);
 
 // ───────────────────────── 값 해석 ─────────────────────────
-
-/// 키움 숫자 문자열 ("+70000", "-1,234", "+187.25", " 0") → 부호 있는 수
-fn num(s: &str) -> Option<f64> {
-    let s: String = s.trim().chars().filter(|c| *c != ',').collect();
-    s.strip_prefix('+').unwrap_or(&s).parse::<f64>().ok().filter(|v| v.is_finite())
-}
 
 fn fnum(s: &str) -> Option<f64> {
     num(s)
@@ -276,12 +273,6 @@ fn us_snapshot_fids(v: &Value) -> Fids {
     m
 }
 
-/// `usa20101` 응답에 종목이 들어 있나 (없는 거래소로 물으면 빈 값이 온다)
-fn us_snapshot_found(v: &Value) -> bool {
-    let has = |k: &str| v[k].as_str().is_some_and(|s| !s.trim().is_empty());
-    has("stk_nm") || v["cur_prc"].as_str().and_then(num).is_some_and(|p| p != 0.0)
-}
-
 // ───────────────────────── 화면 ─────────────────────────
 
 impl Book {
@@ -351,32 +342,6 @@ const HELP: &str = "\
 
 환경변수: KIWOOM_APP_KEY, KIWOOM_SECRET_KEY, KIWOOM_MOCK=1(모의투자)/0(실전), 없으면 자동
 종료: Ctrl-C";
-
-/// 미국주식 거래소 (나스닥 → 뉴욕 → 아멕스 순서로 찾는다)
-const US_EXCHANGES: [&str; 3] = ["ND", "NY", "NA"];
-
-/// 국내 종목코드 (6자리, 뒤에 _NX/_AL)
-fn is_kr_code(code: &str) -> bool {
-    let (base, suffix) = code.split_once('_').map_or((code, ""), |(b, x)| (b, x));
-    base.len() == 6
-        && base.bytes().next().is_some_and(|b| b.is_ascii_digit())
-        && base.bytes().all(|b| b.is_ascii_alphanumeric())
-        && ["", "NX", "AL"].contains(&suffix)
-}
-
-/// "NVDA" → (None, "NVDA"), "NY:IBM" → (Some("NY"), "IBM")
-fn split_us(arg: &str) -> Option<(Option<&str>, &str)> {
-    let (exch, sym) = match arg.split_once(':') {
-        Some((x, s)) if US_EXCHANGES.contains(&x) => (Some(x), s),
-        Some(_) => return None,
-        None => (None, arg),
-    };
-    let ok = !sym.is_empty()
-        && sym.len() <= 12
-        && sym.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
-        && sym.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
-    ok.then_some((exch, sym))
-}
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Opts>> {
     let mut codes = Vec::new();
@@ -493,11 +458,6 @@ fn short_err(msg: &str) -> String {
         (Some(a), Some(b)) if a < b => msg[a + 1..b].to_string(),
         _ => msg.chars().take(60).collect(),
     }
-}
-
-/// 1903: 종목 정보 없음 (그 거래소에 없는 종목)
-fn is_no_symbol(msg: &str) -> bool {
-    msg.contains("1903")
 }
 
 /// 1700: 허용된 요청 개수 초과

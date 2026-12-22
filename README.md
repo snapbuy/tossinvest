@@ -1,11 +1,13 @@
 TOSS 증권 API를 사용해서 시장 모니터링 및 전략매매를 Rust로 구현
 
-바이너리 세 개로 이루어져 있습니다.
+바이너리 다섯 개로 이루어져 있습니다.
 
 | 바이너리 | 하는 일 |
 |---|---|
 | `toss-ticker` | 터미널 시세 화면: 실시간 시세·호가, `watch`(관심종목), `chart`, `histo`(수익률 분포), `prob`(목표 수익 확률), `sml`(증권시장선), `alpha`(젠센 알파), `--rank`(순위) |
 | `toss-order` | 주문 CLI: 매수·매도, 익절 조건주문, 미체결 조회·취소, 이동평균 교차 전략·백테스트 |
+| `kiwoom-ticker` | 키움 실시간 호가·수익 확률 |
+| `kiwoom-order` | 키움 **실계좌** 조회·주문 CLI: `status`, 매수·매도, 취소 |
 | `toss-mcp` | Claude 같은 MCP 클라이언트용 **읽기 전용** 시세·잔고 서버 (주문 기능 없음) |
 
 자격증명은 `TOSS_CLIENT_ID` / `TOSS_CLIENT_SECRET` 환경변수, 없으면 `~/.config/toss/credentials`
@@ -87,6 +89,30 @@ kiwoom-ticker prob 005930 NVDA -t 1,2     # 키움 일봉으로 1거래일 안�
 같은 키 연결이 하나뿐이라 kiwoom-ticker가 우선입니다. kiwoom-ticker가 떠 있으면(`~/.config/kiwoom/ws.lock`)
 sml은 키움에 접속하지 않고 네이버를 쓰고, sml이 붙어 있는 중에 kiwoom-ticker를 띄우면 sml 쪽이 물러나
 네이버로 돌아갔다가 kiwoom-ticker가 끝나면 1분 안에 다시 붙습니다. 키움 지수는 sml 창 하나만 받습니다.
+
+## kiwoom-order (키움 실계좌 조회·주문)
+
+```bash
+export KIWOOM_REAL_APP_KEY=... KIWOOM_REAL_SECRET_KEY=...   # 실전투자용 키
+kiwoom-order status                        # 예수금·주문가능금액, 보유종목·평가손익, 미체결 주문 (국내 + 미국)
+kiwoom-order buy 005930 10 -p 70000 --dry-run   # 확인 화면과 보낼 요청만 (전송 안 함)
+kiwoom-order buy 005930 10 -p 70000        # 지정가 매수 (-p 없으면 시장가)
+kiwoom-order buy NVDA 1 -p 180.5           # 미국주식 (거래소 자동, NY:IBM처럼 지정 가능)
+kiwoom-order sell 005930 all               # 매도가능수량 전부 시장가 매도
+kiwoom-order cancel 0000138                # 미체결 잔량 전부 취소 (번호는 status에 나옴)
+```
+
+- 항상 실전 서버(`api.kiwoom.com`)만 씁니다. `KIWOOM_MOCK`은 무시하고, 모의투자 키면 오류로 끝납니다.
+- `KIWOOM_REAL_*`이 둘 다 없으면 `KIWOOM_APP_KEY`·`KIWOOM_SECRET_KEY`를 씁니다. 시세용으로 모의투자 키를 쓰고 있다면
+  그대로 두고 실전 키만 `KIWOOM_REAL_*`로 추가하면 됩니다.
+- 주문·취소는 확인 화면을 보여 준 뒤 **터미널에서 직접 `y`를 입력해야** 전송됩니다. 파이프나 스크립트에서는 거부합니다.
+- 지정가가 현재가와 10% 넘게 다르거나, 주문가능금액·매도가능수량을 넘으면 확인 화면에 경고가 뜹니다.
+- 키움 주문에는 중복 방지 키가 없습니다. 응답 없이 끊긴 주문은 자동으로 다시 보내지 않으니, 다시 주문하기 전에
+  `kiwoom-order status`와 키움 앱에서 접수 여부를 먼저 확인하세요.
+- 국내 주문은 KRX로 나갑니다. `--exchange NXT`(넥스트레이드)나 `--exchange SOR`(자동 선택)로 바꿀 수 있습니다.
+- 수량은 정수만 됩니다. 정정, 신용, 소수점, 조건 주문은 지원하지 않습니다.
+- 평가손익은 키움 계산값으로 수수료·세금을 뺀 금액입니다. 미국 미체결은 키움이 정한 '오늘' 주문일자 것만 나옵니다.
+- `status`에서 일부 조회가 실패하면 그 칸에 실패 이유를 보여 줍니다(0원이나 '없음'으로 표시하지 않음).
 
 ## toss-order (실제 주문)
 

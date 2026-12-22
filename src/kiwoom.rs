@@ -4,6 +4,7 @@
 //!   - `KIWOOM_APP_KEY` (또는 `KIWOOM_APPKEY`)
 //!   - `KIWOOM_SECRET_KEY` (또는 `KIWOOM_SECRETKEY`)
 //!   - `KIWOOM_MOCK=1`이면 모의투자 서버(`mockapi.kiwoom.com`)
+//!   - 실계좌 조회(`kiwoom-order`)는 [`Config::real_from_env`]: 항상 실전 서버
 //!
 //! 실시간 흐름: 접속 → `{"trnm":"LOGIN","token":..}` → 응답 확인 → `REG` 재등록 → 수신.
 //! 서버가 보내는 `PING`은 받은 그대로 돌려보낸다. 연결이 끊기면(오류·close·무수신) 지수 백오프로
@@ -98,6 +99,33 @@ impl Config {
         })
     }
 
+    /// 실계좌 전용 설정 (`kiwoom-order`). `KIWOOM_MOCK`과 관계없이 항상 실전 서버만 쓴다.
+    ///
+    /// 시세용 `KIWOOM_APP_KEY`가 모의투자 키여도 같이 둘 수 있게 `KIWOOM_REAL_APP_KEY`·
+    /// `KIWOOM_REAL_SECRET_KEY`를 먼저 보고, 둘 다 없을 때만 기본 키를 쓴다
+    pub fn real_from_env() -> Result<Self> {
+        Self::real_from(|n| std::env::var(n).ok())
+    }
+
+    fn real_from(var: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let get = |n: &str| var(n).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let (app_key, secret_key) = match (get("KIWOOM_REAL_APP_KEY"), get("KIWOOM_REAL_SECRET_KEY")) {
+            (Some(a), Some(s)) => (a, s),
+            // 한쪽만 있을 때 다른 키와 섞어 쓰지 않는다
+            (Some(_), None) => bail!("KIWOOM_REAL_SECRET_KEY 환경변수가 없습니다"),
+            (None, Some(_)) => bail!("KIWOOM_REAL_APP_KEY 환경변수가 없습니다"),
+            (None, None) => (
+                get("KIWOOM_APP_KEY")
+                    .or_else(|| get("KIWOOM_APPKEY"))
+                    .context("KIWOOM_REAL_APP_KEY(실전투자 앱키) 환경변수가 없습니다")?,
+                get("KIWOOM_SECRET_KEY")
+                    .or_else(|| get("KIWOOM_SECRETKEY"))
+                    .context("KIWOOM_REAL_SECRET_KEY(실전투자 시크릿키) 환경변수가 없습니다")?,
+            ),
+        };
+        Ok(Self { app_key, secret_key, mock: false, detect_server: false })
+    }
+
     pub fn rest_base(&self) -> &'static str {
         if self.mock {
             MOCK_REST_BASE
@@ -178,6 +206,51 @@ pub fn try_index_lock() -> Option<std::fs::File> {
     Some(f)
 }
 
+// ───────────────────────── 종목·값 ─────────────────────────
+
+/// 미국주식 거래소 (나스닥 → 뉴욕 → 아멕스 순서로 찾는다)
+pub const US_EXCHANGES: [&str; 3] = ["ND", "NY", "NA"];
+
+/// 국내 종목코드 (6자리, 뒤에 _NX/_AL)
+pub fn is_kr_code(code: &str) -> bool {
+    let (base, suffix) = code.split_once('_').map_or((code, ""), |(b, x)| (b, x));
+    base.len() == 6
+        && base.bytes().next().is_some_and(|b| b.is_ascii_digit())
+        && base.bytes().all(|b| b.is_ascii_alphanumeric())
+        && ["", "NX", "AL"].contains(&suffix)
+}
+
+/// "NVDA" → (None, "NVDA"), "NY:IBM" → (Some("NY"), "IBM")
+pub fn split_us(arg: &str) -> Option<(Option<&str>, &str)> {
+    let (exch, sym) = match arg.split_once(':') {
+        Some((x, s)) if US_EXCHANGES.contains(&x) => (Some(x), s),
+        Some(_) => return None,
+        None => (None, arg),
+    };
+    let ok = !sym.is_empty()
+        && sym.len() <= 12
+        && sym.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+        && sym.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    ok.then_some((exch, sym))
+}
+
+/// `usa20101` 응답에 종목이 들어 있나 (없는 거래소로 물으면 빈 값이 온다)
+pub fn us_snapshot_found(v: &Value) -> bool {
+    let has = |k: &str| v[k].as_str().is_some_and(|s| !s.trim().is_empty());
+    has("stk_nm") || v["cur_prc"].as_str().and_then(num).is_some_and(|p| p != 0.0)
+}
+
+/// 1903: 종목 정보 없음 (그 거래소에 없는 종목)
+pub fn is_no_symbol(msg: &str) -> bool {
+    msg.contains("1903")
+}
+
+/// 키움 숫자 문자열 ("+70000", "-1,234", "+187.25", " 0") → 부호 있는 수
+pub fn num(s: &str) -> Option<f64> {
+    let s: String = s.trim().chars().filter(|c| *c != ',').collect();
+    s.strip_prefix('+').unwrap_or(&s).parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
 // ───────────────────────── 토큰 ─────────────────────────
 
 #[derive(Clone, PartialEq)]
@@ -248,8 +321,25 @@ fn parse_token_response(v: &Value, now: u64) -> Result<Token> {
     Ok(Token { token: token.to_string(), expires_at })
 }
 
+/// 서버가 받아서 거절한 요청 (`return_code`가 0이 아님). 응답을 못 받은 오류와 구별해야 하는
+/// 주문에서 `downcast_ref`로 확인한다
+#[derive(Debug)]
+pub struct Rejected {
+    pub api_id: String,
+    pub code: i64,
+    pub msg: String,
+}
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "키움 {} 실패 ({}): {}", self.api_id, self.code, self.msg)
+    }
+}
+
+impl std::error::Error for Rejected {}
+
 /// 8030: 키의 투자구분(실전/모의)과 접속한 서버가 다름
-fn is_wrong_server(msg: &str) -> bool {
+pub fn is_wrong_server(msg: &str) -> bool {
     msg.contains("8030")
 }
 
@@ -259,14 +349,21 @@ fn is_wrong_server(msg: &str) -> bool {
 #[derive(Clone)]
 pub struct TokenManager {
     cfg: Config,
+    base: String,
     http: reqwest::Client,
     cur: Arc<Mutex<Option<Token>>>,
 }
 
 impl TokenManager {
     pub fn new(cfg: Config) -> Self {
+        let base = cfg.rest_base();
+        Self::with_base(cfg, base)
+    }
+
+    /// REST 주소를 직접 정한다 (테스트용 가짜 서버)
+    pub fn with_base(cfg: Config, base: &str) -> Self {
         let http = reqwest::Client::builder().timeout(Duration::from_secs(15)).build().unwrap_or_default();
-        Self { cfg, http, cur: Arc::new(Mutex::new(None)) }
+        Self { cfg, base: base.to_string(), http, cur: Arc::new(Mutex::new(None)) }
     }
 
     /// 토큰을 하나 받아 키를 확인하고 시작한다. `KIWOOM_MOCK`을 정하지 않았으면(`detect_server`)
@@ -316,7 +413,7 @@ impl TokenManager {
     async fn issue(&self) -> Result<Token> {
         let resp = self
             .http
-            .post(format!("{}/oauth2/token", self.cfg.rest_base()))
+            .post(format!("{}/oauth2/token", self.base))
             .header("Content-Type", "application/json;charset=UTF-8")
             .json(&json!({
                 "grant_type": "client_credentials",
@@ -354,7 +451,7 @@ impl TokenManager {
             let t = self.get().await?;
             let mut req = self
                 .http
-                .post(format!("{}{path}", self.cfg.rest_base()))
+                .post(format!("{}{path}", self.base))
                 .header("Content-Type", "application/json;charset=UTF-8")
                 .header("authorization", format!("Bearer {}", t.token))
                 .header("api-id", api_id);
@@ -374,11 +471,12 @@ impl TokenManager {
                 self.invalidate(&t.token).await;
                 continue;
             }
-            if !status.is_success() || v.is_null() {
-                bail!("키움 {api_id} 실패: {status} {text}");
+            // 5xx는 처리 도중 오류일 수 있어 '거절'로 보지 않는다
+            if rc != 0 && !status.is_server_error() {
+                return Err(Rejected { api_id: api_id.into(), code: rc, msg: return_msg(&v).into() }.into());
             }
-            if rc != 0 {
-                bail!("키움 {api_id} 실패 ({rc}): {}", return_msg(&v));
+            if !status.is_success() || v.is_null() || rc != 0 {
+                bail!("키움 {api_id} 실패: {status} {text}");
             }
             return Ok((v, next_key));
         }
@@ -390,7 +488,7 @@ impl TokenManager {
         let Some(t) = self.cur.lock().await.take() else { return Ok(()) };
         let resp = self
             .http
-            .post(format!("{}/oauth2/revoke", self.cfg.rest_base()))
+            .post(format!("{}/oauth2/revoke", self.base))
             .header("Content-Type", "application/json;charset=UTF-8")
             .json(&json!({"appkey": self.cfg.app_key, "secretkey": self.cfg.secret_key, "token": t.token}))
             .send()
@@ -820,6 +918,24 @@ mod tests {
         let v = json!({"return_code": 2, "return_msg": "입력 값 오류입니다[8030:투자구분(실전/모의)이 달라서 Appkey를 사용할수가 없습니다]"});
         let e = format!("{:#}", parse_token_response(&v, 0).unwrap_err());
         assert!(is_wrong_server(&e) && e.contains("KIWOOM_MOCK=1"), "{e}");
+    }
+
+    #[test]
+    fn real_config_never_uses_mock_server() {
+        let cfg = |vars: &[(&str, &str)]| {
+            Config::real_from(|n| vars.iter().find(|(k, _)| *k == n).map(|(_, v)| v.to_string()))
+        };
+        let base = [("KIWOOM_APP_KEY", "a"), ("KIWOOM_SECRET_KEY", "s"), ("KIWOOM_MOCK", "1")];
+        let c = cfg(&base).unwrap();
+        assert_eq!((c.app_key.as_str(), c.rest_base(), c.detect_server), ("a", REST_BASE, false));
+        // 실전 키가 따로 있으면 그쪽 먼저
+        let both = [&base[..], &[("KIWOOM_REAL_APP_KEY", " ra "), ("KIWOOM_REAL_SECRET_KEY", "rs")]].concat();
+        let c = cfg(&both).unwrap();
+        assert_eq!((c.app_key.as_str(), c.secret_key.as_str()), ("ra", "rs"));
+        // 한쪽만 있으면 모의 키와 섞지 않고 오류
+        let half = [&base[..], &[("KIWOOM_REAL_APP_KEY", "ra")]].concat();
+        assert!(cfg(&half).unwrap_err().to_string().contains("KIWOOM_REAL_SECRET_KEY"));
+        assert!(cfg(&[]).is_err());
     }
 
     #[test]
