@@ -45,7 +45,7 @@ mod prob_toss;
 mod quotes;
 mod rank;
 mod rsi;
-mod sd;
+mod sd_toss;
 mod sml;
 mod valuation;
 mod watch;
@@ -432,15 +432,15 @@ async fn main() -> Result<()> {
         };
     }
 
-    if args.first().is_some_and(|a| sd::is_cmd(a)) {
-        let Some(opts) = sd::parse_args(&args)? else {
-            println!("{}", sd::USAGE);
+    if args.first().is_some_and(|a| toss_ticker::sd::is_cmd(a)) {
+        let Some(opts) = sd_toss::parse_args(&args)? else {
+            println!("{}", sd_toss::usage());
             return Ok(());
         };
         let (client_id, client_secret) = load_credentials()?;
         let auth = TokenCache::new(client_id, client_secret);
         return tokio::select! {
-            r = sd::run(opts, auth) => r,
+            r = sd_toss::run(opts, auth) => r,
             _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
         };
     }

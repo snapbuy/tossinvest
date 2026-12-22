@@ -5,8 +5,11 @@
 //! - [`ws`]: 웹소켓 구독 선언·에러 프레임 분류
 //! - [`live`]: 실시간 연결 관리 (재연결·PING·무응답 감지, 모든 실시간 화면 공용)
 //! - [`kiwoom`]: 키움증권 REST 토큰 관리·실시간 웹소켓 클라이언트
+//! - [`kiwoom_rest`]: 키움 REST 일봉·현재가 조회 (kiwoom-ticker·kiwoom-order 공용)
+//! - [`price`]: 호가 단위, 익절 가격 올림
 //! - [`prob`]: 지금 사면 N거래일 안에 +목표% 수익 낼 확률 (toss-ticker·kiwoom-ticker 공용)
-//! - [`sigma`]: 일간 수익률 표준편차(σ) (toss-ticker sd·toss-order σ 익절 공용)
+//! - [`sd`]: σ·익절 목표 표의 옵션과 출력 (toss-ticker sd·kiwoom-ticker sd 공용)
+//! - [`sigma`]: 일간 수익률 표준편차(σ)와 σ 익절 (sd 표, toss-order·kiwoom-order σ 익절 공용)
 //! - [`symbol`]: 종목코드 정규화·숫자 표기
 //!
 //! 자주 쓰는 항목은 루트에서 다시 내보내므로 `toss_ticker::api_get`처럼 바로 쓸 수 있다.
@@ -17,8 +20,11 @@ pub mod candles;
 pub mod http;
 pub mod hub;
 pub mod kiwoom;
+pub mod kiwoom_rest;
 pub mod live;
+pub mod price;
 pub mod prob;
+pub mod sd;
 pub mod sigma;
 pub mod strategy;
 pub mod symbol;
