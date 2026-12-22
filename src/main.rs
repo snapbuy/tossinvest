@@ -406,7 +406,7 @@ async fn main() -> Result<()> {
         };
     }
 
-    if args.first().and_then(|a| rsi::period_of(a)).is_some() {
+    if args.first().is_some_and(|a| rsi::is_cmd(a)) {
         let Some(opts) = rsi::parse_args(&args)? else {
             println!("{}", rsi::USAGE);
             return Ok(());
@@ -498,7 +498,7 @@ async fn main() -> Result<()> {
     let mut codes: Vec<String> = Vec::new();
     for c in args.iter().flat_map(|a| watch::split_codes(a)) {
         if !watch::valid_code(&c) || c.starts_with('-') {
-            bail!("알 수 없는 종목코드·옵션: {c}\n\n사용법: toss-ticker [종목...]  (chart, histo, prob, rsiN, ma, per, eps, sml, alpha, watch, --rank 는 각 --help 참고)");
+            bail!("알 수 없는 종목코드·옵션: {c}\n\n사용법: toss-ticker [종목...]  (chart, histo, prob, rsi, ma, per, eps, sml, alpha, watch, --rank 는 각 --help 참고)");
         }
         if !codes.contains(&c) {
             codes.push(c);
