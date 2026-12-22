@@ -72,7 +72,7 @@ pub fn usage(cmd: &str, notes: &Notes) -> String {
     --market-kr CODE   국내 시장 대용 종목 (기본 069500 KODEX 200)
     --market-us CODE   해외 시장 대용 종목 (기본 SPY)
     -H, --height N     그래프 높이(줄) (기본: 터미널 높이에 맞춤)
-    -t, --trail N      종목마다 과거 위치 N개를 이은 노란 실선 궤적으로 표시 (기본 4, 0이면 끔, 최대 12)
+    -t, --trail N      종목마다 과거 위치 N개를 흐린 화살표 궤적으로 표시 (기본 4, 0이면 끔, 최대 12)
     --trail-step D     궤적 간격(거래일, 기본 20 ≈ 한 달)
     --no-trail         궤적 끄기
     --once             한 번만 그리고 끝냄 (기본은 실시간 갱신)
@@ -84,11 +84,11 @@ pub fn usage(cmd: &str, notes: &Notes) -> String {
           파이프로 출력하거나 --once면 한 번만 그림.
 
   궤적: 같은 길이(-n)의 분석 기간을 D거래일씩 과거로 옮겨 가며 β와 알파를 다시 계산하고,
-        그 위치들을 노란 실선으로 이어 지금 위치를 가리키는 화살표로 그립니다.
+        그 위치들을 흐린 점선으로 이어 지금 위치를 가리키는 화살표로 그립니다.
         점의 높이는 '지금 SML + 그때의 알파'라서, 선에서 멀어지는지 다가오는지(알파 변화)와
         좌우 이동(β 변화)이 보입니다. 실시간 모드에선 화살표 끝(지금 위치)이 체결마다 움직입니다.
 
-  강조: 실시간 화면에서 종목 앞 기호(1~9, A~Z — 소문자로 눌러도 됨)를 누르면 그 종목의 궤적을 굵은 노란색으로,
+  강조: 실시간 화면에서 종목 앞 기호(1~9, A~Z — 소문자로 눌러도 됨)를 누르면 그 종목의 궤적을 굵은 노란 실선으로,
         기호 둘레에 둥근 테두리(원)를 그립니다 (기호 글자 크기는 그대로). 같은 키를 다시 누르거나 Esc를 누르면 해제.
         국내·해외를 함께 그리면 두 시장에서 같은 기호의 종목이 함께 강조됩니다.
 
@@ -1150,21 +1150,17 @@ mod tests {
     }
 
     #[test]
-    fn draws_solid_yellow_trail_with_dim_arrow_into_point() {
+    fn draws_dim_trail_with_arrow_into_point() {
         let mut p = pt("NVDA", 1.9, 0.55, 0.14, 250);
         p.trail = vec![(1.0, -0.10), (1.3, 0.0), (1.6, 0.15)];
         let s = sml_with(vec![p]);
         let out = render(&s, 80, 16, false);
-        assert!(!out.contains('∘') && !out.contains('⋅'), "{out}");
-        assert!(out.contains('╯') && out.contains('╭') && out.contains('↗'), "{out}");
-        let graph = render_parts(&s, 80, 16, true, None).0;
-        let graph = graph.split("β (베타)").next().unwrap(); // 범례 제외
-        assert!(graph.contains("\x1b[33m╯") && graph.contains("\x1b[33m─"), "실선은 노랑");
-        assert!(graph.contains("\x1b[2m↗"), "화살표는 흐린 그대로");
+        assert!(out.contains('∘') && out.contains('⋅'));
+        assert!(out.contains('↗'), "{out}");
         assert!(out.contains("궤적 (과거 위치 → 지금)"));
         // 궤적이 없으면 범례도 없음
         let out = render(&sml_with(vec![pt("NVDA", 1.9, 0.55, 0.14, 250)]), 80, 16, false);
-        assert!(!out.contains('╯') && !out.contains("궤적"));
+        assert!(!out.contains('∘') && !out.contains("궤적"));
     }
 
     #[test]
@@ -1200,9 +1196,10 @@ mod tests {
         assert!(rows[r - 1].contains("╭───╮"), "{plain}");
         assert!(rows[r].contains('1') && rows[r].matches('│').count() >= 2, "{plain}");
         assert!(rows[r + 1].contains("╭─╯──╯"), "{plain}"); // 궤적이 들어오는 모서리는 궤적이 보임
-        assert!(graph.contains("\x1b[1;33m↗"));
-        let lines = graph.split("β (베타)").next().unwrap();
-        assert!(lines.contains("\x1b[33m╮") || lines.contains("\x1b[33m│"), "다른 종목 궤적은 보통 노랑");
+        let lines = graph.split("β (베타)").next().unwrap(); // 범례 제외
+        assert!(lines.contains("\x1b[1;33m╯") && lines.contains("\x1b[1;33m↗"), "선택한 궤적은 굵은 노란 실선");
+        assert!(!lines.contains("\x1b[1;33m∘") && !lines.contains("\x1b[1;33m⋅"));
+        assert!(lines.contains("\x1b[2m∘") && lines.contains("\x1b[2m⋅"), "다른 종목 궤적은 흐린 점선 그대로");
         assert!(table
             .lines()
             .any(|l| l.contains("NVDA") && (l.starts_with("\x1b[1;31m1") || l.starts_with("\x1b[1;34m1"))));
