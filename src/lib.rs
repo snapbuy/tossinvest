@@ -6,6 +6,7 @@
 //! - [`live`]: 실시간 연결 관리 (재연결·PING·무응답 감지, 모든 실시간 화면 공용)
 //! - [`kiwoom`]: 키움증권 REST 토큰 관리·실시간 웹소켓 클라이언트
 //! - [`kiwoom_rest`]: 키움 REST 일봉·현재가 조회 (kiwoom-ticker·kiwoom-order 공용)
+//! - [`ma`]: 이동평균 표의 옵션·계산·출력 (toss-ticker ma·kiwoom-ticker ma 공용)
 //! - [`price`]: 호가 단위, 익절 가격 올림
 //! - [`prob`]: 지금 사면 N거래일 안에 +목표% 수익 낼 확률 (toss-ticker·kiwoom-ticker 공용)
 //! - [`sd`]: σ·익절 목표 표의 옵션과 출력 (toss-ticker sd·kiwoom-ticker sd 공용)
@@ -22,6 +23,7 @@ pub mod hub;
 pub mod kiwoom;
 pub mod kiwoom_rest;
 pub mod live;
+pub mod ma;
 pub mod price;
 pub mod prob;
 pub mod sd;

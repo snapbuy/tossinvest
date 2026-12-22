@@ -40,7 +40,7 @@
 mod chart;
 mod fundamentals;
 mod histo;
-mod ma;
+mod ma_toss;
 mod prob_toss;
 mod quotes;
 mod rank;
@@ -419,15 +419,15 @@ async fn main() -> Result<()> {
         };
     }
 
-    if args.first().is_some_and(|a| ma::is_cmd(a)) {
-        let Some(opts) = ma::parse_args(&args)? else {
-            println!("{}", ma::USAGE);
+    if args.first().is_some_and(|a| toss_ticker::ma::is_cmd(a)) {
+        let Some(opts) = ma_toss::parse_args(&args)? else {
+            println!("{}", ma_toss::usage());
             return Ok(());
         };
         let (client_id, client_secret) = load_credentials()?;
         let auth = TokenCache::new(client_id, client_secret);
         return tokio::select! {
-            r = ma::run(opts, auth) => r,
+            r = ma_toss::run(opts, auth) => r,
             _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
         };
     }

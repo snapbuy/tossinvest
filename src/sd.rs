@@ -153,7 +153,7 @@ impl Line {
 }
 
 /// 폭을 넘는 이름은 줄임표로 자름
-fn short(s: &str, w: usize) -> String {
+pub(crate) fn short(s: &str, w: usize) -> String {
     if vis_w(s) <= w {
         s.to_string()
     } else {

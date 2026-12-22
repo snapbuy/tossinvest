@@ -1,6 +1,6 @@
 //! 키움 REST 조회 공용 코드: 일봉(연속조회), 종목 확인·현재가, 호출 한도 재시도
 //!
-//! `kiwoom-ticker`(prob·sd)와 `kiwoom-order`가 함께 쓴다. 조회 전용이라 한도에 걸리면 다시 보내도 된다
+//! `kiwoom-ticker`(prob·sd·ma)와 `kiwoom-order`가 함께 쓴다. 조회 전용이라 한도에 걸리면 다시 보내도 된다
 //! (주문은 `kiwoom-order`가 따로 한 번만 보낸다).
 
 use std::time::Duration;
@@ -83,16 +83,20 @@ fn completed(mut cs: Vec<Candle>, kr: bool, now: i64) -> Vec<Candle> {
     cs
 }
 
+/// 최근 count개 일봉 (오래된 봉이 먼저, 장중이면 오늘 봉 포함). 미국은 `quote`가 찾은 거래소를 쓴다
+pub async fn daily(t: &TokenManager, symbol: &str, q: &Quote, count: usize) -> Result<Vec<Candle>> {
+    tokio::time::sleep(REST_GAP).await;
+    match &q.us {
+        None => kr_daily(t, symbol, count).await,
+        Some((x, sym)) => us_daily(t, x, sym, count).await,
+    }
+}
+
 /// σ 계산용: 끝난 일봉만 최근 count개 (오래된 봉이 먼저). 미국은 `quote`가 찾은 거래소를 쓴다
 pub async fn completed_daily(t: &TokenManager, symbol: &str, q: &Quote, count: usize) -> Result<Vec<Candle>> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-    tokio::time::sleep(REST_GAP).await;
     // 오늘 봉이 섞여 있으면 하나 빠지므로 하나 더 받는다
-    let cs = match &q.us {
-        None => kr_daily(t, symbol, count + 1).await?,
-        Some((x, sym)) => us_daily(t, x, sym, count + 1).await?,
-    };
-    let cs = completed(cs, q.us.is_none(), now);
+    let cs = completed(daily(t, symbol, q, count + 1).await?, q.us.is_none(), now);
     Ok(cs[cs.len().saturating_sub(count)..].to_vec())
 }
 
