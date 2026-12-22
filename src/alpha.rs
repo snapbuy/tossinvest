@@ -8,8 +8,10 @@ use std::{collections::HashMap, io::IsTerminal, time::Duration};
 use anyhow::Result;
 use toss_ticker::{is_kr, ma::sma, TokenCache};
 
-use super::render::{padl, padr, pctf};
-use super::{build, load_all, parse_args, pick_symbols, Group, Opts, Sml, Spec, MAX_DAYS, MIN_DAYS};
+use toss_ticker::sml::render::{padl, padr, pctf};
+use toss_ticker::sml::{build, pick_symbols, specs, Group, Opts, Sml, MAX_DAYS, MIN_DAYS};
+
+use crate::sml_toss::{load_all, parse_args};
 use crate::{chart::fmt_price, watch};
 
 /// 표에 함께 보이는 이동평균 기간
@@ -98,15 +100,9 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
     let http = reqwest::Client::builder().timeout(Duration::from_secs(15)).build()?;
     let tty = std::io::stdout().is_terminal();
     let color = tty && std::env::var_os("NO_COLOR").is_none();
-    let specs: Vec<Spec> = [
-        ("국내", o.market_kr.clone(), o.rf_kr, symbols.iter().filter(|c| is_kr(c)).cloned().collect::<Vec<_>>()),
-        ("해외", o.market_us.clone(), o.rf_us, symbols.iter().filter(|c| !is_kr(c)).cloned().collect()),
-    ]
-    .into_iter()
-    .filter(|g| !g.3.is_empty())
-    .collect();
+    let specs = specs(&o, &symbols);
     let mut all = symbols.clone();
-    all.extend(specs.iter().map(|g| g.1.clone()));
+    all.extend(specs.iter().map(|g| g.mcode.clone()));
     let names = toss_ticker::fetch_names(&http, &mut auth, &all).await;
     let groups: Vec<Group> = load_all(&http, &mut auth, &specs, o.window(), tty).await?;
     let out: Vec<String> = groups.iter().map(|g| render(&build(g, &names, o.rm), &ma_of(g), color)).collect();
@@ -206,7 +202,7 @@ pub fn render(s: &Sml, ma: &HashMap<String, f64>, color: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sml::Point;
+    use toss_ticker::sml::Point;
 
     fn pt(code: &str, beta: f64, ret: f64) -> Point {
         Point {

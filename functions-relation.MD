@@ -18,7 +18,7 @@ flowchart TD
         D -->|chart| CR[chart::parse_args → chart::run]
         D -->|histo| HR[histo::parse_args → histo::run]
         D -->|prob| PR[prob_toss::parse_args → prob_toss::run]
-        D -->|sml| SR[sml::parse_args → sml::run]
+        D -->|sml| SR[sml_toss::parse_args → sml_toss::run]
         D -->|sd| SDV[sd_toss::parse_args → sd_toss::run]
         D -->|watch| WR[watch::split_market → parse_args]
         WR --> WL[watch::run_local]
@@ -55,12 +55,13 @@ flowchart TD
         B --> RESP
         RESP --> OUT[stdout writer]
     end
-    subgraph Kiwoom[ kiwoom-ticker · src/bin/kiwoom-ticker.rs ]
+    subgraph Kiwoom[ kiwoom-ticker · src/bin/kiwoom-ticker/main.rs ]
         KM[main] --> KD{명령}
         KD -->|호가 시세| KR[run]
         KD -->|prob| KP[parse_prob_args → run_prob]
         KD -->|sd| KSD[parse_sd_args → run_sd]
         KD -->|ma| KMA[parse_ma_args → run_ma]
+        KD -->|sml| KSM[sml::parse_args → sml::run: load → toss_ticker::sml::screen, 0B·FE·0J 실시간]
     end
     subgraph KiwoomOrder[ kiwoom-order · src/bin/kiwoom-order/ ]
         KOM[main] --> KOP[parse] --> KOL[login: 실전 서버 토큰] --> KOD{명령}
@@ -103,7 +104,7 @@ flowchart LR
 | 차트 | `main → chart::parse_args → chart::run → fetch / fetch_name` | 초기 일봉·분봉을 불러오고, 실시간 모드에서는 웹소켓 체결을 `apply_trade`로 봉에 반영한다. REST 재동기화와 `render`로 화면을 갱신한다. |
 | 수익률 히스토그램 | `main → histo::parse_args → histo::run → candles::fetch_daily` | `daily_returns → render`가 수익률 표본을 요약해 표시한다. |
 | 목표 수익 확률 | `main → prob_toss::parse_args → prob_toss::run → candles::fetch_daily` | `prob` 모듈의 통계·표시 함수로 계산한다. 실시간 모드에서는 `connect_ws → apply_trade → screen`을 사용한다. |
-| 증권시장선 | `main → sml::parse_args → sml::run` | `pick_symbols → fetch_names → load_all → load_group → fetch_all`로 종목·시장 자료를 준비하고 `build / build_at → render`한다. 실시간 체결은 `parse_trade`와 `apply_live`를 거쳐 화면을 갱신한다. |
+| 증권시장선 | `main → sml_toss::parse_args → sml_toss::run` | `pick_symbols → fetch_names → load_all → load_group → fetch_all`로 종목·시장 자료를 준비하고 `build / build_at → render`한다. 실시간 체결은 `parse_trade`와 `apply_live`를 거쳐 화면을 갱신한다. |
 | 관심종목 | `main → split_market → parse_args → run_local` | 목록 편집·조회는 로컬 경로에서 완료할 수 있다. 화면 조회는 `watch::run → Fetcher::rows`로 자료를 모으고 `build_row → sort_rows → render_table`한다. 실시간 체결은 `apply_trade`, REST 보충은 `merge_rest`가 반영한다. |
 
 ## toss-order 주문 흐름
@@ -174,5 +175,5 @@ flowchart LR
 ## 범위와 읽는 법
 
 - 화살표는 직접 호출뿐 아니라 호출 결과를 이어받아 수행하는 주요 단계를 나타낸다. Rust 트레이트 구현, 라이브러리 내부 호출, 테스트 전용 헬퍼는 생략했다.
-- 파일 기준으로 주요 실행 진입점은 `src/main.rs`, `src/bin/toss-order/main.rs`, `src/bin/toss-mcp.rs`, `src/bin/kiwoom-ticker.rs`, `src/bin/kiwoom-order/main.rs`다.
+- 파일 기준으로 주요 실행 진입점은 `src/main.rs`, `src/bin/toss-order/main.rs`, `src/bin/toss-mcp.rs`, `src/bin/kiwoom-ticker/main.rs`, `src/bin/kiwoom-order/main.rs`다.
 - 호출 흐름은 저장소 내 정적 소스 기준이다. 런타임 조건(터미널 여부, 인증 상태, 웹소켓 연결 상태)에 따라 표시된 경로 중 일부만 실행된다.
