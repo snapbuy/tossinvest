@@ -82,6 +82,23 @@ pub async fn us_open(t: &TokenManager) -> Result<Value> {
     query(t, "ust21050", US_ACNT, body, "result_list").await
 }
 
+/// 국내 당일 실현손익 합계 (수수료·세금 뺀 값)
+pub async fn kr_realized(t: &TokenManager) -> Result<Value> {
+    let today = kiwoom::kst_ymd(0);
+    query(t, "ka10074", KR_ACNT, json!({"strt_dt": today, "end_dt": today}), "dt_rlzt_pl").await
+}
+
+/// 국내 당일 실현손익 매도 체결별 (전 종목)
+pub async fn kr_realized_rows(t: &TokenManager) -> Result<Value> {
+    query(t, "ka10072", KR_ACNT, json!({"stk_cd": "", "strt_dt": kiwoom::kst_ymd(0)}), "dt_stk_div_rlzt_pl").await
+}
+
+/// 미국 당일 실현손익 (달러, 합계와 체결별)
+pub async fn us_realized(t: &TokenManager) -> Result<Value> {
+    let body = json!({"stex_tp": "", "stk_cd": "", "fc_krw_tp": "0"});
+    query(t, "ust21630", US_ACNT, body, "result_list").await
+}
+
 /// 키움 숫자 문자열 ("-00000000196888", "+74100", "1,507.70") → 수. 비었거나 숫자가 아니면 None
 pub fn num(v: &Value) -> Option<f64> {
     kiwoom::num(v.as_str()?)

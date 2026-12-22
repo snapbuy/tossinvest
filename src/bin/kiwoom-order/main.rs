@@ -1,6 +1,6 @@
 //! 키움증권 실계좌 조회·주문 CLI (터미널 전용)
 //!
-//!   kiwoom-order status                                 예수금, 보유종목·평가손익, 미체결 (국내 + 미국)
+//!   kiwoom-order status                                 예수금, 보유종목·평가손익, 당일 실현손익, 미체결 (국내 + 미국)
 //!   kiwoom-order buy  <종목> <수량> [-p 가격]            매수 (가격 있으면 지정가, 없으면 시장가)
 //!   kiwoom-order sell <종목> <수량|all> [-p 가격]        매도 (all은 매도가능수량 전부)
 //!   kiwoom-order cancel <주문번호> [종목]                미체결 잔량 전부 취소
@@ -27,7 +27,7 @@ const HELP: &str = "\
 키움증권 실계좌 조회·주문
 
 사용법:
-  kiwoom-order status                              예수금, 보유종목·평가손익, 미체결 주문 (국내 + 미국)
+  kiwoom-order status                              예수금, 보유종목·평가손익, 당일 실현손익, 미체결 주문 (국내 + 미국)
   kiwoom-order buy  <종목> <수량> [-p 가격]         매수 (-p 없으면 시장가)
   kiwoom-order sell <종목> <수량|all> [-p 가격]     매도 (all은 매도가능수량 전부)
   kiwoom-order cancel <주문번호> [종목]             미체결 잔량 전부 취소 (번호는 status로 확인)
