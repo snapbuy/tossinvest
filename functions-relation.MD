@@ -19,7 +19,7 @@ flowchart TD
         D -->|histo| HR[histo::parse_args → histo::run]
         D -->|prob| PR[prob_toss::parse_args → prob_toss::run]
         D -->|sml| SR[sml::parse_args → sml::run]
-        D -->|sd| SDV[sd::parse_args → sd::run]
+        D -->|sd| SDV[sd_toss::parse_args → sd_toss::run]
         D -->|watch| WR[watch::split_market → parse_args]
         WR --> WL[watch::run_local]
         WL -->|원격 조회 필요| W[watch::run]
@@ -59,11 +59,13 @@ flowchart TD
         KM[main] --> KD{명령}
         KD -->|호가 시세| KR[run]
         KD -->|prob| KP[parse_prob_args → run_prob]
+        KD -->|sd| KSD[parse_sd_args → run_sd]
     end
     subgraph KiwoomOrder[ kiwoom-order · src/bin/kiwoom-order/ ]
         KOM[main] --> KOP[parse] --> KOL[login: 실전 서버 토큰] --> KOD{명령}
         KOD -->|status| KOS[status::status: fetch → render]
         KOD -->|buy / sell| KOO[order::order: quote → 확인 y → send]
+        KOD -->|sdma| KOM2[sdma::sdma: σ 계산 → 확인 y → 매수 send → 체결 대기 → 매도 send]
         KOD -->|cancel| KOC[order::cancel: 미체결 찾기 → 확인 y → send]
     end
 ```

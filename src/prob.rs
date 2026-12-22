@@ -304,10 +304,18 @@ fn us_eastern_offset(now: i64) -> i64 {
     }
 }
 
+/// 그 시장 현지 시각의 UTC 오프셋(초): 국내 KST, 미국 동부시간 (서머타임 반영)
+pub fn market_offset(kr: bool, now: i64) -> i64 {
+    if kr {
+        9 * 3600
+    } else {
+        us_eastern_offset(now)
+    }
+}
+
 /// 그 시장 현지 시각 "HH:MM:SS" (국내 KST, 미국 동부시간 서머타임 반영)
 pub fn market_hms(kr: bool, now: i64) -> String {
-    let off = if kr { 9 * 3600 } else { us_eastern_offset(now) };
-    let t = (now + off).rem_euclid(86_400);
+    let t = (now + market_offset(kr, now)).rem_euclid(86_400);
     format!("{:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)
 }
 

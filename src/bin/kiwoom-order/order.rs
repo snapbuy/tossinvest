@@ -11,11 +11,10 @@ use std::io::{IsTerminal, Write};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use toss_ticker::book_box::fmt_qty;
-use toss_ticker::kiwoom::{
-    is_kr_code, is_no_symbol, split_us, us_snapshot_found, Rejected, TokenManager, US_EXCHANGES,
-};
+use toss_ticker::kiwoom::{is_kr_code, split_us, Rejected, TokenManager};
+use toss_ticker::kiwoom_rest::quote;
 
-use crate::api::{kr_cash, kr_code, kr_holdings, kr_open, money, num, query, text, us_cash, us_holdings, us_open};
+use crate::api::{kr_cash, kr_code, kr_holdings, kr_open, money, num, text, us_cash, us_holdings, us_open};
 
 const KR_ORDR: &str = "/api/dostk/ordr";
 const US_ORDR: &str = "/api/us/ordr";
@@ -73,12 +72,21 @@ pub struct CancelReq {
 
 // ───────────────────────── 인자 ─────────────────────────
 
-fn check_symbol(s: &str) -> Result<String> {
+pub fn check_symbol(s: &str) -> Result<String> {
     let s = s.trim().to_uppercase();
     if s.contains('_') || (!is_kr_code(&s) && split_us(&s).is_none()) {
         bail!("종목은 국내 6자리 코드(005930) 또는 미국 티커(NVDA, NY:IBM)입니다: {s}");
     }
     Ok(s)
+}
+
+/// `--exchange` 값 (없으면 KRX)
+pub fn check_exchange(x: Option<String>, kr: bool) -> Result<String> {
+    match x {
+        Some(_) if !kr => bail!("--exchange는 국내 주식 전용입니다 (미국은 NY:IBM처럼 종목 앞에 붙이세요)"),
+        Some(x) if !["KRX", "NXT", "SOR"].contains(&x.as_str()) => bail!("--exchange는 KRX, NXT, SOR 중 하나: {x}"),
+        x => Ok(x.unwrap_or_else(|| "KRX".into())),
+    }
 }
 
 fn check_price(p: &str, kr: bool) -> Result<String> {
@@ -127,12 +135,8 @@ pub fn parse(side: Side, args: &[String]) -> Result<Req> {
         },
     };
     let price = price.map(|p| check_price(&p, kr)).transpose()?;
-    match &exchange {
-        Some(_) if !kr => bail!("--exchange는 국내 주식 전용입니다 (미국은 NY:IBM처럼 종목 앞에 붙이세요)"),
-        Some(x) if !["KRX", "NXT", "SOR"].contains(&x.as_str()) => bail!("--exchange는 KRX, NXT, SOR 중 하나: {x}"),
-        _ => {}
-    }
-    Ok(Req { side, symbol, qty, price, exchange: exchange.unwrap_or_else(|| "KRX".into()), dry_run })
+    let exchange = check_exchange(exchange, kr)?;
+    Ok(Req { side, symbol, qty, price, exchange, dry_run })
 }
 
 pub fn parse_cancel(args: &[String]) -> Result<CancelReq> {
@@ -159,14 +163,14 @@ pub fn parse_cancel(args: &[String]) -> Result<CancelReq> {
 
 /// 보낼 주문 요청 하나
 #[derive(Debug, Clone, PartialEq)]
-struct Call {
+pub struct Call {
     api_id: &'static str,
     path: &'static str,
     body: Value,
 }
 
 /// `us`는 (거래소, 티커)
-fn order_call(r: &Req, us: Option<(&str, &str)>, qty: u64) -> Call {
+pub fn order_call(r: &Req, us: Option<(&str, &str)>, qty: u64) -> Call {
     let price = r.price.as_deref().unwrap_or("");
     let market = r.price.is_none();
     match us {
@@ -219,7 +223,7 @@ fn us_cancel_call(o: &Value, exchange: &str) -> Call {
 
 /// 주문을 한 번 보내고 새 주문번호를 돌려준다. 다시 보내지 않는다
 /// (토큰 무효 8005만 예외: 인증에서 막혀 주문이 처리되지 않은 경우라 [`TokenManager`]가 한 번 더 보냄)
-async fn send(t: &TokenManager, call: &Call) -> Result<String> {
+pub async fn send(t: &TokenManager, call: &Call) -> Result<String> {
     // 토큰 갱신이 필요하면 먼저. 여기서 실패하면 주문은 나가지 않은 것
     t.get().await.context("주문을 보내지 않았습니다")?;
     let unknown = "주문 결과를 확인하지 못했습니다. 접수됐을 수 있으니 다시 보내기 전에 `kiwoom-order status`와 \
@@ -244,7 +248,7 @@ pub fn require_terminal() -> Result<()> {
     Ok(())
 }
 
-fn confirm(prompt: &str) -> Result<bool> {
+pub fn confirm(prompt: &str) -> Result<bool> {
     require_terminal()?;
     print!("\n{prompt} [y/N] ");
     std::io::stdout().flush()?;
@@ -253,7 +257,7 @@ fn confirm(prompt: &str) -> Result<bool> {
     Ok(matches!(line.trim().to_lowercase().as_str(), "y" | "yes"))
 }
 
-fn print_dry_run(c: &Call) -> Result<()> {
+pub fn print_dry_run(c: &Call) -> Result<()> {
     println!(
         "\n[dry-run] 전송하지 않음. 보낼 요청:\nPOST {} (api-id {})\n{}",
         c.path,
@@ -264,43 +268,6 @@ fn print_dry_run(c: &Call) -> Result<()> {
 }
 
 // ───────────────────────── 주문 ─────────────────────────
-
-struct Quote {
-    name: String,
-    last: Option<f64>,
-    /// 미국: (거래소, 티커)
-    us: Option<(String, String)>,
-}
-
-/// 종목을 확인하고 이름·현재가를 받는다. 미국은 상장 거래소도 찾는다.
-/// 확실하지 않은 채로 주문하지 않도록, 조회에 실패하면 멈춘다
-async fn quote(t: &TokenManager, symbol: &str) -> Result<Quote> {
-    let last = |v: &Value| num(&v["cur_prc"]).map(f64::abs).filter(|p| *p > 0.0);
-    if is_kr_code(symbol) {
-        let v = query(t, "ka10001", "/api/dostk/stkinfo", json!({"stk_cd": symbol}), "").await?;
-        let name = text(&v, "stk_nm").to_string();
-        if name.is_empty() {
-            bail!("종목을 찾지 못했습니다: {symbol}");
-        }
-        return Ok(Quote { name, last: last(&v), us: None });
-    }
-    let (fixed, sym) = split_us(symbol).ok_or_else(|| anyhow!("종목 형식 오류: {symbol}"))?;
-    for x in fixed.map_or(US_EXCHANGES.to_vec(), |x| vec![x]) {
-        match query(t, "usa20101", "/api/us/mrkcond", json!({"stex_tp": x, "stk_cd": sym}), "").await {
-            Ok(v) if us_snapshot_found(&v) => {
-                return Ok(Quote {
-                    name: text(&v, "stk_nm").to_string(),
-                    last: last(&v),
-                    us: Some((x.to_string(), sym.to_string())),
-                })
-            }
-            Ok(_) => {}
-            Err(e) if is_no_symbol(&format!("{e:#}")) => {}
-            Err(e) => return Err(e.context(format!("{sym} 거래소({x}) 확인 실패"))),
-        }
-    }
-    bail!("미국 종목을 찾지 못했습니다: {symbol}")
-}
 
 /// 매도가능수량. 신용 보유분은 현금 매도 주문으로 팔 수 없어 뺀다. 보유하지 않으면 0
 fn sellable(holdings: &Value, us: bool, symbol: &str) -> f64 {
@@ -425,7 +392,7 @@ fn money_exact(input: Option<&str>, p: f64, usd: bool) -> String {
 
 // ───────────────────────── 취소 ─────────────────────────
 
-fn same_no(a: &str, b: &str) -> bool {
+pub fn same_no(a: &str, b: &str) -> bool {
     a.trim_start_matches('0') == b.trim_start_matches('0')
 }
 

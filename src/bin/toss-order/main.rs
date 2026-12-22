@@ -43,7 +43,6 @@
 //! 코드 구성:
 //!   cli.rs       인자 파싱·입력 검증(숫자, 주문ID, 만료일)·터미널 확인. 네트워크 없음
 //!   api.rs       주문 API 호출(인증·계좌 헤더, 401 재시도, 에러 메시지, 응답 없는 주문 안내)
-//!   price.rs     호가 단위·익절 감시가 계산
 //!   order.rs     일반 주문 본문·확인 화면·전송, 주문 조회·취소
 //!   cond.rs      조건주문(OTO, 보유분 익절) 본문·확인 화면·전송, 조회·취소
 //!   sigma.rs     250일 표준편차(σ) 익절: σ 계산, `sd` 명령
@@ -55,13 +54,12 @@ mod api;
 mod cli;
 mod cond;
 mod order;
-mod price;
 mod sigma;
 mod status;
 mod strategy;
 
 use anyhow::{bail, Result};
-use toss_ticker::load_credentials;
+use toss_ticker::{load_credentials, price};
 
 use crate::{
     api::{client_order_id, Api},

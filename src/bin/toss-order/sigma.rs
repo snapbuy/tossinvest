@@ -10,7 +10,7 @@
 //! σ는 주문을 등록하는 순간 한 번 계산해 고정한다 (이후 변동성이 바뀌어도 감시가는 그대로).
 
 use anyhow::{anyhow, bail, Result};
-use toss_ticker::{candles::Candle, is_kr, normalize_code, prob};
+use toss_ticker::{is_kr, normalize_code};
 
 use std::time::Duration;
 
@@ -22,10 +22,12 @@ use crate::{
     cond::{build_oto, build_take_profit, place_oto, print_cond_dry_run},
     order::{held_quantity, print_dry_run},
     price::{fmt_price, take_profit_price, tick},
-    strategy::date,
 };
 
-pub use toss_ticker::sigma::{MIN_RETURNS, SIGMA_DAYS, SIGMA_DAYS_RANGE};
+pub use toss_ticker::sigma::{
+    all_in_qty, fee_pct, sigma_from_candles, sigma_mult, SigmaTp, MIN_RETURNS, SDMA_BUFFER_PCT, SDMA_FILL_WAIT,
+    SIGMA_DAYS, SIGMA_DAYS_RANGE,
+};
 
 /// σ 산출기간: --days, 없으면 250
 pub fn sigma_days(a: &Args) -> Result<usize> {
@@ -59,81 +61,10 @@ pub enum TpSpec {
 
 /// "3", "3%" → Pct(3). "sigma", "sd", "σ", "1.5sigma", "2sd" → Sigma(k)
 pub fn parse_tp(s: &str) -> Result<TpSpec> {
-    let t = s.trim().to_lowercase();
-    for suffix in ["sigma", "std", "sd", "σ"] {
-        if let Some(k) = t.strip_suffix(suffix) {
-            let k = k.trim().trim_end_matches(['x', '*']);
-            let k: f64 = if k.is_empty() {
-                1.0
-            } else {
-                k.parse().map_err(|_| anyhow!("σ 배수는 숫자여야 합니다 (예: sigma, 1.5sigma): {s}"))?
-            };
-            if !(k > 0.0 && k <= 10.0) {
-                bail!("σ 배수는 0보다 크고 10 이하여야 합니다: {s}");
-            }
-            return Ok(TpSpec::Sigma(k));
-        }
+    if let Some(k) = sigma_mult(s)? {
+        return Ok(TpSpec::Sigma(k));
     }
     Ok(TpSpec::Pct(percent(s)?))
-}
-
-/// 왕복 비용(%) : --fee가 있으면 그 값, 없으면 prob와 같은 기본값 (국내 0.23 = 거래세 0.20 + 수수료, 해외 0.2)
-pub fn fee_pct(fee: Option<&str>, kr: bool) -> Result<f64> {
-    let Some(s) = fee else { return Ok(prob::default_fee(kr)) };
-    let r: f64 = s.trim().trim_end_matches('%').parse().map_err(|_| anyhow!("--fee는 % 숫자 (예: 0.23): {s}"))?;
-    if !(0.0..=5.0).contains(&r) {
-        bail!("--fee는 0~5% 사이로 지정하세요: {s}");
-    }
-    Ok(r)
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct SigmaTp {
-    pub k: f64,
-    /// 일간 수익률 표본 표준편차 (%)
-    pub std: f64,
-    /// 수익률 개수
-    pub n: usize,
-    pub from: String,
-    pub to: String,
-    /// 왕복 비용 (%)
-    pub fee: f64,
-}
-
-impl SigmaTp {
-    /// 기준가 대비 감시가 수익률(%) = (1+비용)(1+kσ) - 1
-    pub fn rate(&self) -> f64 {
-        (prob::multiple(self.k * self.std, self.fee) - 1.0) * 100.0
-    }
-
-    /// 확인 화면용 한 줄: "+1.85% (250일 σ 1.62% + 비용 0.23%)"
-    pub fn label(&self) -> String {
-        let k = if self.k == 1.0 { String::new() } else { format!("{}×", self.k) };
-        format!("+{:.2}% ({}일 {k}σ {:.2}% + 비용 {}%)", self.rate(), self.n, self.k * self.std, self.fee)
-    }
-
-    pub fn detail(&self, symbol: &str) -> String {
-        format!(
-            "{symbol} 변동성 익절: {} ~ {} 일간 수익률 {}개의 표준편차 σ = {:.2}%\n  \
-             목표: 비용 {}%를 빼고 {}σ = {:.2}% 수익 → 감시가 = 기준가 × (1+{}%) × (1+{:.2}%) = 기준가 +{:.2}%",
-            date(&self.from),
-            date(&self.to),
-            self.n,
-            self.std,
-            self.fee,
-            self.k,
-            self.k * self.std,
-            self.fee,
-            self.k * self.std,
-            self.rate()
-        )
-    }
-}
-
-/// 오래된 봉이 먼저인 일봉 → 최근 days개 일간 수익률의 σ
-pub fn sigma_from_candles(cs: &[Candle], k: f64, fee: f64, days: usize) -> Option<SigmaTp> {
-    let d = toss_ticker::sigma::daily_sigma(cs, days)?;
-    Some(SigmaTp { k, std: d.std, n: d.n, from: d.from, to: d.to, fee })
 }
 
 /// 일봉을 받아 σ 익절 수익률 계산 (끝난 봉만)
@@ -209,19 +140,6 @@ pub async fn sd(api: &mut Api, a: &Args) -> Result<()> {
 
 /// σ 값만 보는 명령 (주문 없음)은 toss-ticker로 옮겼다
 pub const SD_VIEW_HINT: &str = "toss-ticker sd";
-
-/// sdma 전량 매수 수량 계산 때 시장가 체결가 상승·비용에 대비해 남겨 두는 여유 (%)
-pub const SDMA_BUFFER_PCT: f64 = 1.0;
-/// sdma 시장가 매수 체결을 기다리는 최대 시간
-pub const SDMA_FILL_WAIT: Duration = Duration::from_secs(60);
-
-/// 매수가능 금액으로 살 수 있는 정수 수량: floor(현금 / (현재가 × (1 + 여유 + 비용)))
-pub fn all_in_qty(cash: f64, last: f64, fee_pct: f64) -> u64 {
-    if !(cash > 0.0 && last > 0.0) {
-        return 0;
-    }
-    (cash / (last * (1.0 + (SDMA_BUFFER_PCT + fee_pct) / 100.0))).floor() as u64
-}
 
 /// 주문 조회 응답 → (체결수량, 끝난 주문인지)
 pub fn fill_state(o: &Value) -> (f64, bool) {
@@ -485,6 +403,7 @@ pub fn split_qty(held: f64) -> (Option<String>, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use toss_ticker::candles::Candle;
 
     #[test]
     fn parse_tp_forms() {
