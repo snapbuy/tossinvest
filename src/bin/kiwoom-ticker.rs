@@ -29,8 +29,8 @@ use tokio::sync::mpsc;
 use toss_ticker::book_box::{self, draw, now_hms, term_size, BoxView, BOLD, DIM, RST};
 use toss_ticker::candles::Candle;
 use toss_ticker::kiwoom::{
-    is_kr_code, is_no_symbol, num, split_us, us_item, us_snapshot_found, Config, Event, Realtime, TokenManager,
-    US_EXCHANGES,
+    is_kr_code, is_no_symbol, kst_ymd, num, split_us, us_item, us_snapshot_found, Config, Event, Realtime,
+    TokenManager, US_EXCHANGES,
 };
 use toss_ticker::prob;
 
@@ -643,26 +643,6 @@ fn parse_prob_args(args: &[String]) -> Result<prob::Opts> {
     Ok(o)
 }
 
-/// 유닉스 일수 → (년, 월, 일) (그레고리력, Howard Hinnant의 civil_from_days)
-fn civil(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (yoe + era * 400 + (m <= 2) as i64, m, d)
-}
-
-/// 한국 시간 기준 오늘에서 back일 전 날짜 "YYYYMMDD"
-fn kst_ymd(back: i64) -> String {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-    let (y, m, d) = civil((secs + 9 * 3600).div_euclid(86_400) - back);
-    format!("{y:04}{m:02}{d:02}")
-}
-
 /// 키움 일봉 목록 (`ka10081`의 stk_dt_pole_chart_qry, `usa06012`의 result_list) → 봉 (응답 순서 그대로).
 /// 가격 앞의 +/- 부호는 등락 표시라 떼어 낸다
 fn kiwoom_candles(rows: &Value) -> Vec<Candle> {
@@ -956,9 +936,6 @@ mod tests {
         assert_eq!(o.symbols, ["005930", "NVDA"]);
         assert_eq!(o.targets, [1.0, 2.0]);
         assert!(parse_prob_args(&["12345".into()]).is_err());
-        assert_eq!(civil(0), (1970, 1, 1));
-        assert_eq!(civil(20_804), (2026, 12, 17));
-        assert_eq!(civil(11_016), (2000, 2, 29));
         assert_eq!(kst_ymd(0).len(), 8);
     }
 

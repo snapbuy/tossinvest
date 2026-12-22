@@ -290,6 +290,26 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+/// 유닉스 일수 → (년, 월, 일) (그레고리력, Howard Hinnant의 civil_from_days)
+pub fn civil(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + (m <= 2) as i64, m, d)
+}
+
+/// 한국 시간 기준 오늘에서 back일 전 날짜 "YYYYMMDD"
+pub fn kst_ymd(back: i64) -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let (y, m, d) = civil((secs + 9 * 3600).div_euclid(86_400) - back);
+    format!("{y:04}{m:02}{d:02}")
+}
+
 /// `expires_dt`(`YYYYMMDDhhmmss`, 한국시간) → 유닉스 초
 pub fn parse_expires_dt(s: &str) -> Option<u64> {
     let s = s.trim();
@@ -936,6 +956,13 @@ mod tests {
         let half = [&base[..], &[("KIWOOM_REAL_APP_KEY", "ra")]].concat();
         assert!(cfg(&half).unwrap_err().to_string().contains("KIWOOM_REAL_SECRET_KEY"));
         assert!(cfg(&[]).is_err());
+    }
+
+    #[test]
+    fn civil_dates() {
+        assert_eq!(civil(0), (1970, 1, 1));
+        assert_eq!(civil(20_804), (2026, 12, 17));
+        assert_eq!(civil(11_016), (2000, 2, 29));
     }
 
     #[test]
