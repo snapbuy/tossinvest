@@ -89,7 +89,7 @@ pub fn usage(cmd: &str, notes: &Notes) -> String {
         좌우 이동(β 변화)이 보입니다. 실시간 모드에선 화살표 끝(지금 위치)이 체결마다 움직입니다.
 
   강조: 실시간 화면에서 종목 앞 기호(1~9, A~Z — 소문자로 눌러도 됨)를 누르면 그 종목의 궤적을 굵은 노란 실선으로,
-        기호 둘레에 흰색 원을 그립니다 (기호 글자 크기는 그대로). 같은 키를 다시 누르거나 Esc를 누르면 해제.
+        기호 둘레에 얇은 흰색 원을 그립니다 (기호 글자 크기는 그대로). 같은 키를 다시 누르거나 Esc를 누르면 해제.
         국내·해외를 함께 그리면 두 시장에서 같은 기호의 종목이 함께 강조됩니다.
 
   계산:
@@ -1192,10 +1192,10 @@ mod tests {
         assert!(!graph.contains('①') && graph.contains('2'));
         let (plain, _) = render_parts(&s, 80, 16, false, Some(0));
         let rows: Vec<&str> = plain.lines().collect();
-        let r = rows.iter().position(|l| l.contains("⣠⠖⠒⠲⣄")).expect("원 위쪽") + 1;
-        assert!(rows[r].contains('⡇') && rows[r].contains('1') && rows[r].contains('⢸'), "{plain}");
-        assert!(rows[r + 1].contains("⠙⠦⠤⠴⠋"), "{plain}"); // 궤적 선이 지나가도 원은 끊기지 않음
-        assert!(graph.contains("\x1b[1;97m⡇"), "원은 흰색");
+        let r = rows.iter().position(|l| l.contains("╱▔▔▔╲")).expect("원 위쪽") + 1;
+        assert!(rows[r].contains('▕') && rows[r].contains('1') && rows[r].contains('▏'), "{plain}");
+        assert!(rows[r + 1].contains("╲▁▁▁╱"), "{plain}"); // 궤적 선이 지나가도 원은 끊기지 않음
+        assert!(graph.contains("\x1b[97m▕"), "원은 흰색");
         let lines = graph.split("β (베타)").next().unwrap(); // 범례 제외
         assert!(lines.contains("\x1b[1;33m╯") && lines.contains("\x1b[1;33m↗"), "선택한 궤적은 굵은 노란 실선");
         assert!(!lines.contains("\x1b[1;33m∘") && !lines.contains("\x1b[1;33m⋅"));
@@ -1205,7 +1205,7 @@ mod tests {
             .any(|l| l.contains("NVDA") && (l.starts_with("\x1b[1;31m1") || l.starts_with("\x1b[1;34m1"))));
         // 선택 없으면 원·굵은 노랑 없음
         let (graph, _) = render_parts(&s, 80, 16, true, None);
-        assert!(!graph.contains("\x1b[1;33m") && !graph.contains("\x1b[1;97m"));
+        assert!(!graph.contains("\x1b[1;33m") && !graph.contains("\x1b[97m"));
     }
 
     #[test]
