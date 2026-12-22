@@ -14,8 +14,8 @@
 //! 차트: toss-ticker chart <종목> [-d 일봉|-m 분봉] [-n N] [--line] [--once]
 //!   (자세한 옵션은 toss-ticker chart --help)
 //!
-//! 수익률 분포: toss-ticker histo <종목...> [-n 거래일] [-w 구간폭%p]
-//!   (최근 250거래일 전일 대비 종가 수익률 히스토그램과 요약 통계. 자세한 옵션은 toss-ticker histo --help)
+//! 수익률 분포: toss-ticker histo [기간] <종목...> [-w 구간폭%p]
+//!   (기본 최근 250거래일, histo 150 NVDA면 150거래일. 전일 대비 종가 수익률 히스토그램과 요약 통계. 자세한 옵션은 toss-ticker histo --help)
 //!
 //! 수익 확률: toss-ticker prob <종목...> [-t 목표%,...] [-d 거래일] [-f 비용%]
 //!   (지금 사서 1거래일 안에 비용 빼고 +0.5~5% 수익 낼 과거 확률 표와 막대. 자세한 옵션은 toss-ticker prob --help)

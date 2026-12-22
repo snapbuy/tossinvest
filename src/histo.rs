@@ -20,8 +20,9 @@ const MAX_COL_W: usize = 6; // 구간 하나의 최대 칸 수 (막대 5 + 간�
 const DEFAULT_HEIGHT: usize = 16;
 
 pub const USAGE: &str = "\
-사용법: toss-ticker histo <종목...> [옵션]
+사용법: toss-ticker histo [기간] <종목...> [옵션]
 
+  기간      최근 N거래일 (2~2000, 기본 250). histo 150 NVDA = 최근 150거래일. -n 150과 같음
   종목      국내 6자리 코드(005930) 또는 해외 티커(NVDA). 여러 개면 차례로 그림
 
   옵션:
@@ -36,6 +37,7 @@ pub const USAGE: &str = "\
   수정주가 기준이라 액면분할·배당락이 수익률로 잡히지 않습니다. 장중에 실행하면 오늘 봉의 현재가를 종가로 보고 계산합니다.
 
   예: toss-ticker histo 005930
+      toss-ticker histo 150 NVDA
       toss-ticker histo NVDA -n 500 -w 1
       toss-ticker histo 005930 000660 AAPL";
 
@@ -50,8 +52,14 @@ pub struct Opts {
     pub height: Option<usize>,
 }
 
+/// 기간 인자: 5자리 이하 숫자 (6자리 숫자는 국내 종목코드)
+fn as_days(a: &str) -> Option<usize> {
+    (!a.is_empty() && a.len() < 6 && a.bytes().all(|b| b.is_ascii_digit())).then(|| a.parse().ok()).flatten()
+}
+
 pub fn parse_args(args: &[String]) -> Result<Opts> {
     let mut o = Opts { symbols: Vec::new(), days: DEFAULT_DAYS, bin: None, normal: true, height: None };
+    let mut days: Option<usize> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = |name: &str| it.next().cloned().ok_or_else(|| anyhow!("{name} 값이 필요합니다\n\n{USAGE}"));
@@ -65,7 +73,9 @@ pub fn parse_args(args: &[String]) -> Result<Opts> {
                 if n < 2 {
                     bail!("--days는 2 이상");
                 }
-                o.days = n.min(MAX_DAYS);
+                if days.replace(n.min(MAX_DAYS)).is_some() {
+                    bail!("기간(거래일)은 하나만 적어 주세요: {n}\n\n{USAGE}");
+                }
             }
             "-w" | "--bin" => {
                 let s = value(a)?;
@@ -83,6 +93,15 @@ pub fn parse_args(args: &[String]) -> Result<Opts> {
             s if s.starts_with('-') => bail!("알 수 없는 옵션: {s}\n\n{USAGE}"),
             s => {
                 for c in watch::split_codes(s) {
+                    if let Some(n) = as_days(&c) {
+                        if !(2..=MAX_DAYS).contains(&n) {
+                            bail!("기간은 2~{MAX_DAYS}거래일입니다: {c}\n\n{USAGE}");
+                        }
+                        if days.replace(n).is_some() {
+                            bail!("기간(거래일)은 하나만 적어 주세요: {c}\n\n{USAGE}");
+                        }
+                        continue;
+                    }
                     let c = normalize_code(&c);
                     if !o.symbols.contains(&c) {
                         o.symbols.push(c);
@@ -94,6 +113,7 @@ pub fn parse_args(args: &[String]) -> Result<Opts> {
     if o.symbols.is_empty() {
         bail!("종목이 필요합니다\n\n{USAGE}");
     }
+    o.days = days.unwrap_or(DEFAULT_DAYS);
     Ok(o)
 }
 
@@ -490,6 +510,20 @@ mod tests {
         assert!(parse_args(&args("005930 -w 0")).is_err());
         assert!(parse_args(&args("005930 -n 1")).is_err());
         assert!(parse_args(&args("005930 --foo")).is_err());
+    }
+
+    #[test]
+    fn parse_positional_days() {
+        let ok = |s: &str| parse_args(&args(s)).map(|o| (o.days, o.symbols)).unwrap();
+        assert_eq!(ok("150 nvda"), (150, args("NVDA")));
+        assert_eq!(ok("005930 150"), (150, args("005930")));
+        assert_eq!(ok("150,005930,AAPL"), (150, args("005930 AAPL")));
+        // 6자리 숫자는 종목코드, 옵션 값은 기간이 아님
+        assert_eq!(ok("005930 000660"), (250, args("005930 000660")));
+        assert_eq!(ok("150 NVDA -w 1 -H 10"), (150, args("NVDA")));
+        for s in ["150", "1 NVDA", "2001 NVDA", "150 300 NVDA", "150 NVDA -n 300", "NVDA -n 300 150"] {
+            assert!(parse_args(&args(s)).is_err(), "{s}");
+        }
     }
 
     #[test]
