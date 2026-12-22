@@ -15,6 +15,7 @@ const DIM: &str = "\x1b[2m";
 const BOLD: &str = "\x1b[1m";
 const RST: &str = "\x1b[0m";
 const SEL_TRAIL: &str = "\x1b[1;33m"; // 선택한 종목 궤적: 굵은 노랑
+const SEL_RING: &str = "\x1b[1;97m"; // 선택한 종목 둘레의 원: 흰색
 const SEL_RED: &str = "\x1b[1;31m";
 const SEL_BLUE: &str = "\x1b[1;34m";
 
@@ -31,21 +32,9 @@ pub fn marker(i: usize) -> char {
     S.get(i).map(|&b| b as char).unwrap_or('+')
 }
 
-/// 선택한 종목 기호 둘레에 그리는 원 (글자 크기는 그대로, 5칸×3줄 둥근 테두리)
-const RING: [(isize, isize, char); 12] = [
-    (-2, -1, '╭'),
-    (-1, -1, '─'),
-    (0, -1, '─'),
-    (1, -1, '─'),
-    (2, -1, '╮'),
-    (-2, 0, '│'),
-    (2, 0, '│'),
-    (-2, 1, '╰'),
-    (-1, 1, '─'),
-    (0, 1, '─'),
-    (1, 1, '─'),
-    (2, 1, '╯'),
-];
+/// 선택한 종목 기호 둘레에 그리는 원 (글자 크기는 그대로, 5칸×3줄).
+/// 상자 문자로는 네모로 보여서, 한 칸에 가로 2 × 세로 4 점인 점자로 지름 10점짜리 둥근 원을 그린다
+const RING: [&str; 3] = ["⣠⠖⠒⠲⣄", "⡇   ⢸", "⠙⠦⠤⠴⠋"];
 
 /// 기호 키 → 종목 번호 (marker의 역)
 pub fn marker_index(c: char) -> Option<usize> {
@@ -177,7 +166,7 @@ pub fn render(s: &Sml, width: usize, height: usize, color: bool) -> String {
 }
 
 /// (그래프·범례, 종목 표). 표는 머리줄 1줄 + 종목마다 1줄 + 제외 종목마다 1줄 + 각주.
-/// `sel`은 강조할 종목 번호: 궤적을 굵은 노란 실선으로 그리고, 기호 둘레에 원을 그린다 (표는 그 행을 굵게)
+/// `sel`은 강조할 종목 번호: 궤적을 굵은 노란 실선으로 그리고, 기호 둘레에 흰 원을 그린다 (표는 그 행을 굵게)
 pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool, sel: Option<usize>) -> (String, String) {
     let (b, d, r) = if color { (BOLD, DIM, RST) } else { ("", "", "") };
     let col = |c: &'static str| if color { c } else { "" };
@@ -351,18 +340,19 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool, sel: Opti
             (marker(i), if above { RED } else { BLUE })
         };
     }
-    // 선택한 종목: 기호는 그대로 두고 둘레에 굵은 노란 원. 다른 종목 기호·rf·시장 표시와 선택한 궤적은 덮지 않음
+    // 선택한 종목: 기호는 그대로 두고 둘레에 흰 원. 다른 종목 기호·rf·시장 표시와 선택한 궤적의 화살표는 덮지 않음
     if let Some((x, y)) = picked_at {
-        for (dx, dy, ch) in RING {
-            let (xx, yy) = (x as isize + dx, y as isize + dy);
-            if xx < 0 || yy < 0 || xx as usize >= pw || yy as usize >= ph {
-                continue;
-            }
-            let cell = &mut grid[yy as usize][xx as usize];
-            let bg =
-                matches!(cell.0, ' ' | '┈' | '┊' | '·' | '⋅' | '∘' | '→' | '←' | '↑' | '↓' | '↗' | '↘' | '↖' | '↙');
-            if bg && cell.1 != SEL_TRAIL {
-                *cell = (ch, SEL_TRAIL);
+        let is_arrow = |ch: char| matches!(ch, '→' | '←' | '↑' | '↓' | '↗' | '↘' | '↖' | '↙');
+        for (dy, row) in RING.iter().enumerate() {
+            for (dx, ch) in row.chars().enumerate().filter(|(_, ch)| *ch != ' ') {
+                let (Some(xx), Some(yy)) = ((x + dx).checked_sub(2), (y + dy).checked_sub(1)) else { continue };
+                let Some(cell) = grid.get_mut(yy).and_then(|r| r.get_mut(xx)) else { continue };
+                let keep = cell.0.is_ascii_alphanumeric()
+                    || matches!(cell.0, '◆' | '+')
+                    || (cell.1 == SEL_TRAIL && is_arrow(cell.0));
+                if !keep {
+                    *cell = (ch, SEL_RING);
+                }
             }
         }
     }
