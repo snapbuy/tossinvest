@@ -60,6 +60,12 @@ flowchart TD
         KD -->|호가 시세| KR[run]
         KD -->|prob| KP[parse_prob_args → run_prob]
     end
+    subgraph KiwoomOrder[ kiwoom-order · src/bin/kiwoom-order/ ]
+        KOM[main] --> KOP[parse] --> KOL[login: 실전 서버 토큰] --> KOD{명령}
+        KOD -->|status| KOS[status::status: fetch → render]
+        KOD -->|buy / sell| KOO[order::order: quote → 확인 y → send]
+        KOD -->|cancel| KOC[order::cancel: 미체결 찾기 → 확인 y → send]
+    end
 ```
 
 ## 공통 인증·통신 호출
@@ -165,5 +171,5 @@ flowchart LR
 ## 범위와 읽는 법
 
 - 화살표는 직접 호출뿐 아니라 호출 결과를 이어받아 수행하는 주요 단계를 나타낸다. Rust 트레이트 구현, 라이브러리 내부 호출, 테스트 전용 헬퍼는 생략했다.
-- 파일 기준으로 주요 실행 진입점은 `src/main.rs`, `src/bin/toss-order/main.rs`, `src/bin/toss-mcp.rs`, `src/bin/kiwoom-ticker.rs`다.
+- 파일 기준으로 주요 실행 진입점은 `src/main.rs`, `src/bin/toss-order/main.rs`, `src/bin/toss-mcp.rs`, `src/bin/kiwoom-ticker.rs`, `src/bin/kiwoom-order/main.rs`다.
 - 호출 흐름은 저장소 내 정적 소스 기준이다. 런타임 조건(터미널 여부, 인증 상태, 웹소켓 연결 상태)에 따라 표시된 경로 중 일부만 실행된다.
