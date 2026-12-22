@@ -128,6 +128,48 @@ pub(super) fn arrow(dx: isize, dy: isize) -> char {
     }
 }
 
+/// 궤적 실선 칸이 이어지는 방향 (비트로 합침)
+const UP: u8 = 1;
+const DOWN: u8 = 2;
+const LEFT: u8 = 4;
+const RIGHT: u8 = 8;
+
+/// 이어지는 방향 → 실선 글자. 한쪽만 이어진 끝 칸도 온전한 가로/세로 선으로
+fn line_char(links: u8) -> char {
+    match links {
+        l if l & (LEFT | RIGHT) == 0 => '│',
+        l if l & (UP | DOWN) == 0 => '─',
+        l if l == DOWN | RIGHT => '╭',
+        l if l == DOWN | LEFT => '╮',
+        l if l == UP | RIGHT => '╰',
+        l if l == UP | LEFT => '╯',
+        l if l == UP | DOWN | RIGHT => '├',
+        l if l == UP | DOWN | LEFT => '┤',
+        l if l == DOWN | LEFT | RIGHT => '┬',
+        l if l == UP | LEFT | RIGHT => '┴',
+        _ => '┼',
+    }
+}
+
+/// 경로의 칸마다 이어지는 방향. 대각선 걸음은 가로→세로로 꺾어 선이 끊기지 않게 한다
+fn solid_links(path: &[(usize, usize)]) -> HashMap<(usize, usize), u8> {
+    let mut links: HashMap<(usize, usize), u8> = HashMap::new();
+    for w in path.windows(2) {
+        let ((x0, y0), (x1, y1)) = (w[0], w[1]);
+        if x0 != x1 {
+            let (out, back) = if x1 > x0 { (RIGHT, LEFT) } else { (LEFT, RIGHT) };
+            *links.entry((x0, y0)).or_default() |= out;
+            *links.entry((x1, y0)).or_default() |= back;
+        }
+        if y0 != y1 {
+            let (out, back) = if y1 > y0 { (DOWN, UP) } else { (UP, DOWN) };
+            *links.entry((x1, y0)).or_default() |= out;
+            *links.entry((x1, y1)).or_default() |= back;
+        }
+    }
+    links
+}
+
 /// SML 그래프 + 표. width·height는 그래프 영역(축 라벨 포함) 크기
 #[cfg(test)]
 pub fn render(s: &Sml, width: usize, height: usize, color: bool) -> String {
@@ -224,8 +266,9 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool, sel: Opti
     }
     grid[yrow(s.rm)][xcol(1.0)] = ('M', YELLOW);
 
-    // 궤적: 과거 위치를 흐린 점선으로 잇고, 지금 위치 바로 앞 칸에 진행 방향 화살표
+    // 궤적: 과거 위치를 노란 실선으로 잇고, 지금 위치 바로 앞 칸에 진행 방향 화살표(흐리게)
     // 선택한 종목은 마지막에 그려 다른 궤적 위에 보이게
+    let mut lines = vec![vec![0u8; pw]; ph]; // 칸마다 궤적 실선이 이어지는 방향 (0이면 실선 아님)
     let mut order: Vec<(usize, &Point)> = shown().collect();
     order.sort_by_key(|(i, _)| Some(*i) == sel);
     for (i, p) in order {
@@ -234,9 +277,9 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool, sel: Opti
             continue;
         }
         let picked = Some(i) == sel;
-        let style = if picked { SEL_TRAIL } else { DIM };
-        // 선택한 궤적은 다른 종목 궤적 칸도 덮어씀
-        let other_trail = |ch: char| picked && matches!(ch, '⋅' | '∘' | '→' | '←' | '↑' | '↓' | '↗' | '↘' | '↖' | '↙');
+        let (line_style, arrow_style) = if picked { (SEL_TRAIL, SEL_TRAIL) } else { (YELLOW, DIM) };
+        // 선택한 궤적은 다른 종목 화살표도 덮어씀
+        let other_arrow = |ch: char| picked && matches!(ch, '→' | '←' | '↑' | '↓' | '↗' | '↘' | '↖' | '↙');
         let mut cells: Vec<(usize, usize)> = past.iter().map(|&(b, a)| (xcol(b), yrow(s.expected(b) + a))).collect();
         cells.push((xcol(p.beta), yrow(s.plot_y(p))));
         let free = |ch: char| matches!(ch, ' ' | '┈' | '┊' | '·');
@@ -249,19 +292,18 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool, sel: Opti
             }
         }
         let cur = *cells.last().expect("지금 위치");
-        for &(x, y) in &path {
-            if (x, y) != cur && (free(grid[y][x].0) || other_trail(grid[y][x].0)) && grid[y][x].1 != YELLOW {
-                grid[y][x] = ('⋅', style);
-            }
-        }
-        for &(x, y) in &cells[..cells.len() - 1] {
-            if (x, y) != cur && (free(grid[y][x].0) || grid[y][x].0 == '⋅' || other_trail(grid[y][x].0)) {
-                grid[y][x] = ('∘', style);
+        // 실선은 화살표 칸까지만. 다른 종목 실선과 만나면 갈림·교차 글자로 합친다 (선택한 궤적은 덮어씀)
+        let head = path.iter().rposition(|&c| c != cur);
+        for ((x, y), own) in solid_links(&path[..head.map_or(0, |h| h + 1)]) {
+            let ch = grid[y][x].0;
+            if (x, y) != cur && (free(ch) || lines[y][x] != 0 || other_arrow(ch)) {
+                lines[y][x] = if picked { own } else { lines[y][x] | own };
+                grid[y][x] = (line_char(lines[y][x]), line_style);
             }
         }
         // 화살표: 경로에서 지금 위치 바로 앞 칸. 방향은 직전 위치 → 지금 (칸 하나 차이보다 덜 들쭉날쭉)
         let prev = cells.iter().rev().find(|&&c| c != cur).copied();
-        if let (Some(&(ax, ay)), Some(pv)) = (path.iter().rev().find(|&&c| c != cur), prev) {
+        if let (Some(&(ax, ay)), Some(pv)) = (head.map(|h| &path[h]), prev) {
             let (dx, dy) = (cur.0 as isize - pv.0 as isize, cur.1 as isize - pv.1 as isize);
             // 거의 수평/수직이면 대각선 대신 곧은 화살표
             let (dx, dy) = if dy.abs() * 3 < dx.abs() {
@@ -271,9 +313,9 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool, sel: Opti
             } else {
                 (dx, dy)
             };
-            if free(grid[ay][ax].0) || grid[ay][ax].0 == '⋅' || grid[ay][ax].0 == '∘' || other_trail(grid[ay][ax].0)
-            {
-                grid[ay][ax] = (arrow(dx, dy), style);
+            if free(grid[ay][ax].0) || lines[ay][ax] != 0 || other_arrow(grid[ay][ax].0) {
+                lines[ay][ax] = 0;
+                grid[ay][ax] = (arrow(dx, dy), arrow_style);
             }
         }
     }
@@ -308,8 +350,8 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool, sel: Opti
                 continue;
             }
             let cell = &mut grid[yy as usize][xx as usize];
-            let bg =
-                matches!(cell.0, ' ' | '┈' | '┊' | '·' | '⋅' | '∘' | '→' | '←' | '↑' | '↓' | '↗' | '↘' | '↖' | '↙');
+            let bg = lines[yy as usize][xx as usize] != 0
+                || matches!(cell.0, ' ' | '┈' | '┊' | '·' | '∘' | '→' | '←' | '↑' | '↓' | '↗' | '↘' | '↖' | '↙');
             if bg && cell.1 != SEL_TRAIL {
                 *cell = (ch, SEL_TRAIL);
             }
@@ -365,7 +407,7 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool, sel: Opti
         col(RED),
         col(BLUE),
         if shown().any(|(_, p)| !trail(p).is_empty()) {
-            format!("   {d}∘⋅⋅↗ 궤적 (과거 위치 → 지금){r}")
+            format!("   {}───{r}{d}↗{r} 궤적 (과거 위치 → 지금)", col(YELLOW))
         } else {
             String::new()
         },
