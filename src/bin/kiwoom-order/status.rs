@@ -94,31 +94,35 @@ struct Realized {
     name: String,
     qty: f64,
     pl: f64,
-    /// 매입금액 대비 % (매입가를 모르면 None)
-    rate: Option<f64>,
+    /// 판 수량의 매입금액 (매입가를 모르면 None)
+    cost: Option<f64>,
+}
+
+/// 매입금액 대비 손익률 %
+fn rate(pl: f64, cost: Option<f64>) -> Option<f64> {
+    cost.filter(|c| *c > 0.0).map(|c| pl / c * 100.0)
 }
 
 /// 매도 체결별 줄을 종목별로 합친다. 손익을 읽을 수 없는 줄이 있으면 틀린 합계 대신 None
 fn by_symbol(rows: &Value, qty_key: &str, pl_key: &str) -> Option<Vec<Realized>> {
-    let mut out: Vec<(Realized, Option<f64>)> = Vec::new();
+    let mut out: Vec<Realized> = Vec::new();
     for r in rows.as_array().into_iter().flatten() {
         let (qty, pl) = (num(&r[qty_key])?.abs(), num(&r[pl_key])?);
         let cost = num(&r["buy_uv"]).or_else(|| num(&r["avg_buy_uv"])).map(|p| p.abs() * qty);
         let code = kr_code(text(r, "stk_cd"));
-        match out.iter_mut().find(|(x, _)| x.code == code) {
-            Some((x, c)) => {
+        match out.iter_mut().find(|x| x.code == code) {
+            Some(x) => {
                 x.qty += qty;
                 x.pl += pl;
-                *c = c.zip(cost).map(|(a, b)| a + b);
+                x.cost = x.cost.zip(cost).map(|(a, b)| a + b);
             }
             None => {
                 let name = text(r, "stk_nm").to_string();
-                out.push((Realized { code: code.to_string(), name, qty, pl, rate: None }, cost));
+                out.push(Realized { code: code.to_string(), name, qty, pl, cost });
             }
         }
     }
-    let rate = |pl: f64, cost: Option<f64>| cost.filter(|c| *c > 0.0).map(|c| pl / c * 100.0);
-    Some(out.into_iter().map(|(x, c)| Realized { rate: rate(x.pl, c), ..x }).collect())
+    Some(out)
 }
 
 struct Screen {
@@ -211,11 +215,21 @@ impl Screen {
         }
     }
 
-    /// 당일 실현손익 합계 한 줄. `note`는 합계 옆 설명
-    fn realized_total(&mut self, r: &Result<Value>, key: &str, usd: bool, note: impl Fn(&Value) -> String) {
+    /// 당일 실현손익 합계 한 줄. 합계 응답에는 손익률이 없어 종목별 매입금액(`rows`)으로 계산하고,
+    /// 종목별을 못 받았으면 금액만 보인다. `note`는 합계 옆 설명
+    fn realized_total(
+        &mut self,
+        r: &Result<Value>,
+        key: &str,
+        rows: Option<&[Realized]>,
+        usd: bool,
+        note: impl Fn(&Value) -> String,
+    ) {
         match r {
             Ok(v) => {
-                let p = self.profit(num(&v[key]), None, usd, 20);
+                let total = num(&v[key]);
+                let cost = rows.and_then(|x| x.iter().map(|x| x.cost).sum::<Option<f64>>());
+                let p = self.profit(total, total.and_then(|t| rate(t, cost)), usd, 20);
                 let note = note(v);
                 let note = if note.is_empty() { note } else { format!("  {}", self.style(&note, DIM)) };
                 self.line(&format!("\n  {}{p}{note}", pad("당일 실현손익", 16)));
@@ -227,12 +241,12 @@ impl Screen {
         }
     }
 
-    fn realized_rows(&mut self, rows: &Value, qty_key: &str, usd: bool) {
-        let Some(rows) = by_symbol(rows, qty_key, if usd { "tdy_pl_amt" } else { "tdy_sel_pl" }) else {
+    fn realized_rows(&mut self, rows: Option<&[Realized]>, usd: bool) {
+        let Some(rows) = rows else {
             return self.line("  종목별 실현손익: 응답을 해석하지 못했습니다");
         };
         for x in rows {
-            let p = self.profit(Some(x.pl), x.rate, usd, 26);
+            let p = self.profit(Some(x.pl), rate(x.pl, x.cost), usd, 26);
             self.line(&format!(
                 "  {} {} {} {p}",
                 pad(&x.code, 8),
@@ -315,12 +329,14 @@ fn render(a: &Account, now: &str, color: bool) -> String {
         Err(e) => s.failed("예수금", e),
     }
     s.holdings(&a.kr_holdings, &KR);
-    s.realized_total(&a.kr_realized, "rlzt_pl", false, |v| {
+    let rows =
+        a.kr_realized_rows.as_ref().ok().and_then(|v| by_symbol(&v["dt_stk_div_rlzt_pl"], "cntr_qty", "tdy_sel_pl"));
+    s.realized_total(&a.kr_realized, "rlzt_pl", rows.as_deref(), false, |v| {
         let cost = num(&v["trde_cmsn"]).zip(num(&v["trde_tax"])).map(|(c, t)| c + t);
         format!("매도 {} · 수수료·세금 {}", money(num(&v["tot_sell_amt"]), false), money(cost, false))
     });
     match &a.kr_realized_rows {
-        Ok(v) => s.realized_rows(&v["dt_stk_div_rlzt_pl"], "cntr_qty", false),
+        Ok(_) => s.realized_rows(rows.as_deref(), false),
         Err(e) => s.failed("종목별 실현손익", e),
     }
     s.open_orders(&a.kr_open, false);
@@ -343,9 +359,10 @@ fn render(a: &Account, now: &str, color: bool) -> String {
         Err(e) => s.failed("외화예수금", e),
     }
     s.holdings(&a.us_holdings, &US);
-    s.realized_total(&a.us_realized, "tot_tdy_pl_amt", true, |_| String::new());
-    if let Ok(v) = &a.us_realized {
-        s.realized_rows(&v["result_list"], "cntr_sellq", true);
+    let rows = a.us_realized.as_ref().ok().and_then(|v| by_symbol(&v["result_list"], "cntr_sellq", "tdy_pl_amt"));
+    s.realized_total(&a.us_realized, "tot_tdy_pl_amt", rows.as_deref(), true, |_| String::new());
+    if a.us_realized.is_ok() {
+        s.realized_rows(rows.as_deref(), true);
     }
     s.open_orders(&a.us_open, true);
     s.out
@@ -426,9 +443,10 @@ mod tests {
             "-₩196,888 (-52.71%)",
             "15:41:13  매수",
             "남은 2/5주  시장가  접수  주문번호 0000069",
-            "+₩179,419  매도 ₩474,600 · 수수료·세금 ₩1,792",
+            "+₩179,419 (+90.98%)  매도 ₩474,600 · 수수료·세금 ₩1,792",
             "+₩119,626 (+61.28%)",
             "-₩100 (-5.00%)",
+            "당일 실현손익        -$9.49 (-4.52%)",
             "$18,039,493.57",
             "-$9.49 (-4.52%)",
             "$18,613,792.11",
@@ -448,7 +466,7 @@ mod tests {
         a.us_holdings = Err(anyhow!("키움 ust21070 실패 (20): 해외주식 미신청"));
         a.kr_open = Err(anyhow!("시간 초과"));
         a.kr_realized = Err(anyhow!("한도 초과"));
-        a.us_realized = Ok(json!({"tot_tdy_pl_amt": "", "result_list": []}));
+        a.us_realized = Ok(json!({"tot_tdy_pl_amt": "0.0000", "result_list": []}));
         let s = render(&a, "t", false);
         assert!(s.contains("당일 실현손익 조회 실패: 한도 초과"), "{s}");
         assert!(s.contains("+₩119,626"), "합계가 실패해도 종목별은 보임\n{s}");
@@ -456,9 +474,15 @@ mod tests {
             by_symbol(&json!([{"stk_cd": "A005930", "cntr_qty": "1", "tdy_sel_pl": ""}]), "cntr_qty", "tdy_sel_pl"),
             None
         );
+        assert!(s.contains("$0.00\n") && !s.contains("NaN"), "매도가 없으면 손익률은 빼고 보임\n{s}");
         assert!(s.contains("보유종목 조회 실패: 키움 ust21070 실패 (20): 해외주식 미신청"), "{s}");
         assert!(s.contains("미체결 조회 실패: 시간 초과"), "{s}");
         assert!(!s.contains("보유종목 0") && !s.contains("미체결 주문 0"), "{s}");
+        // 종목별 조회만 실패하면 합계는 금액만
+        let mut a = sample();
+        a.kr_realized_rows = Err(anyhow!("종목코드 필요"));
+        let s = render(&a, "t", false);
+        assert!(s.contains("+₩179,419  매도") && s.contains("종목별 실현손익 조회 실패: 종목코드 필요"), "{s}");
         // 빈 필드는 0이 아니라 -
         assert_eq!(money(num(&json!("")), false), "-");
         assert_eq!(money(Some(-0.001), true), "$0.00");
