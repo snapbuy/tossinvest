@@ -9,9 +9,12 @@
 //! - [`ma`]: 이동평균 표의 옵션·계산·출력 (toss-ticker ma·kiwoom-ticker ma 공용)
 //! - [`price`]: 호가 단위, 익절 가격 올림
 //! - [`prob`]: 지금 사면 N거래일 안에 +목표% 수익 낼 확률 (toss-ticker·kiwoom-ticker 공용)
+//! - [`quotes`]: sml 옆 지수·선물 시세 상자 (네이버·야후·키움 업종지수)
 //! - [`sd`]: σ·익절 목표 표의 옵션과 출력 (toss-ticker sd·kiwoom-ticker sd 공용)
 //! - [`sigma`]: 일간 수익률 표준편차(σ)와 σ 익절 (sd 표, toss-order·kiwoom-order σ 익절 공용)
+//! - [`sml`]: 증권시장선 옵션·계산·그래프 (toss-ticker sml·kiwoom-ticker sml 공용)
 //! - [`symbol`]: 종목코드 정규화·숫자 표기
+//! - [`watchlist`]: 관심종목·시가총액 상위 목록 읽기
 //!
 //! 자주 쓰는 항목은 루트에서 다시 내보내므로 `toss_ticker::api_get`처럼 바로 쓸 수 있다.
 
@@ -26,10 +29,13 @@ pub mod live;
 pub mod ma;
 pub mod price;
 pub mod prob;
+pub mod quotes;
 pub mod sd;
 pub mod sigma;
+pub mod sml;
 pub mod strategy;
 pub mod symbol;
+pub mod watchlist;
 pub mod ws;
 
 pub use auth::{credentials_path, load_credentials, StoredToken, TokenCache, TokenStore, TOKEN_URL};

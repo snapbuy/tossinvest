@@ -37,16 +37,16 @@
 //!   (자세한 옵션은 toss-ticker watch --help)
 //!   종목코드 없이 실행하면 저장된 관심종목을 실시간으로 구독합니다 (비어 있으면 삼성전자).
 
+mod alpha;
 mod chart;
 mod fundamentals;
 mod histo;
 mod ma_toss;
 mod prob_toss;
-mod quotes;
 mod rank;
 mod rsi;
 mod sd_toss;
-mod sml;
+mod sml_toss;
 mod valuation;
 mod watch;
 
@@ -61,6 +61,7 @@ use serde_json::Value;
 use tokio::time::interval;
 use toss_ticker::book_box::{self, BoxView, Level, BOLD, DIM, RST};
 use toss_ticker::live::{Event, Live};
+use toss_ticker::quotes;
 use toss_ticker::{
     api_get, api_get_token, declaration, fetch_all, is_kr, load_credentials, normalize_code, ApiError, TokenCache,
     MAX_SUBS_PER_CONN,
@@ -456,25 +457,25 @@ async fn main() -> Result<()> {
         };
     }
 
-    if args.first().is_some_and(|a| sml::alpha::is_cmd(a)) {
-        let Some(opts) = sml::alpha::parse(&args)? else {
-            println!("{}", sml::alpha::USAGE);
+    if args.first().is_some_and(|a| alpha::is_cmd(a)) {
+        let Some(opts) = alpha::parse(&args)? else {
+            println!("{}", alpha::USAGE);
             return Ok(());
         };
         let (client_id, client_secret) = load_credentials()?;
         let auth = TokenCache::new(client_id, client_secret);
         return tokio::select! {
-            r = sml::alpha::run(opts, auth) => r,
+            r = alpha::run(opts, auth) => r,
             _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
         };
     }
 
     if matches!(args.first().map(String::as_str), Some("sml" | "--sml")) {
-        let opts = sml::parse_args(&args[1..])?;
+        let opts = sml_toss::parse_args(&args[1..])?;
         let (client_id, client_secret) = load_credentials()?;
         let auth = TokenCache::new(client_id, client_secret);
         return tokio::select! {
-            r = sml::run(opts, auth) => { print!("\x1b[?25h"); r }
+            r = sml_toss::run(opts, auth) => { print!("\x1b[?25h"); r }
             _ = tokio::signal::ctrl_c() => { println!("\x1b[?25h\n종료합니다."); Ok(()) }
         };
     }

@@ -362,7 +362,7 @@ pub fn parse_kiwoom_index(v: &BTreeMap<String, String>, now: i64) -> Option<Quot
     let volume = v
         .get("13")
         .and_then(|s| s.trim().trim_start_matches(['+', '-']).parse::<u64>().ok())
-        .and_then(|n| toss_ticker::symbol::with_commas(&n.to_string()))
+        .and_then(|n| crate::symbol::with_commas(&n.to_string()))
         .map(|n| format!("{n}천주"))
         .unwrap_or_default();
     Some(Quote {

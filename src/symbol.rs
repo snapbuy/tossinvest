@@ -38,3 +38,14 @@ pub fn normalize_code(code: &str) -> String {
         c.to_uppercase()
     }
 }
+
+pub fn fmt_price(p: f64, krw: bool) -> String {
+    let s = if krw {
+        format!("{}", p.round() as i64)
+    } else if p.abs() < 1.0 {
+        format!("{p:.4}")
+    } else {
+        format!("{p:.2}")
+    };
+    with_commas(&s).unwrap_or(s)
+}

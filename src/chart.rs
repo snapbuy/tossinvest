@@ -152,6 +152,7 @@ fn before_arg(s: &str) -> String {
 // ───────────────────────── 데이터 ─────────────────────────
 
 pub use toss_ticker::candles::{num, parse_candles, Candle};
+pub use toss_ticker::symbol::fmt_price;
 
 /// count개까지 페이지를 넘기며 받는다. 반환은 오래된 봉이 먼저. (봉, 통화)
 async fn fetch(
@@ -253,17 +254,6 @@ pub struct View {
     pub color: bool,
     pub minute: bool,
     pub krw: bool,
-}
-
-pub fn fmt_price(p: f64, krw: bool) -> String {
-    let s = if krw {
-        format!("{}", p.round() as i64)
-    } else if p.abs() < 1.0 {
-        format!("{p:.4}")
-    } else {
-        format!("{p:.2}")
-    };
-    with_commas(&s).unwrap_or(s)
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]

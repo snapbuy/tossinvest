@@ -1,45 +1,32 @@
-//! `toss-ticker sml`: 증권시장선(Security Market Line, CAPM)을 터미널에 그린다
+//! 증권시장선(Security Market Line, CAPM) 옵션·계산·그래프 (`toss-ticker sml`과 `kiwoom-ticker sml` 공용)
 //!
 //! 종목마다 일봉으로 시장 대비 베타(β)를 구하고, 무위험수익률 rf와 시장수익률 Rm으로
 //! SML  E(R) = rf + β·(Rm − rf)  을 그은 뒤, 같은 기간 종목의 실현수익률을 점으로 찍는다.
 //! 선보다 위면 위험(β) 대비 초과 성과(젠센 알파 > 0), 아래면 미달.
 //!
-//! 시장 지수: 토스증권 Open API는 KOSPI·S&P 500 같은 지수 시세를 주지 않아서, 지수를 따라가는
+//! 시장 지수: 토스·키움 모두 KOSPI·S&P 500 지수와 종목을 같은 방식으로 주지 않아서, 지수를 따라가는
 //! ETF 일봉을 시장 대용(proxy)으로 쓴다. 국내 KODEX 200(069500, KOSPI200 추종), 해외 SPY(S&P 500 추종).
 //! 국내·해외 종목은 시장·무위험수익률·통화가 달라 SML을 따로 그린다.
 //!
 //! 실시간: 웹소켓 체결(trade)로 종목·시장 ETF의 오늘 가격을 마지막 종가에 반영해
 //! 실현수익률·시장수익률·알파를 다시 그린다. β는 일봉 기준.
 
-use std::{
-    collections::HashMap,
-    io::{IsTerminal, Write},
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, io::Write};
 
 use anyhow::{anyhow, bail, Result};
-use serde_json::Value;
-use tokio::sync::mpsc;
-use tokio::time::interval;
-use toss_ticker::candles::fetch_daily_cached;
-use toss_ticker::kiwoom;
-use toss_ticker::live::{Background, Event, Live};
-use toss_ticker::{api_get, fetch_all, is_kr, normalize_code, trade_declaration, TokenCache, MAX_SUBS_PER_CONN};
 
-use crate::{
-    chart::{term_size, Candle},
-    quotes, watch,
-};
+use crate::candles::Candle;
+use crate::{is_kr, quotes, watchlist as watch};
 
-const FETCH_CONCURRENCY: usize = 8;
-const MAX_DAYS: usize = 1000;
-const MIN_DAYS: usize = 30;
+/// 분석 기간 한도 (거래일)
+pub const MAX_DAYS: usize = 1000;
+pub const MIN_DAYS: usize = 30;
 /// 이보다 짧은 기간은 연율화하지 않는다. 16거래일 +30%를 연율화하면 +6,000%가 넘는 식으로
 /// 복리 외삽이 터무니없이 커지므로, 짧은 종목은 그 기간 그대로의 수익률·알파로 본다 (약 3개월)
 pub const MIN_ANNUALIZE_DAYS: usize = 60;
 const MIN_PAIRS: usize = 10; // 수익률 쌍이 이보다 적으면 베타를 믿기 어려워 제외 (갓 상장한 종목도 2주쯤이면 표시)
 const TRADING_DAYS: f64 = 252.0;
-const FRAME_MS: u64 = 250; // 체결이 몰려도 화면은 초당 4번까지만
+pub const FRAME_MS: u64 = 250; // 체결이 몰려도 화면은 초당 4번까지만
 const DEFAULT_EVERY_SECS: u64 = 300;
 const MIN_EVERY_SECS: u64 = 30;
 
@@ -52,8 +39,20 @@ pub const DEFAULT_RF_US: f64 = 4.3; // 미 국채 3개월 (2026-11-30 4.32%)
 pub const DEFAULT_MARKET_KR: &str = "069500"; // KODEX 200
 pub const DEFAULT_MARKET_US: &str = "SPY"; // SPDR S&P 500 ETF
 
-pub const USAGE: &str = "\
-사용법: toss-ticker sml [kr|us] [종목...] [옵션]
+/// 프로그램마다 다른 도움말 문구
+pub struct Notes {
+    /// `us` 설명 뒤에 붙일 줄 (줄바꿈으로 끝남, 없으면 "")
+    pub us_note: &'static str,
+    /// 일봉·시장·시세 상자의 출처
+    pub source: &'static str,
+}
+
+/// 도움말. `cmd`는 "toss-ticker sml" 같은 명령 이름
+pub fn usage(cmd: &str, notes: &Notes) -> String {
+    let Notes { us_note, source } = notes;
+    format!(
+        "\
+사용법: {cmd} [kr|us] [종목...] [옵션]
 
   증권시장선(SML, CAPM)을 그립니다.
     선:  E(R) = rf + β × (Rm − rf)
@@ -63,8 +62,7 @@ pub const USAGE: &str = "\
          코스피200 선물·코스닥 지수 시세 상자를 붙입니다
     us   해외 SML만 (toss-ticker watch us 목록, 기본 미국 시가총액 상위 30). 종목 표 옆에 나스닥100 선물·
          나스닥 종합·S&P 500 지수 시세 상자를 붙입니다
-         us는 맨 아래에 토스 원/달러 환율 상자(매매기준율·매수 환율, 1분마다 갱신)도 붙입니다
-
+{us_note}
   옵션:
     -n, --days N       분석 기간(거래일, 기본 250 ≈ 1년, 30~1000)
     --rf PCT           무위험수익률(연 %, 국내·해외 공통으로 지정)
@@ -74,7 +72,7 @@ pub const USAGE: &str = "\
     --market-kr CODE   국내 시장 대용 종목 (기본 069500 KODEX 200)
     --market-us CODE   해외 시장 대용 종목 (기본 SPY)
     -H, --height N     그래프 높이(줄) (기본: 터미널 높이에 맞춤)
-    -t, --trail N      종목마다 과거 위치 N개를 이은 노란 실선 궤적으로 표시 (기본 4, 0이면 끔, 최대 12)
+    -t, --trail N      종목마다 과거 위치 N개를 흐린 화살표 궤적으로 표시 (기본 4, 0이면 끔, 최대 12)
     --trail-step D     궤적 간격(거래일, 기본 20 ≈ 한 달)
     --no-trail         궤적 끄기
     --once             한 번만 그리고 끝냄 (기본은 실시간 갱신)
@@ -86,11 +84,11 @@ pub const USAGE: &str = "\
           파이프로 출력하거나 --once면 한 번만 그림.
 
   궤적: 같은 길이(-n)의 분석 기간을 D거래일씩 과거로 옮겨 가며 β와 알파를 다시 계산하고,
-        그 위치들을 노란 실선으로 이어 지금 위치를 가리키는 화살표로 그립니다.
+        그 위치들을 흐린 점선으로 이어 지금 위치를 가리키는 화살표로 그립니다.
         점의 높이는 '지금 SML + 그때의 알파'라서, 선에서 멀어지는지 다가오는지(알파 변화)와
         좌우 이동(β 변화)이 보입니다. 실시간 모드에선 화살표 끝(지금 위치)이 체결마다 움직입니다.
 
-  강조: 실시간 화면에서 종목 앞 기호(1~9, A~Z — 소문자로 눌러도 됨)를 누르면 그 종목의 궤적을 굵은 노란색으로,
+  강조: 실시간 화면에서 종목 앞 기호(1~9, A~Z — 소문자로 눌러도 됨)를 누르면 그 종목의 궤적을 굵은 노란 실선으로,
         기호 둘레에 둥근 테두리(원)를 그립니다 (기호 글자 크기는 그대로). 같은 키를 다시 누르거나 Esc를 누르면 해제.
         국내·해외를 함께 그리면 두 시장에서 같은 기호의 종목이 함께 강조됩니다.
 
@@ -98,35 +96,40 @@ pub const USAGE: &str = "\
     β = Cov(종목 일간수익률, 시장 일간수익률) / Var(시장 일간수익률)  (같은 날짜끼리 맞춤)
     수익률은 기간 수익률을 연율화: (끝/처음)^(252/거래일수) − 1  (수정주가, 배당 미포함)
     단, 60거래일 미만(상장 직후 등)은 연율화하지 않고 그 기간의 수익률·알파를 그대로 표시
-    토스 Open API에 지수 시세가 없어 지수 추종 ETF를 시장으로 씁니다.
+{source}
 
-  시세 상자: 토스 Open API에 지수·선물 시세가 없어 네이버 금융 공개 시세를 10초마다 받습니다.
-            선물은 거래소 규정상 지연 시세(코스피200 보통 20분, CME 나스닥100 10분)이며
-            체결 시각(한국 시각)을 함께 표시합니다.
+  예: {cmd}
+      {cmd} kr
+      {cmd} us
+      {cmd} 005930 000660 035420 -n 500
+      {cmd} NVDA AAPL TSLA --rf-us 4.0"
+    )
+}
 
-  예: toss-ticker sml
-      toss-ticker sml kr
-      toss-ticker sml us
-      toss-ticker sml 005930 000660 035420 -n 500
-      toss-ticker sml NVDA AAPL TSLA --rf-us 4.0";
+/// 옵션 해석에 필요한 프로그램별 값
+pub struct Cmd {
+    pub usage: String,
+    /// 종목 인자 → 종목코드. 형식이 틀리면 None
+    pub symbol: fn(&str) -> Option<String>,
+}
 
 // ───────────────────────── 옵션 ─────────────────────────
 
 #[derive(Debug)]
 pub struct Opts {
-    list: Option<watch::Market>, // sml kr / sml us
-    symbols: Vec<String>,
-    days: usize,
-    rf_kr: f64,
-    rf_us: f64,
-    rm: Option<f64>,
-    market_kr: String,
-    market_us: String,
-    height: Option<usize>,
-    once: bool,
-    every: u64,
-    trail: usize,
-    trail_step: usize,
+    pub list: Option<watch::Market>, // sml kr / sml us
+    pub symbols: Vec<String>,
+    pub days: usize,
+    pub rf_kr: f64,
+    pub rf_us: f64,
+    pub rm: Option<f64>,
+    pub market_kr: String,
+    pub market_us: String,
+    pub height: Option<usize>,
+    pub once: bool,
+    pub every: u64,
+    pub trail: usize,
+    pub trail_step: usize,
 }
 
 /// 분석 기간과 궤적 설정
@@ -145,7 +148,7 @@ impl Window {
 }
 
 impl Opts {
-    fn window(&self) -> Window {
+    pub fn window(&self) -> Window {
         Window { days: self.days, trail: self.trail, trail_step: self.trail_step }
     }
 }
@@ -158,7 +161,10 @@ fn pct(name: &str, s: &str) -> Result<f64> {
     Ok(v)
 }
 
-pub fn parse_args(args: &[String]) -> Result<Opts> {
+/// `sml` 뒤의 인자 해석. 도움말이면 Ok(None)
+pub fn parse_args(args: &[String], cmd: &Cmd) -> Result<Option<Opts>> {
+    let usage = &cmd.usage;
+    let symbol = |s: &str| (cmd.symbol)(s).ok_or_else(|| anyhow!("종목코드 형식이 아닙니다: {s}\n\n{usage}"));
     let mut o = Opts {
         list: None,
         symbols: Vec::new(),
@@ -187,12 +193,9 @@ pub fn parse_args(args: &[String]) -> Result<Opts> {
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        let mut value = |name: &str| it.next().cloned().ok_or_else(|| anyhow!("{name} 값이 필요합니다\n\n{USAGE}"));
+        let mut value = |name: &str| it.next().cloned().ok_or_else(|| anyhow!("{name} 값이 필요합니다\n\n{usage}"));
         match a.as_str() {
-            "-h" | "--help" => {
-                println!("{USAGE}");
-                std::process::exit(0);
-            }
+            "-h" | "--help" => return Ok(None),
             "-n" | "--days" => {
                 let n: usize = value(a)?.parse().map_err(|_| anyhow!("--days는 숫자"))?;
                 o.days = n.clamp(MIN_DAYS, MAX_DAYS);
@@ -205,8 +208,8 @@ pub fn parse_args(args: &[String]) -> Result<Opts> {
             "--rf-kr" => o.rf_kr = pct(a, &value(a)?)?,
             "--rf-us" => o.rf_us = pct(a, &value(a)?)?,
             "--rm" => o.rm = Some(pct(a, &value(a)?)?),
-            "--market-kr" => o.market_kr = normalize_code(&value(a)?),
-            "--market-us" => o.market_us = normalize_code(&value(a)?),
+            "--market-kr" => o.market_kr = symbol(&value(a)?)?,
+            "--market-us" => o.market_us = symbol(&value(a)?)?,
             "-H" | "--height" => {
                 let h: usize = value(a)?.parse().map_err(|_| anyhow!("--height는 숫자"))?;
                 o.height = Some(h.clamp(8, 80));
@@ -225,10 +228,10 @@ pub fn parse_args(args: &[String]) -> Result<Opts> {
                 let v: u64 = value(a)?.parse().map_err(|_| anyhow!("--every는 숫자(초)"))?;
                 o.every = v.max(MIN_EVERY_SECS);
             }
-            s if s.starts_with('-') => bail!("알 수 없는 옵션: {s}\n\n{USAGE}"),
+            s if s.starts_with('-') => bail!("알 수 없는 옵션: {s}\n\n{usage}"),
             s => {
                 for c in watch::split_codes(s) {
-                    let c = normalize_code(&c);
+                    let c = symbol(&c)?;
                     if !o.symbols.contains(&c) {
                         o.symbols.push(c);
                     }
@@ -242,7 +245,7 @@ pub fn parse_args(args: &[String]) -> Result<Opts> {
     if is_kr(&o.market_us) {
         bail!("--market-us는 해외 티커여야 합니다: {}", o.market_us);
     }
-    Ok(o)
+    Ok(Some(o))
 }
 
 // ───────────────────────── 계산 ─────────────────────────
@@ -390,8 +393,7 @@ pub fn point(code: &str, name: &str, stock: &[Candle], market: &[Candle]) -> std
     })
 }
 
-pub mod alpha;
-mod render;
+pub mod render;
 #[cfg(test)]
 use render::{arrow, disp_w, line_cells, marker, render};
 use render::{marker_index, render_parts};
@@ -403,6 +405,7 @@ use render::{marker_index, render_parts};
 pub enum Key {
     Pick(usize), // 종목 기호(1~9, A~Z. 소문자로 눌러도 같음) → 종목 번호
     Clear,       // Esc
+    Enter,       // 끊긴 실시간 다시 접속 (kiwoom-ticker)
 }
 
 /// 한 번에 읽은 바이트 → 키. Esc 하나만 오면 해제, 화살표 같은 이스케이프 열은 무시
@@ -411,6 +414,7 @@ pub fn parse_keys(buf: &[u8]) -> Option<Key> {
         [] => None,
         [0x1b] => Some(Key::Clear),
         [0x1b, ..] => None,
+        [b'\r' | b'\n'] => Some(Key::Enter),
         // 대소문자 구분 없이 대문자 기호(A~Z)로: Shift 없이 소문자로 눌러도 됨 (m은 시장 표시라 없음)
         _ => buf.iter().rev().find_map(|&b| marker_index((b as char).to_ascii_uppercase())).map(Key::Pick),
     }
@@ -422,11 +426,12 @@ pub fn apply_key(sel: Option<usize>, k: Key) -> Option<usize> {
         Key::Pick(i) if sel == Some(i) => None,
         Key::Pick(i) => Some(i),
         Key::Clear => None,
+        Key::Enter => sel,
     }
 }
 
 /// 터미널을 한 글자씩·에코 없이 읽게 바꾸고, 끝날 때(Ctrl+C 포함) 원래 설정으로 돌린다
-struct TtyKeys {
+pub struct TtyKeys {
     saved: String,
 }
 
@@ -438,7 +443,7 @@ impl TtyKeys {
     }
 
     /// 키 수신 채널. 터미널이 없거나 stty가 실패하면 None (키 없이 동작)
-    fn start() -> Option<(TtyKeys, tokio::sync::mpsc::UnboundedReceiver<Key>)> {
+    pub fn start() -> Option<(TtyKeys, tokio::sync::mpsc::UnboundedReceiver<Key>)> {
         use std::io::Read;
         let saved = Self::stty(&["-g"])?;
         Self::stty(&["-icanon", "-echo", "min", "1"])?;
@@ -470,12 +475,6 @@ impl Drop for TtyKeys {
 
 // ───────────────────────── 데이터 ─────────────────────────
 
-/// 토스 원/달러 환율 (시세 상자용)
-async fn fetch_fx(http: &reqwest::Client, auth: &mut TokenCache) -> Result<quotes::Fx> {
-    let v = api_get(http, auth, quotes::FX_PATH, quotes::FX_QUERY).await?;
-    quotes::parse_fx(&v).ok_or_else(|| anyhow!("토스 환율 응답 형식이 바뀜"))
-}
-
 /// 시장 하나(국내/해외)의 원자료. 실시간 체결은 이 봉들의 마지막 종가를 고친다
 #[derive(Clone)]
 pub struct Group {
@@ -489,26 +488,43 @@ pub struct Group {
 }
 
 impl Group {
-    fn codes(&self) -> impl Iterator<Item = &String> {
+    /// 시장 봉으로 빈 그룹을 만든다. 봉이 너무 적으면 오류
+    pub fn new(spec: &Spec, market: Vec<Candle>, window: Window) -> Result<Group> {
+        if market.len() < MIN_PAIRS + 1 {
+            bail!("시장 대용 {}의 일봉이 부족합니다 ({}개)", spec.mcode, market.len());
+        }
+        Ok(Group {
+            label: spec.label,
+            mcode: spec.mcode.clone(),
+            rf: spec.rf_pct / 100.0,
+            market,
+            stocks: Vec::new(),
+            errors: Vec::new(),
+            window,
+        })
+    }
+
+    /// 시장 대용 종목과 그래프의 종목들
+    pub fn codes(&self) -> impl Iterator<Item = &String> {
         std::iter::once(&self.mcode).chain(self.stocks.iter().map(|(c, _)| c))
     }
 }
 
-/// 체결 1건을 일봉에 반영. 같은 날이면 마지막 봉의 종가·고저를 고치고, 국내 종목에서 날짜가 바뀌었으면
-/// 오늘 봉을 새로 붙인다(가장 오래된 봉은 버려 기간 유지). 해외는 일봉 날짜 경계가 KST와 달라
-/// 마지막 봉만 고치고 새 봉은 REST 재동기화 때 붙인다. 반영했으면 true
-pub fn apply_live(cs: &mut Vec<Candle>, price: f64, ts: &str, kr: bool) -> bool {
+/// 체결 1건을 일봉에 반영. 같은 날이면 마지막 봉의 종가·고저를 고치고, `dated`이고 날짜가 바뀌었으면
+/// 오늘 봉을 새로 붙인다(가장 오래된 봉은 버려 기간 유지). 토스 해외 종목은 일봉 날짜 경계가 KST와 달라
+/// (`dated` = false) 마지막 봉만 고치고 새 봉은 REST 재동기화 때 붙인다. 반영했으면 true
+pub fn apply_live(cs: &mut Vec<Candle>, price: f64, ts: &str, dated: bool) -> bool {
     if price <= 0.0 || ts.len() < 10 {
         return false;
     }
     let Some(last) = cs.last() else { return false };
     let (today, last_day) = (day(ts), day(&last.ts).to_string());
-    if kr && today > last_day.as_str() {
+    if dated && today > last_day.as_str() {
         cs.push(Candle { ts: ts.to_string(), o: price, h: price, l: price, c: price, v: 0.0 });
         cs.remove(0);
         return true;
     }
-    if kr && today < last_day.as_str() {
+    if dated && today < last_day.as_str() {
         return false; // 늦게 온 이전 날 체결
     }
     let c = cs.last_mut().expect("비어 있지 않음");
@@ -519,16 +535,16 @@ pub fn apply_live(cs: &mut Vec<Candle>, price: f64, ts: &str, kr: bool) -> bool 
 }
 
 impl Group {
-    /// 체결 메시지를 해당 종목(또는 시장 ETF) 봉에 반영
-    fn apply(&mut self, code: &str, price: f64, ts: &str) -> bool {
-        let kr = is_kr(code);
+    /// 체결 메시지를 해당 종목(또는 시장 ETF) 봉에 반영.
+    /// `dated`: `ts`의 날짜가 일봉과 같은 기준이라 날짜가 바뀌면 새 봉을 붙여도 됨 ([`apply_live`])
+    pub fn apply(&mut self, code: &str, price: f64, ts: &str, dated: bool) -> bool {
         let mut hit = false;
         if self.mcode == code {
-            hit |= apply_live(&mut self.market, price, ts, kr);
+            hit |= apply_live(&mut self.market, price, ts, dated);
         }
         for (c, cs) in self.stocks.iter_mut() {
             if c == code {
-                hit |= apply_live(cs, price, ts, kr);
+                hit |= apply_live(cs, price, ts, dated);
             }
         }
         hit
@@ -592,47 +608,13 @@ pub fn build_at(g: &Group, names: &HashMap<String, String>, rm: Option<f64>, end
     s
 }
 
-async fn load_group(
-    http: &reqwest::Client,
-    auth: &mut TokenCache,
-    spec: &Spec,
-    w: Window,
-    prev: Option<&Group>,
-) -> Result<(Group, Vec<String>)> {
-    let (label, mcode, rf_pct, codes) = spec;
-    let count = w.fetch_count();
-    let token = auth.get().await?;
-    let market = match fetch_daily_cached(http, &token, mcode, count).await {
-        Err(e) if toss_ticker::is_unauthorized(&e) => {
-            auth.invalidate();
-            let token = auth.get().await?;
-            fetch_daily_cached(http, &token, mcode, count).await?
-        }
-        r => r?,
-    };
-    if market.len() < MIN_PAIRS + 1 {
-        bail!("시장 대용 {mcode}의 일봉이 부족합니다 ({}개)", market.len());
-    }
-    let mut g = Group {
-        label,
-        mcode: mcode.to_string(),
-        rf: rf_pct / 100.0,
-        market,
-        stocks: Vec::new(),
-        errors: Vec::new(),
-        window: w,
-    };
-    let results = fetch_all(auth, codes.to_vec(), FETCH_CONCURRENCY, |code, token| async move {
-        fetch_daily_cached(http, &token, &code, count).await
-    })
-    .await;
-    let stale = collect_results(&mut g, results, prev);
-    Ok((g, stale))
-}
-
 /// 종목별 조회 결과를 그룹에 담는다. 실패한 종목은 이전 화면(`prev`)에 일봉이 있으면 그것을 그대로
 /// 써서 가끔 나는 404 등으로 점이 사라졌다 나타나지 않게 한다. 이전 값을 쓴 종목 목록을 돌려준다.
-fn collect_results(g: &mut Group, results: Vec<(String, Result<Vec<Candle>>)>, prev: Option<&Group>) -> Vec<String> {
+pub fn collect_results(
+    g: &mut Group,
+    results: Vec<(String, Result<Vec<Candle>>)>,
+    prev: Option<&Group>,
+) -> Vec<String> {
     let mut stale = Vec::new();
     for (code, result) in results {
         match result {
@@ -654,7 +636,7 @@ const BOX_GAP: usize = 8;
 
 /// 전체 화면 (그룹별 그래프 + 표). `board`가 있으면 그 시장(kr/us) 표 옆에 시세 상자
 #[allow(clippy::too_many_arguments)] // 화면 하나를 그리는 데 필요한 값들이라 묶어도 읽기만 어려워짐
-fn screen(
+pub fn screen(
     groups: &[Group],
     names: &HashMap<String, String>,
     o: &Opts,
@@ -698,93 +680,38 @@ fn screen(
     out
 }
 
-type Spec = (&'static str, String, f64, Vec<String>);
-
-async fn load_all(
-    http: &reqwest::Client,
-    auth: &mut TokenCache,
-    specs: &[Spec],
-    w: Window,
-    progress: bool,
-) -> Result<Vec<Group>> {
-    // 시장(국내·해외)과 시장 대용 ETF를 따로 차례로 받지 않고, 모든 종목을 한 번에 동시에 받는다
-    let mut codes: Vec<String> = Vec::new();
-    for (_, mcode, _, stocks) in specs {
-        for c in std::iter::once(mcode).chain(stocks) {
-            if !codes.contains(c) {
-                codes.push(c.clone());
-            }
-        }
-    }
-    if progress {
-        eprint!("일봉 받는 중… ({}종목)\x1b[K\r", codes.len());
-    }
-    let count = w.fetch_count();
-    let results = fetch_all(auth, codes, FETCH_CONCURRENCY, |code, token| async move {
-        fetch_daily_cached(http, &token, &code, count).await
-    })
-    .await;
-    if progress {
-        eprint!("\x1b[K");
-    }
-    let by: HashMap<String, std::result::Result<Vec<Candle>, String>> =
-        results.into_iter().map(|(c, r)| (c, r.map_err(|e| format!("{e:#}")))).collect();
-    let get = |c: &str| by.get(c).cloned().unwrap_or_else(|| Err("결과 없음".into()));
-    let mut groups = Vec::new();
-    for (label, mcode, rf_pct, stocks) in specs {
-        let market = get(mcode).map_err(|e| anyhow!("시장 대용 {mcode} 일봉 조회 실패: {e}"))?;
-        if market.len() < MIN_PAIRS + 1 {
-            bail!("시장 대용 {mcode}의 일봉이 부족합니다 ({}개)", market.len());
-        }
-        let mut g = Group {
-            label,
-            mcode: mcode.clone(),
-            rf: rf_pct / 100.0,
-            market,
-            stocks: Vec::new(),
-            errors: Vec::new(),
-            window: w,
-        };
-        let rs = stocks.iter().map(|c| (c.clone(), get(c).map_err(|e| anyhow!(e)))).collect();
-        collect_results(&mut g, rs, None);
-        groups.push(g);
-    }
-    Ok(groups)
+/// 시장 하나(국내/해외)에서 받을 것
+#[derive(Clone, Debug)]
+pub struct Spec {
+    pub label: &'static str,
+    pub mcode: String,
+    pub rf_pct: f64,
+    pub stocks: Vec<String>,
 }
 
-/// 주기적 재동기화. 시장 하나가 통째로 실패하면 그 시장은 이전 화면을 그대로 두고, 종목 하나가 실패하면
-/// 그 종목만 이전 일봉을 쓴다. (새 그룹들, 상태줄에 보일 문구 — 문제가 없으면 빈 문자열)
-async fn resync_groups(
-    http: &reqwest::Client,
-    auth: &mut TokenCache,
-    specs: &[Spec],
-    w: Window,
-    prev: &[Group],
-) -> (Vec<Group>, String) {
-    let mut groups = Vec::new();
-    let mut notes = Vec::new();
-    for (i, spec) in specs.iter().enumerate() {
-        let old = prev.get(i);
-        match load_group(http, auth, spec, w, old).await {
-            Ok((g, stale)) => {
-                if !stale.is_empty() {
-                    notes.push(format!("{} 조회 실패로 이전 일봉 유지", stale.join(", ")));
-                }
-                groups.push(g);
-            }
-            Err(e) => {
-                notes.push(format!("{} 일봉 재동기화 실패: {e:#} — 이전 화면 유지", spec.0));
-                if let Some(g) = old {
-                    groups.push(g.clone());
-                }
-            }
-        }
-    }
-    (groups, notes.join(" · "))
+/// 종목을 국내·해외로 나눈다 (종목이 없는 시장은 뺌)
+pub fn specs(o: &Opts, symbols: &[String]) -> Vec<Spec> {
+    let pick = |kr: bool| symbols.iter().filter(|c| is_kr(c) == kr).cloned().collect::<Vec<_>>();
+    [
+        Spec { label: "국내", mcode: o.market_kr.clone(), rf_pct: o.rf_kr, stocks: pick(true) },
+        Spec { label: "해외", mcode: o.market_us.clone(), rf_pct: o.rf_us, stocks: pick(false) },
+    ]
+    .into_iter()
+    .filter(|s| !s.stocks.is_empty())
+    .collect()
+}
+
+/// 한 프레임을 덮어써 그린다. 터미널보다 넓거나 긴 줄은 잘라 스크롤·자동 줄바꿈이 없게 한다.
+/// 동기화 출력(?2026)을 지원하는 터미널은 한 프레임을 다 받은 뒤 한 번에 그림 (모르면 무시)
+pub fn draw(scr: &str, size: (usize, usize)) {
+    let body = quotes::fit_screen(scr, size.0, size.1);
+    let mut out = std::io::stdout().lock();
+    let _ = write!(out, "\x1b[?2026h\x1b[H{body}\x1b[J\x1b[?2026l");
+    let _ = out.flush();
 }
 
 /// 그릴 종목: 인자로 준 종목, 없으면 목록(kr/us, 기본 관심종목). kr·us면 그 시장 종목만 남긴다
-fn pick_symbols(o: &Opts, load: impl Fn(watch::Market) -> Vec<String>) -> Result<Vec<String>> {
+pub fn pick_symbols(o: &Opts, load: impl Fn(watch::Market) -> Vec<String>) -> Result<Vec<String>> {
     let mut symbols = o.symbols.clone();
     if symbols.is_empty() {
         symbols = load(o.list.unwrap_or_default());
@@ -800,311 +727,9 @@ fn pick_symbols(o: &Opts, load: impl Fn(watch::Market) -> Vec<String>) -> Result
             Some(watch::Market::Us) => "해외 ",
             None => "",
         };
-        bail!("{which}종목이 없습니다. `toss-ticker sml 005930 000660`처럼 주거나 `toss-ticker watch add ...`로 관심종목을 추가하세요\n\n{USAGE}");
+        bail!("{which}종목이 없습니다. `sml 005930 000660`처럼 주거나 `toss-ticker watch add ...`로 관심종목을 추가하세요");
     }
     Ok(symbols)
-}
-
-/// 키움 실시간 업종지수 작업이 보내는 일
-enum KwEv {
-    /// 연결 상태 문구 (헤더에 표시). `off`면 지수 상자를 네이버로 되돌림
-    Status {
-        text: String,
-        off: bool,
-    },
-    Real(kiwoom::RealData),
-}
-
-/// 키움 키가 있으면 업종지수(`0J`) 실시간을 백그라운드에서 받는다. 키가 없거나
-/// `TOSS_KIWOOM_INDEX=off`면 None (네이버만).
-///
-/// 키움은 앱키당 웹소켓 하나라, 같은 키로 두 번 접속하면 먼저 붙은 쪽이 끊긴다. 그래서
-///   - kiwoom-ticker가 실행 중이면([`kiwoom::ticker_running`]) 접속하지 않고 네이버를 쓴다.
-///   - 지수를 키움으로 받는 sml 창은 하나만 ([`kiwoom::try_index_lock`]). 나머지 창은 네이버.
-///   - 접속해 있는 동안 kiwoom-ticker가 뜨면 서버가 이쪽을 닫는다(Replaced). 다시 붙지 않고 네이버로
-///     돌아갔다가, kiwoom-ticker가 끝나면 [`KIWOOM_RETRY`]마다 확인해서 다시 붙는다.
-fn spawn_kiwoom_index(codes: Vec<&'static str>) -> Option<mpsc::UnboundedReceiver<KwEv>> {
-    if codes.is_empty() || std::env::var("TOSS_KIWOOM_INDEX").is_ok_and(|v| matches!(v.trim(), "off" | "0" | "false")) {
-        return None;
-    }
-    let cfg = kiwoom::Config::from_env().ok()?;
-    let (tx, rx) = mpsc::unbounded_channel();
-    tokio::spawn(async move {
-        let status = |text: &str, off: bool| KwEv::Status { text: text.to_string(), off };
-        let mut tokens: Option<kiwoom::TokenManager> = None;
-        let mut _index_lock: Option<std::fs::File> = None;
-        let mut first = true;
-        loop {
-            if !first {
-                tokio::time::sleep(KIWOOM_RETRY).await;
-                if tx.is_closed() {
-                    return;
-                }
-            }
-            first = false;
-            if _index_lock.is_none() {
-                _index_lock = kiwoom::try_index_lock();
-                if _index_lock.is_none() {
-                    let _ = tx.send(status("키움 지수는 다른 sml 창이 받는 중 · 이 창은 네이버", true));
-                    continue;
-                }
-            }
-            if kiwoom::ticker_running() {
-                let _ =
-                    tx.send(status("kiwoom-ticker 실행 중이라 키움 지수 쉼 (같은 키 연결 하나) · 네이버 사용", true));
-                continue;
-            }
-            if tokens.is_none() {
-                match kiwoom::TokenManager::start(cfg.clone()).await {
-                    Ok(t) => tokens = Some(t),
-                    Err(e) => {
-                        let _ = tx.send(status(&format!("키움 지수 꺼짐 ({e:#}) · 네이버 사용"), true));
-                        return;
-                    }
-                }
-            }
-            let t = tokens.clone().expect("위에서 받음");
-            let (rt, mut ev) = kiwoom::Realtime::spawn(t.clone(), t.config().ws_url());
-            rt.register("9", &codes, &[quotes::KIWOOM_INDEX_TYPE]);
-            while let Some(e) = ev.recv().await {
-                let msg = match e {
-                    kiwoom::Event::Connected => status("키움 지수 실시간", false),
-                    kiwoom::Event::Disconnected(r) => {
-                        status(&format!("키움 지수 끊김, 다시 접속 중 ({r}) · 네이버 사용"), true)
-                    }
-                    kiwoom::Event::Notice(n) => status(&format!("키움 지수: {n}"), false),
-                    kiwoom::Event::Replaced(_) => {
-                        let _ =
-                            tx.send(status("다른 프로그램이 같은 키움 키로 접속해 키움 지수 쉼 · 네이버 사용", true));
-                        break;
-                    }
-                    kiwoom::Event::Real(r) => KwEv::Real(r),
-                };
-                if tx.send(msg).is_err() {
-                    rt.shutdown();
-                    return;
-                }
-            }
-            rt.shutdown();
-        }
-    });
-    Some(rx)
-}
-
-/// 키움 지수를 쉬는 동안(kiwoom-ticker 실행 중 등) 다시 확인하는 간격
-const KIWOOM_RETRY: Duration = Duration::from_secs(60);
-
-pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
-    let symbols = pick_symbols(&o, |m| watch::load_market(m).unwrap_or_default())?;
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(15)).build()?;
-    let tty = std::io::stdout().is_terminal();
-    let color = tty && std::env::var_os("NO_COLOR").is_none();
-    let once = o.once || !tty;
-
-    let specs: Vec<Spec> = [
-        ("국내", o.market_kr.clone(), o.rf_kr, symbols.iter().filter(|c| is_kr(c)).cloned().collect::<Vec<_>>()),
-        ("해외", o.market_us.clone(), o.rf_us, symbols.iter().filter(|c| !is_kr(c)).cloned().collect()),
-    ]
-    .into_iter()
-    .filter(|g| !g.3.is_empty())
-    .collect();
-
-    let mut all: Vec<String> = symbols.clone();
-    all.extend(specs.iter().map(|g| g.1.clone()));
-    let names = toss_ticker::fetch_names(&http, &mut auth, &all).await;
-
-    // sml kr|us: 표 옆 지수·선물 시세 상자 (네이버 공개 시세, 토스 API에는 지수·선물이 없음)
-    let mut board = o.list.map(|m| {
-        let board = match m {
-            watch::Market::Kr => quotes::Board::new(quotes::KR),
-            watch::Market::Us => quotes::Board::new(quotes::US).with_fx(), // 환율 상자는 해외만
-        };
-        (m, board)
-    });
-    let quote_http = if board.is_some() { Some(quotes::client()?) } else { None };
-    let mut fx_at = Instant::now();
-    if let (Some(h), Some((_, b))) = (&quote_http, board.as_mut()) {
-        b.refresh(h).await;
-        if b.fx.is_some() {
-            b.set_fx(fetch_fx(&http, &mut auth).await);
-        }
-    }
-
-    let mut groups = load_all(&http, &mut auth, &specs, o.window(), tty).await?;
-    if once {
-        print!("{}", screen(&groups, &names, &o, color, board.as_ref().map(|(m, b)| (*m, b)), term_size(), 1, None));
-        return Ok(());
-    }
-    // 국내 지수는 키움 키가 있으면 키움 실시간 업종지수로 (선물·미국 지수는 키움에 없음)
-    let mut kw_rx = board.as_ref().and_then(|(_, b)| spawn_kiwoom_index(b.kiwoom_codes()));
-    let mut kw_status = String::new();
-    let mut quote_tick = interval(Duration::from_secs(quotes::POLL_SECS));
-    quote_tick.tick().await; // 방금 받았으므로 첫 tick 소비
-
-    // ── 실시간: 베타는 일봉으로 두고, 오늘 체결가로 마지막 종가를 고쳐 실현수익률·시장수익률·알파를 다시 그림 ──
-    // 장이 닫혀 있으면 체결이 오지 않으므로 마지막 종가 그대로. 주기적으로 일봉 전체를 다시 받아 새 날 봉을 붙임.
-    let mut live: Vec<String> = Vec::new();
-    for g in &groups {
-        for c in g.codes() {
-            if !live.contains(c) {
-                live.push(c.clone());
-            }
-        }
-    }
-    live.truncate(MAX_SUBS_PER_CONN);
-    let (dim, rst) = if color { ("\x1b[2m", "\x1b[0m") } else { ("", "") };
-    let mut rest_status = String::new();
-    let mut last_trade: Option<String> = None;
-    let mut rest = Background::new(auth);
-    let mut live = Live::new(trade_declaration("sml-1", &live))
-        .waiting_text("실시간 연결됨 · 체결 대기 중 (장이 닫혀 있으면 마지막 종가 기준)");
-    let mut dirty = true;
-    let mut frame = interval(Duration::from_millis(FRAME_MS));
-    let mut resync = interval(Duration::from_secs(o.every));
-    resync.tick().await; // 방금 받았으므로 첫 tick 소비
-
-    // 터미널 크기는 stty를 띄워 읽으므로 매 프레임이 아니라 1초마다 확인. 바뀌면 지우고 다시 그림
-    let mut size = term_size();
-    let mut size_checked = Instant::now();
-    print!("\x1b[?25l\x1b[2J"); // 커서 숨김 (종료 시 main에서 복구)
-
-    // 종목 기호 키로 강조할 종목 고르기 (_keys가 사라질 때 터미널 설정 복구)
-    let (_keys, mut key_rx) = match TtyKeys::start() {
-        Some((k, rx)) => (Some(k), Some(rx)),
-        None => (None, None),
-    };
-    let mut sel: Option<usize> = None;
-
-    loop {
-        // REST 재동기화가 토큰 캐시를 빌려 간 동안에는 재연결을 미룬다 (조회가 끝나면 곧바로)
-        if let Some(auth) = rest.state() {
-            if live.ensure(auth).await.is_some() {
-                dirty = true;
-            }
-        }
-
-        tokio::select! {
-            _ = frame.tick() => {
-                if size_checked.elapsed() >= Duration::from_secs(1) {
-                    let new = term_size();
-                    if new != size {
-                        size = new;
-                        print!("\x1b[2J");
-                        dirty = true;
-                    }
-                    size_checked = Instant::now();
-                }
-                if dirty {
-                    let status = live.status();
-                    let live_s = match &last_trade {
-                        Some(t) if status == "실시간" => format!("● 실시간 · 마지막 체결 {}", t.get(11..19).unwrap_or(t)),
-                        Some(t) => format!("○ {status} · 마지막 체결 {}", t.get(11..19).unwrap_or(t)),
-                        None => format!("○ {status}"),
-                    };
-                    let mut scr = format!(
-                        "{dim}{live_s} · 일봉 재동기화 {}초 · β는 일봉 기준, 오늘 체결가로 수익률·알파 갱신 · 기호 키로 종목 강조(Esc 해제) · Ctrl+C 종료{rst}\n",
-                        o.every
-                    );
-                    if !rest_status.is_empty() {
-                        scr += &format!("{dim}{rest_status}{rst}\n");
-                    }
-                    if !kw_status.is_empty() {
-                        scr += &format!("{dim}{kw_status}{rst}\n");
-                    }
-                    let top = scr.lines().count();
-                    scr += &screen(&groups, &names, &o, color, board.as_ref().map(|(m, b)| (*m, b)), size, top, sel);
-                    // 덮어쓰기로 다시 그리되, 터미널보다 넓거나 긴 줄은 잘라 스크롤·자동 줄바꿈이 없게 한다.
-                    // 동기화 출력(?2026)을 지원하는 터미널은 한 프레임을 다 받은 뒤 한 번에 그림 (모르면 무시)
-                    let body = quotes::fit_screen(&scr, size.0, size.1);
-                    let mut out = std::io::stdout().lock();
-                    let _ = write!(out, "\x1b[?2026h\x1b[H{body}\x1b[J\x1b[?2026l");
-                    let _ = out.flush();
-                    dirty = false;
-                }
-            }
-            Some(k) = async { key_rx.as_mut()?.recv().await }, if key_rx.is_some() => {
-                sel = apply_key(sel, k);
-                dirty = true;
-            }
-            _ = resync.tick() => {
-                // 일봉 전체를 다시 받는 데 몇 초 걸리므로 별도 태스크에서 (그동안 체결 반영·화면 갱신은 계속)
-                let (http, specs, w, prev) = (http.clone(), specs.clone(), o.window(), groups.clone());
-                rest.start(move |mut auth| async move {
-                    let r = resync_groups(&http, &mut auth, &specs, w, &prev).await;
-                    (auth, r)
-                });
-            }
-            (fresh, note) = rest.done() => {
-                groups = fresh;
-                rest_status = note;
-                dirty = true;
-            }
-            e = async { kw_rx.as_mut()?.recv().await }, if kw_rx.is_some() => {
-                match e {
-                    Some(KwEv::Real(r)) => {
-                        if let Some((_, b)) = board.as_mut() {
-                            dirty |= b.apply_kiwoom(&r.kind, &r.item, &r.values);
-                        }
-                    }
-                    Some(KwEv::Status { text, off }) => {
-                        if off {
-                            if let Some((_, b)) = board.as_mut() {
-                                b.kiwoom_off();
-                            }
-                        }
-                        kw_status = text;
-                        dirty = true;
-                    }
-                    None => kw_rx = None, // 작업 끝남 (멈춤 등)
-                }
-            }
-            _ = quote_tick.tick(), if quote_http.is_some() => {
-                if let (Some(h), Some((_, b))) = (&quote_http, board.as_mut()) {
-                    dirty |= b.refresh(h).await;
-                    if b.fx.is_some() && fx_at.elapsed() >= Duration::from_secs(quotes::FX_POLL_SECS) {
-                        // 재동기화가 토큰 캐시를 빌려 갔으면 다음 차례에
-                        if let Some(auth) = rest.state() {
-                            fx_at = Instant::now();
-                            dirty |= b.set_fx(fetch_fx(&http, auth).await);
-                        }
-                    }
-                }
-            }
-            ev = live.next() => {
-                match ev {
-                    Event::Message { topic, data } => {
-                        if let Some((code, price, ts)) = parse_trade(&topic, &data) {
-                            let mut hit = false;
-                            for g in groups.iter_mut() {
-                                hit |= g.apply(&code, price, &ts);
-                            }
-                            if hit {
-                                last_trade = Some(ts);
-                            }
-                        }
-                    }
-                    Event::Rejected(rej) => {
-                        rest_status = format!("일부 실시간 구독 거부: {} — 해당 종목은 재동기화 때만 갱신", Value::Array(rej));
-                    }
-                    Event::Idle => continue,
-                    _ => {}
-                }
-                dirty = true;
-            }
-        }
-    }
-}
-
-/// "trade:kr:005930" 체결 → (종목, 가격, 체결 시각)
-pub fn parse_trade(topic: &str, data: &Value) -> Option<(String, f64, String)> {
-    let mut parts = topic.splitn(3, ':');
-    if parts.next()? != "trade" {
-        return None;
-    }
-    let code = normalize_code(parts.nth(1)?);
-    let price = data["price"].as_str().and_then(|s| s.parse().ok()).or_else(|| data["price"].as_f64())?;
-    let ts = data["timestamp"].as_str()?.to_string();
-    Some((code, price, ts))
 }
 
 // ───────────────────────── 테스트 ─────────────────────────
@@ -1129,7 +754,9 @@ mod tests {
     }
 
     fn args(s: &str) -> Result<Opts> {
-        parse_args(&s.split_whitespace().map(String::from).collect::<Vec<_>>())
+        let cmd = Cmd { usage: "도움말".into(), symbol: |s| Some(crate::normalize_code(s)) };
+        let o = parse_args(&s.split_whitespace().map(String::from).collect::<Vec<_>>(), &cmd)?;
+        o.ok_or_else(|| anyhow!("도움말"))
     }
 
     /// 시장 가격 경로 (오르내림이 있어야 분산이 생김)
@@ -1322,24 +949,13 @@ mod tests {
         let before = build(&g, &names, None);
         let last_ts = g.market.last().unwrap().ts.clone();
         let p0 = g.stocks[0].1.last().unwrap().c;
-        assert!(g.apply("005930", p0 * 1.10, &last_ts));
-        assert!(g.apply("069500", g.market.last().unwrap().c * 1.02, &last_ts));
-        assert!(!g.apply("000660", 1.0, &last_ts));
+        assert!(g.apply("005930", p0 * 1.10, &last_ts, true));
+        assert!(g.apply("069500", g.market.last().unwrap().c * 1.02, &last_ts, true));
+        assert!(!g.apply("000660", 1.0, &last_ts, true));
         let after = build(&g, &names, None);
         assert!(after.points[0].ret > before.points[0].ret);
         assert!(after.rm > before.rm);
         assert_eq!(after.days, before.days);
-    }
-
-    #[test]
-    fn parses_trade_messages() {
-        let d = serde_json::json!({"price": "71200", "timestamp": "2026-12-11T10:00:00+09:00"});
-        assert_eq!(
-            parse_trade("trade:kr:005930", &d),
-            Some(("005930".into(), 71200.0, "2026-12-11T10:00:00+09:00".into()))
-        );
-        assert_eq!(parse_trade("orderbook:kr:005930", &d), None);
-        assert_eq!(parse_trade("trade:us:aapl", &d).map(|t| t.0), Some("AAPL".into()));
     }
 
     fn sml_with(points: Vec<Point>) -> Sml {
@@ -1484,7 +1100,7 @@ mod tests {
         };
         let prev = empty(vec![("AAPL".into(), cs(&m, 0)), ("ANT".into(), cs(&m[20..], 20))]);
         let not_found = || -> anyhow::Error {
-            toss_ticker::ApiError { status: 404, path: "/api/v1/candles".into(), body: "{}".into() }.into()
+            crate::ApiError { status: 404, path: "/api/v1/candles".into(), body: "{}".into() }.into()
         };
         let results = vec![
             ("AAPL".to_string(), Ok(cs(&m, 0))),
@@ -1534,21 +1150,17 @@ mod tests {
     }
 
     #[test]
-    fn draws_solid_yellow_trail_with_dim_arrow_into_point() {
+    fn draws_dim_trail_with_arrow_into_point() {
         let mut p = pt("NVDA", 1.9, 0.55, 0.14, 250);
         p.trail = vec![(1.0, -0.10), (1.3, 0.0), (1.6, 0.15)];
         let s = sml_with(vec![p]);
         let out = render(&s, 80, 16, false);
-        assert!(!out.contains('∘') && !out.contains('⋅'), "{out}");
-        assert!(out.contains('╯') && out.contains('╭') && out.contains('↗'), "{out}");
-        let graph = render_parts(&s, 80, 16, true, None).0;
-        let graph = graph.split("β (베타)").next().unwrap(); // 범례 제외
-        assert!(graph.contains("\x1b[33m╯") && graph.contains("\x1b[33m─"), "실선은 노랑");
-        assert!(graph.contains("\x1b[2m↗"), "화살표는 흐린 그대로");
+        assert!(out.contains('∘') && out.contains('⋅'));
+        assert!(out.contains('↗'), "{out}");
         assert!(out.contains("궤적 (과거 위치 → 지금)"));
         // 궤적이 없으면 범례도 없음
         let out = render(&sml_with(vec![pt("NVDA", 1.9, 0.55, 0.14, 250)]), 80, 16, false);
-        assert!(!out.contains('╯') && !out.contains("궤적"));
+        assert!(!out.contains('∘') && !out.contains("궤적"));
     }
 
     #[test]
@@ -1584,9 +1196,10 @@ mod tests {
         assert!(rows[r - 1].contains("╭───╮"), "{plain}");
         assert!(rows[r].contains('1') && rows[r].matches('│').count() >= 2, "{plain}");
         assert!(rows[r + 1].contains("╭─╯──╯"), "{plain}"); // 궤적이 들어오는 모서리는 궤적이 보임
-        assert!(graph.contains("\x1b[1;33m↗"));
-        let lines = graph.split("β (베타)").next().unwrap();
-        assert!(lines.contains("\x1b[33m╮") || lines.contains("\x1b[33m│"), "다른 종목 궤적은 보통 노랑");
+        let lines = graph.split("β (베타)").next().unwrap(); // 범례 제외
+        assert!(lines.contains("\x1b[1;33m╯") && lines.contains("\x1b[1;33m↗"), "선택한 궤적은 굵은 노란 실선");
+        assert!(!lines.contains("\x1b[1;33m∘") && !lines.contains("\x1b[1;33m⋅"));
+        assert!(lines.contains("\x1b[2m∘") && lines.contains("\x1b[2m⋅"), "다른 종목 궤적은 흐린 점선 그대로");
         assert!(table
             .lines()
             .any(|l| l.contains("NVDA") && (l.starts_with("\x1b[1;31m1") || l.starts_with("\x1b[1;34m1"))));

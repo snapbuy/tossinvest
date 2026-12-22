@@ -22,8 +22,13 @@
 //! `kiwoom-ticker ma 30 005930`: 키움 일봉·현재가로 N일 종가 이동평균과 괴리를 한 줄씩 보인다
 //! (계산·표는 `toss_ticker::ma`, toss-ticker ma와 같음).
 //!
+//! `kiwoom-ticker sml kr`: 키움 일봉·실시간 체결로 증권시장선(β 대비 수익률)을 그린다 ([`sml`],
+//! 계산·그래프는 `toss_ticker::sml`, toss-ticker sml과 같음).
+//!
 //! 미국주식은 `/api/us/websocket`에 `FE`(체결)·`FT`(10호가)를 등록한다. 시작할 때 `usa20101`(10호가)을
 //! 나스닥 → 뉴욕 → 아멕스 순서로 물어 거래소를 찾고, 그 응답으로 종목명·현재가·호가를 먼저 채운다.
+
+mod sml;
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -342,7 +347,9 @@ const HELP: &str = "\
          최근 250거래일 일간 수익률 표준편차(σ)와 비용 뺀 σ 익절 수익률·목표가 (키움 일봉, 자세히는 sd --help)
        kiwoom-ticker ma <N...> [종목...]
          N일 종가 이동평균과 현재가 괴리 (예: ma 5 20 60 005930, 키움 일봉, 자세히는 ma --help)
-         소문자 ma·sd는 명령, 대문자 MA·SD는 미국 티커(마스터카드 등)
+       kiwoom-ticker sml [kr|us] [종목...]
+         증권시장선: 베타 대비 수익률 그래프와 알파 표, 실시간 (키움 일봉·체결, 자세히는 sml --help)
+         소문자 ma·sd·sml은 명령, 대문자 MA·SD는 미국 티커(마스터카드 등)
 
   종목       국내: 6자리 코드 (예: 005930). _NX(넥스트레이드)·_AL(통합)을 붙일 수 있음
              미국: 티커 (예: NVDA, BRK.B). 거래소는 자동으로 찾고, ND:/NY:/NA:로 정할 수도 있음
@@ -826,6 +833,13 @@ async fn main() -> Result<()> {
             r = run_ma(opts) => r,
             _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
         };
+    }
+    if args.first().is_some_and(|a| sml::is_cmd(a)) {
+        let Some(opts) = sml::parse_args(&args[1..])? else {
+            println!("{}", sml::usage());
+            return Ok(());
+        };
+        return sml::run(opts).await;
     }
     let Some(opts) = parse_args(args)? else {
         println!("{HELP}");

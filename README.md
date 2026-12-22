@@ -6,7 +6,7 @@ TOSS 증권 API를 사용해서 시장 모니터링 및 전략매매를 Rust로 
 |---|---|
 | `toss-ticker` | 터미널 시세 화면: 실시간 시세·호가, `watch`(관심종목), `chart`, `histo`(수익률 분포), `prob`(목표 수익 확률), `sml`(증권시장선), `alpha`(젠센 알파), `--rank`(순위) |
 | `toss-order` | 주문 CLI: 매수·매도, 익절 조건주문, 미체결 조회·취소, 이동평균 교차 전략·백테스트 |
-| `kiwoom-ticker` | 키움 실시간 호가·수익 확률·σ 익절 목표·이동평균 |
+| `kiwoom-ticker` | 키움 실시간 호가·수익 확률·σ 익절 목표·이동평균·`sml`(증권시장선) |
 | `kiwoom-order` | 키움 **실계좌** 조회·주문 CLI: `status`, 매수·매도, `sdma`(시장가 매수 + σ 익절), 취소 |
 | `toss-mcp` | Claude 같은 MCP 클라이언트용 **읽기 전용** 시세·잔고 서버 (주문 기능 없음) |
 
@@ -80,7 +80,12 @@ kiwoom-ticker NVDA NY:IBM                # 미국주식 (거래소 자동, ND:/N
 kiwoom-ticker prob 005930 NVDA -t 1,2     # 키움 일봉으로 1거래일 안에 +1%·+2% 수익 낼 확률 (toss-ticker prob와 같은 표)
 kiwoom-ticker sd 005930 NVDA             # 250일 표준편차(σ)와 비용 뺀 σ 익절 수익률·목표가 (sd 30 …이면 30거래일, toss-ticker sd와 같은 표, 키움 일봉)
 kiwoom-ticker ma 30 005930 NVDA          # 30일 종가 이동평균·괴리 (ma 5 20 60도 가능, 종목 생략 시 005930, toss-ticker ma와 같은 표, 키움 일봉)
+kiwoom-ticker sml kr                     # 증권시장선 실시간 (toss-ticker sml과 같은 그래프·옵션, 키움 일봉·체결. sml us, sml 005930 NVDA도 가능)
 ```
+
+`kiwoom-ticker sml`은 관심종목 목록을 `toss-ticker watch`와 같이 쓰고, 종목 이름과 미국 거래소는
+`~/.cache/tossinvest/kiwoom-symbols.json`에 저장해 둡니다. 키움은 초당 조회 수가 적어 일봉을 종목마다 차례로 받으므로
+30종목이면 처음에 30초쯤 걸립니다. 원/달러 환율 상자는 토스 API 값이라 `toss-ticker sml us`에만 있습니다.
 
 연결이 끊기면 알아서 다시 접속하고 등록을 복구합니다. 종료(Ctrl-C) 때 토큰을 폐기합니다.
 키움은 같은 앱키로 웹소켓을 하나만 유지합니다. 다른 창에서 같은 키로 접속하면 먼저 띄운 쪽이 끊기는데,
