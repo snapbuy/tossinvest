@@ -1,4 +1,4 @@
-//! `toss-ticker rsi14 <종목...>` / `rsi2 ...`: 종목별 RSI(N)을 한 줄씩 출력
+//! `toss-ticker rsi <N> <종목...>`: 종목별 RSI(N)을 한 줄씩 출력
 //!
 //! 일봉 종가로 Wilder RSI를 계산하고, 오늘 봉 종가 자리에 현재가(GET /api/v1/prices)를 넣는다.
 //! 현재가가 200일 이동평균보다 위면 빨간색, 아래면 파란색 (watch 표와 같은 규칙).
@@ -16,18 +16,21 @@ use crate::chart::fmt_price;
 use crate::watch::{self, left, right, Tech, MA_PERIOD};
 
 pub const MAX_PERIOD: usize = 100;
+/// 기간을 생략했을 때
+const DEFAULT_PERIOD: usize = 14;
 
 pub const USAGE: &str = "\
-사용법: toss-ticker rsiN <종목...>
+사용법: toss-ticker rsi [N] <종목...>
 
-  N일 RSI(Wilder)를 종목마다 한 줄로 출력합니다. 예: rsi14, rsi2
+  N일 RSI(Wilder)를 종목마다 한 줄로 출력합니다. 예: rsi 14, rsi 2
   오늘 종가 자리에 현재가를 넣어 계산합니다 (장중이면 지금 가격 기준).
   현재가가 200일 이동평균보다 위면 빨간색, 아래면 파란색 (일봉이 200개 미만이면 색 없음).
+  N은 1~100, 생략하면 14 (rsi14처럼 붙여 써도 됩니다).
 
   종목: 국내 6자리 코드(005930) 또는 해외 티커(AAPL). 쉼표나 공백으로 여러 개.
 
-  예: toss-ticker rsi14 005930 NVDA
-      toss-ticker rsi2 AAPL,TSLA";
+  예: toss-ticker rsi 14 005930 NVDA
+      toss-ticker rsi 2 AAPL,TSLA";
 
 #[derive(Debug, PartialEq)]
 pub struct Opts {
@@ -35,27 +38,41 @@ pub struct Opts {
     pub symbols: Vec<String>,
 }
 
-/// "rsi14" → Some(14). rsi로 시작하지 않으면 None
-pub fn period_of(cmd: &str) -> Option<usize> {
-    let rest = cmd.strip_prefix("--").unwrap_or(cmd).strip_prefix("rsi")?;
-    if rest.is_empty() {
-        return Some(14);
-    }
-    rest.parse().ok()
+/// 첫 인자가 rsi 명령인지: "rsi", "--rsi", "rsi14"
+pub fn is_cmd(cmd: &str) -> bool {
+    let Some(rest) = cmd.strip_prefix("--").unwrap_or(cmd).strip_prefix("rsi") else { return false };
+    rest.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// args[0]은 "rsiN". 도움말이면 Ok(None)
+/// 기간 인자: 5자리 이하 숫자 (6자리 숫자는 국내 종목코드)
+fn as_period(a: &str) -> Option<usize> {
+    (!a.is_empty() && a.len() < 6 && a.bytes().all(|b| b.is_ascii_digit())).then(|| a.parse().ok()).flatten()
+}
+
+/// args[0]은 "rsi" 또는 "rsiN". 도움말이면 Ok(None)
 pub fn parse_args(args: &[String]) -> Result<Option<Opts>> {
-    let period = args.first().and_then(|a| period_of(a)).unwrap_or(0);
-    if !(1..=MAX_PERIOD).contains(&period) {
-        bail!("RSI 기간은 1~{MAX_PERIOD}일이어야 합니다 (예: rsi14, rsi2)\n\n{USAGE}");
+    let head = args.first().map(String::as_str).unwrap_or("");
+    let attached = head.strip_prefix("--").unwrap_or(head).strip_prefix("rsi").unwrap_or("");
+    let mut period = as_period(attached);
+    if period.is_none() && !attached.is_empty() {
+        bail!("RSI 기간은 1~{MAX_PERIOD}일이어야 합니다 (받은 값: {attached})\n\n{USAGE}");
     }
     let mut symbols = Vec::new();
-    for a in &args[1..] {
+    for a in args.iter().skip(1) {
         if a == "-h" || a == "--help" {
             return Ok(None);
         }
         for c in watch::split_codes(a) {
+            if let Some(n) = as_period(&c) {
+                if !symbols.is_empty() {
+                    bail!("기간({c})은 종목보다 앞에 적어 주세요 (예: rsi 14 NVDA)\n\n{USAGE}");
+                }
+                if period.is_some() {
+                    bail!("RSI 기간은 하나만 적어 주세요 (예: rsi 14 NVDA)\n\n{USAGE}");
+                }
+                period = Some(n);
+                continue;
+            }
             if c.starts_with('-') || !watch::valid_code(&c) {
                 bail!("알 수 없는 종목코드·옵션: {c}\n\n{USAGE}");
             }
@@ -63,6 +80,10 @@ pub fn parse_args(args: &[String]) -> Result<Option<Opts>> {
                 symbols.push(c);
             }
         }
+    }
+    let period = period.unwrap_or(DEFAULT_PERIOD);
+    if !(1..=MAX_PERIOD).contains(&period) {
+        bail!("RSI 기간은 1~{MAX_PERIOD}일이어야 합니다 (받은 값: {period})\n\n{USAGE}");
     }
     if symbols.is_empty() {
         return Ok(None);
@@ -189,23 +210,39 @@ mod tests {
     }
 
     #[test]
-    fn period_from_command() {
-        assert_eq!(period_of("rsi14"), Some(14));
-        assert_eq!(period_of("rsi2"), Some(2));
-        assert_eq!(period_of("rsi"), Some(14));
-        assert_eq!(period_of("--rsi5"), Some(5));
-        assert_eq!(period_of("rsix"), None);
-        assert_eq!(period_of("watch"), None);
+    fn command_name() {
+        assert!(is_cmd("rsi") && is_cmd("--rsi") && is_cmd("rsi14"));
+        assert!(!is_cmd("rsix") && !is_cmd("watch") && !is_cmd("ma30"));
     }
 
     #[test]
-    fn args_parse_symbols_and_reject_bad_period() {
-        let o = parse_args(&a(&["rsi2", "005930,nvda", "NVDA"])).unwrap().unwrap();
-        assert_eq!(o, Opts { period: 2, symbols: a(&["005930", "NVDA"]) });
-        assert!(parse_args(&a(&["rsi14"])).unwrap().is_none());
-        assert!(parse_args(&a(&["rsi0", "AAPL"])).is_err());
-        assert!(parse_args(&a(&["rsi101", "AAPL"])).is_err());
-        assert!(parse_args(&a(&["rsi14", "-x"])).is_err());
+    fn args_parse_period_and_symbols() {
+        let ok = |v: &[&str]| parse_args(&a(v)).unwrap().unwrap();
+        assert_eq!(ok(&["rsi", "14", "nvda"]), Opts { period: 14, symbols: a(&["NVDA"]) });
+        assert_eq!(ok(&["rsi", "2", "005930,nvda", "NVDA"]), Opts { period: 2, symbols: a(&["005930", "NVDA"]) });
+        // 6자리 숫자는 기간이 아니라 종목코드, 기간을 생략하면 14
+        assert_eq!(ok(&["rsi", "005930"]), Opts { period: 14, symbols: a(&["005930"]) });
+        // 붙여 쓰기
+        assert_eq!(ok(&["rsi2", "AAPL"]), Opts { period: 2, symbols: a(&["AAPL"]) });
+        assert!(parse_args(&a(&["rsi"])).unwrap().is_none());
+        assert!(parse_args(&a(&["rsi", "14"])).unwrap().is_none());
+        assert!(parse_args(&a(&["rsi", "14", "--help"])).unwrap().is_none());
+    }
+
+    #[test]
+    fn args_reject_bad_input() {
+        for v in [
+            &["rsi", "0", "AAPL"][..],
+            &["rsi", "101", "AAPL"],
+            &["rsi0", "AAPL"],
+            &["rsi1234567", "AAPL"],
+            &["rsi", "AAPL", "14"],
+            &["rsi", "2", "14", "AAPL"],
+            &["rsi14", "2", "AAPL"],
+            &["rsi", "14", "-x"],
+        ] {
+            assert!(parse_args(&a(v)).is_err(), "{v:?}");
+        }
     }
 
     #[test]

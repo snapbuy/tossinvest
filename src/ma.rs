@@ -1,7 +1,7 @@
 //! `toss-ticker ma <N...> [종목...]`: 종목별 N일 종가 이동평균을 한 줄씩 출력
 //!
 //! 일봉 종가로 단순 이동평균을 구하고, 오늘 봉 종가 자리에 현재가(GET /api/v1/prices)를 넣는다
-//! (rsiN·watch의 200일선과 같은 규칙). 현재가가 이동평균보다 위면 빨간색, 아래면 파란색.
+//! (rsi·watch의 200일선과 같은 규칙). 현재가가 이동평균보다 위면 빨간색, 아래면 파란색.
 //! 종목을 생략하면 관심종목(toss-ticker watch kr 목록)을 쓴다.
 
 use std::{io::IsTerminal, time::Duration};
