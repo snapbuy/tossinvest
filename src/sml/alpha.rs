@@ -6,11 +6,11 @@
 use std::{collections::HashMap, io::IsTerminal, time::Duration};
 
 use anyhow::Result;
-use toss_ticker::{is_kr, TokenCache};
+use toss_ticker::{is_kr, ma::sma, TokenCache};
 
 use super::render::{padl, padr, pctf};
 use super::{build, load_all, parse_args, pick_symbols, Group, Opts, Sml, Spec, MAX_DAYS, MIN_DAYS};
-use crate::{chart::fmt_price, ma::sma, watch};
+use crate::{chart::fmt_price, watch};
 
 /// 표에 함께 보이는 이동평균 기간
 const MA_N: usize = 5;

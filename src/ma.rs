@@ -1,43 +1,47 @@
-//! `toss-ticker ma <N...> [종목...]`: 종목별 N일 종가 이동평균을 한 줄씩 출력
+//! 이동평균 표의 옵션 해석과 출력 (`toss-ticker ma`·`kiwoom-ticker ma` 공용, 네트워크 없음)
 //!
-//! 일봉 종가로 단순 이동평균을 구하고, 오늘 봉 종가 자리에 현재가(GET /api/v1/prices)를 넣는다
+//! 일봉 종가로 단순 이동평균을 구하고, 마지막(오늘) 봉 종가 자리에 현재가를 넣는다
 //! (rsi·watch의 200일선과 같은 규칙). 현재가가 이동평균보다 위면 빨간색, 아래면 파란색.
-//! 종목을 생략하면 관심종목(toss-ticker watch kr 목록)을 쓴다.
 
-use std::{io::IsTerminal, time::Duration};
+use anyhow::{anyhow, bail, Result};
 
-use anyhow::{bail, Result};
-use serde_json::Value;
-use toss_ticker::{api_get, is_kr, normalize_code, TokenCache};
-
-use crate::chart::fmt_price;
-use crate::watch::{self, left, right};
-
-/// 일봉을 동시에 받는 종목 수
-const FETCH_CONCURRENCY: usize = 8;
+use crate::book_box::{fmt_num, pad, rpad};
+use crate::sd::short;
 
 pub const MAX_PERIOD: usize = 500;
-
-pub const USAGE: &str = "\
-사용법: toss-ticker ma <N...> [종목...]
-
-  N일 종가 단순 이동평균을 종목마다 한 줄로 출력합니다. 예: ma 30, ma 60, ma 5 20 60
-  오늘 종가 자리에 현재가를 넣어 계산합니다 (장중이면 지금 가격 기준).
-  괴리는 (현재가 - 이동평균) / 이동평균. 현재가가 이동평균보다 위면 빨간색, 아래면 파란색.
-  N은 1~500, 여러 개면 열이 하나씩 늘어납니다 (ma30, ma60처럼 붙여 써도 됩니다).
-
-  종목: 국내 6자리 코드(005930) 또는 해외 티커(AAPL). 쉼표나 공백으로 여러 개.
-        생략하면 관심종목(toss-ticker watch 목록).
-
-  예: toss-ticker ma 30 005930 NVDA
-      toss-ticker ma 60 AAPL,TSLA
-      toss-ticker ma 30 60";
 
 #[derive(Debug, PartialEq)]
 pub struct Opts {
     pub periods: Vec<usize>,
-    /// 비어 있으면 관심종목
+    /// 비어 있으면 프로그램 기본 종목
     pub symbols: Vec<String>,
+}
+
+/// 프로그램마다 다른 부분
+pub struct Cmd {
+    /// 도움말 전체
+    pub usage: String,
+    /// 종목 인자 → 정규화한 코드. 쓸 수 없는 형식이면 None
+    pub symbol: fn(&str) -> Option<String>,
+}
+
+/// `cmd`(예: `toss-ticker ma`)의 도움말. `symbols`는 종목 설명
+pub fn usage(cmd: &str, symbols: &str) -> String {
+    format!(
+        "\
+사용법: {cmd} <N...> [종목...]
+
+  N일 종가 단순 이동평균을 종목마다 한 줄로 출력합니다. 예: ma 30, ma 60, ma 5 20 60
+  오늘 종가 자리에 현재가를 넣어 계산합니다 (장중이면 지금 가격 기준).
+  괴리는 (현재가 - 이동평균) / 이동평균. 현재가가 이동평균보다 위면 빨간색, 아래면 파란색.
+  N은 1~{MAX_PERIOD}, 여러 개면 열이 하나씩 늘어납니다 (ma30, ma60처럼 붙여 써도 됩니다).
+
+  종목: {symbols}
+
+  예: {cmd} 30 005930 NVDA
+      {cmd} 60 AAPL,TSLA
+      {cmd} 30 60"
+    )
 }
 
 /// 첫 인자가 ma 명령인지: "ma", "--ma", "ma30"
@@ -52,7 +56,8 @@ fn as_period(a: &str) -> Option<usize> {
 }
 
 /// args[0]은 "ma" 또는 "maN". 도움말이면 Ok(None)
-pub fn parse_args(args: &[String]) -> Result<Option<Opts>> {
+pub fn parse_args(args: &[String], cmd: &Cmd) -> Result<Option<Opts>> {
+    let usage = &cmd.usage;
     let mut periods = Vec::new();
     let head = args.first().map(String::as_str).unwrap_or("");
     let head = head.strip_prefix("--").unwrap_or(head);
@@ -67,17 +72,17 @@ pub fn parse_args(args: &[String]) -> Result<Option<Opts>> {
         for c in a.split(|c: char| c == ',' || c.is_whitespace()).filter(|c| !c.is_empty()) {
             if let Some(n) = as_period(c) {
                 if !symbols.is_empty() {
-                    bail!("기간({c})은 종목보다 앞에 적어 주세요 (예: ma 30 005930)\n\n{USAGE}");
+                    bail!("기간({c})은 종목보다 앞에 적어 주세요 (예: ma 30 005930)\n\n{usage}");
                 }
                 if !periods.contains(&n) {
                     periods.push(n);
                 }
                 continue;
             }
-            let c = normalize_code(c);
-            if c.starts_with('-') || !watch::valid_code(&c) {
-                bail!("알 수 없는 종목코드·옵션: {c}\n\n{USAGE}");
-            }
+            let c = Some(c)
+                .filter(|c| !c.starts_with('-'))
+                .and_then(cmd.symbol)
+                .ok_or_else(|| anyhow!("알 수 없는 종목코드·옵션: {c}\n\n{usage}"))?;
             if !symbols.contains(&c) {
                 symbols.push(c);
             }
@@ -87,7 +92,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<Opts>> {
         return Ok(None);
     }
     if let Some(n) = periods.iter().find(|n| !(1..=MAX_PERIOD).contains(*n)) {
-        bail!("이동평균 기간은 1~{MAX_PERIOD}일이어야 합니다 (받은 값: {n})\n\n{USAGE}");
+        bail!("이동평균 기간은 1~{MAX_PERIOD}일이어야 합니다 (받은 값: {n})\n\n{usage}");
     }
     Ok(Some(Opts { periods, symbols }))
 }
@@ -104,27 +109,45 @@ pub fn sma(closes: &[f64], price: f64, n: usize) -> Option<f64> {
 pub struct Line {
     pub code: String,
     pub name: String,
+    /// 원화 종목인가 (아니면 달러)
+    pub krw: bool,
     pub price: Option<f64>,
     /// periods 순서대로
     pub mas: Vec<Option<f64>>,
     pub err: Option<String>,
 }
 
+impl Line {
+    /// 일봉 종가(오래된 것이 먼저)로 이동평균을 채운다. 현재가를 모르면(휴장·조회 실패) 최근 종가 그대로
+    pub fn fill(&mut self, closes: &[f64], periods: &[usize]) {
+        self.price = self.price.or(closes.last().copied());
+        if let Some(p) = self.price {
+            self.mas = periods.iter().map(|&n| sma(closes, p, n)).collect();
+        }
+        if let Some((n, _)) = periods.iter().zip(&self.mas).find(|(_, m)| m.is_none()) {
+            self.err = Some(format!("일봉 {}개로는 {n}일선 계산 불가", closes.len()));
+        }
+    }
+}
+
 pub fn render(lines: &[Line], periods: &[usize], color: bool) -> String {
     let (red, blue, rst) = if color { ("\x1b[31m", "\x1b[34m", "\x1b[0m") } else { ("", "", "") };
-    let mut out = format!("{} {} {}", left("종목", 8), left("종목명", 20), right("현재가", 12));
+    let mut out = format!("{} {} {}", pad("종목", 8), pad("종목명", 20), rpad("현재가", 12));
     for n in periods {
-        out += &format!(" {} {}", right(&format!("{n}일선"), 12), right("괴리", 8));
+        out += &format!(" {} {}", rpad(&format!("{n}일선"), 12), rpad("괴리", 8));
     }
     let width = 42 + periods.len() * 22;
     out += "\n";
     out += &"-".repeat(width);
     out += "\n";
     for l in lines {
-        let krw = is_kr(&l.code);
-        let money = |p: f64| if krw { fmt_price(p, true) } else { format!("${}", fmt_price(p, false)) };
+        let money = |p: f64| match (l.krw, p < 1.0) {
+            (true, _) => fmt_num(p.round(), 0),
+            (false, true) => format!("${}", fmt_num(p, 4)),
+            (false, false) => format!("${}", fmt_num(p, 2)),
+        };
         let price = l.price.map(money).unwrap_or_else(|| "-".into());
-        out += &format!("{} {} {}", left(&l.code, 8), left(&watch::clip(&l.name, 20), 20), right(&price, 12));
+        out += &format!("{} {} {}", pad(&l.code, 8), pad(&short(&l.name, 20), 20), rpad(&price, 12));
         for ma in &l.mas {
             let (c, r) = match (l.price, *ma) {
                 (Some(p), Some(m)) if p > m => (red, rst),
@@ -136,7 +159,7 @@ pub fn render(lines: &[Line], periods: &[usize], color: bool) -> String {
                 _ => "-".into(),
             };
             let ma = ma.map(money).unwrap_or_else(|| "-".into());
-            out += &format!(" {c}{} {}{r}", right(&ma, 12), right(&gap, 8));
+            out += &format!(" {c}{} {}{r}", rpad(&ma, 12), rpad(&gap, 8));
         }
         if let Some(e) = &l.err {
             out += &format!("  ({e})");
@@ -146,73 +169,17 @@ pub fn render(lines: &[Line], periods: &[usize], color: bool) -> String {
     out
 }
 
-fn num(v: &Value) -> Option<f64> {
-    v.as_str().and_then(|s| s.parse().ok()).or_else(|| v.as_f64())
-}
-
-pub async fn run(mut o: Opts, mut auth: TokenCache) -> Result<()> {
-    if o.symbols.is_empty() {
-        o.symbols = watch::load()?;
-        if o.symbols.is_empty() {
-            bail!("관심종목이 비어 있습니다. 종목을 적어 주세요\n\n{USAGE}");
-        }
-    }
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
-    let joined = o.symbols.join(",");
-    let price_q = [("symbols", joined.as_str())];
-    let count = o.periods.iter().copied().max().unwrap_or(1);
-    // 이름·현재가·일봉은 서로 기다리지 않게 동시에 받는다 (토큰을 먼저 받아 두면 갈래마다 다시 발급하지 않음)
-    let _ = auth.get().await;
-    let (mut auth_names, mut auth_prices) = (auth.fork(), auth.fork());
-    let (names, price_list, daily) = tokio::join!(
-        toss_ticker::fetch_names(&http, &mut auth_names, &o.symbols),
-        api_get(&http, &mut auth_prices, "/api/v1/prices", &price_q),
-        toss_ticker::candles::fetch_daily_many(&http, &mut auth, &o.symbols, count, FETCH_CONCURRENCY),
-    );
-    let mut prices = std::collections::HashMap::new();
-    if let Ok(list) = price_list {
-        for p in list.as_array().into_iter().flatten() {
-            if let (Some(sym), Some(v)) = (p["symbol"].as_str(), num(&p["lastPrice"])) {
-                prices.insert(normalize_code(sym), v);
-            }
-        }
-    }
-    let mut lines = Vec::new();
-    for (sym, result) in daily {
-        let mut line = Line {
-            name: names.get(&sym).cloned().unwrap_or_default(),
-            code: sym,
-            price: None,
-            mas: vec![None; o.periods.len()],
-            err: None,
-        };
-        match result {
-            Ok(cs) => {
-                let closes: Vec<f64> = cs.iter().map(|c| c.c).collect();
-                // 현재가가 없으면(휴장·조회 실패) 최근 종가 그대로
-                line.price = prices.get(&line.code).copied().or(closes.last().copied());
-                if let Some(p) = line.price {
-                    line.mas = o.periods.iter().map(|&n| sma(&closes, p, n)).collect();
-                }
-                if let Some(n) = o.periods.iter().zip(&line.mas).find(|(_, m)| m.is_none()).map(|(n, _)| n) {
-                    line.err = Some(format!("일봉 {}개로는 {n}일선 계산 불가", closes.len()));
-                }
-            }
-            Err(e) => line.err = Some(format!("일봉 조회 실패: {e:#}")),
-        }
-        lines.push(line);
-    }
-    let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
-    print!("{}", render(&lines, &o.periods, color));
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn a(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    fn parse_args(args: &[String]) -> Result<Option<Opts>> {
+        let symbol = |s: &str| Some(crate::normalize_code(s));
+        super::parse_args(args, &Cmd { usage: usage("toss-ticker ma", ""), symbol })
     }
 
     #[test]
@@ -249,11 +216,30 @@ mod tests {
 
     #[test]
     fn render_colors_by_ma() {
-        let up =
-            Line { code: "AAPL".into(), name: "애플".into(), price: Some(130.0), mas: vec![Some(120.0)], err: None };
-        let dn =
-            Line { code: "005930".into(), name: String::new(), price: Some(70.0), mas: vec![Some(80.0)], err: None };
-        let na = Line { code: "ZZZ".into(), name: String::new(), price: None, mas: vec![None], err: Some("x".into()) };
+        let up = Line {
+            krw: false,
+            code: "AAPL".into(),
+            name: "애플".into(),
+            price: Some(130.0),
+            mas: vec![Some(120.0)],
+            err: None,
+        };
+        let dn = Line {
+            krw: true,
+            code: "005930".into(),
+            name: String::new(),
+            price: Some(70.0),
+            mas: vec![Some(80.0)],
+            err: None,
+        };
+        let na = Line {
+            krw: false,
+            code: "ZZZ".into(),
+            name: String::new(),
+            price: None,
+            mas: vec![None],
+            err: Some("x".into()),
+        };
         let t = render(&[up, dn, na], &[30], true);
         assert!(t.contains("30일선"), "{t}");
         let line = |c: &str| t.lines().find(|l| l.starts_with(c)).unwrap().to_string();
@@ -262,5 +248,17 @@ mod tests {
         assert!(line("005930").contains("\x1b[34m") && line("005930").contains("-12.50%"), "{t}");
         assert!(!line("ZZZ").contains('\x1b') && line("ZZZ").contains("(x)"), "{t}");
         assert!(!render(&[], &[30, 60], false).contains('\x1b'));
+    }
+
+    #[test]
+    fn fill_uses_price_then_last_close() {
+        let line = |price| Line { code: "A".into(), name: String::new(), krw: false, price, mas: vec![], err: None };
+        let mut l = line(Some(6.0));
+        l.fill(&[1.0, 2.0, 3.0], &[2, 5]);
+        assert_eq!(l.mas, [Some(4.0), None]);
+        assert!(l.err.unwrap().contains("5일선"));
+        let mut l = line(None);
+        l.fill(&[1.0, 2.0, 3.0], &[3]);
+        assert_eq!((l.price, l.mas, l.err), (Some(3.0), vec![Some(2.0)], None));
     }
 }

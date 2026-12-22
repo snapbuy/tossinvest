@@ -60,6 +60,7 @@ flowchart TD
         KD -->|호가 시세| KR[run]
         KD -->|prob| KP[parse_prob_args → run_prob]
         KD -->|sd| KSD[parse_sd_args → run_sd]
+        KD -->|ma| KMA[parse_ma_args → run_ma]
     end
     subgraph KiwoomOrder[ kiwoom-order · src/bin/kiwoom-order/ ]
         KOM[main] --> KOP[parse] --> KOL[login: 실전 서버 토큰] --> KOD{명령}

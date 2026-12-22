@@ -6,7 +6,7 @@ TOSS 증권 API를 사용해서 시장 모니터링 및 전략매매를 Rust로 
 |---|---|
 | `toss-ticker` | 터미널 시세 화면: 실시간 시세·호가, `watch`(관심종목), `chart`, `histo`(수익률 분포), `prob`(목표 수익 확률), `sml`(증권시장선), `alpha`(젠센 알파), `--rank`(순위) |
 | `toss-order` | 주문 CLI: 매수·매도, 익절 조건주문, 미체결 조회·취소, 이동평균 교차 전략·백테스트 |
-| `kiwoom-ticker` | 키움 실시간 호가·수익 확률·σ 익절 목표 |
+| `kiwoom-ticker` | 키움 실시간 호가·수익 확률·σ 익절 목표·이동평균 |
 | `kiwoom-order` | 키움 **실계좌** 조회·주문 CLI: `status`, 매수·매도, `sdma`(시장가 매수 + σ 익절), 취소 |
 | `toss-mcp` | Claude 같은 MCP 클라이언트용 **읽기 전용** 시세·잔고 서버 (주문 기능 없음) |
 
@@ -79,6 +79,7 @@ kiwoom-ticker 005930_NX                  # 넥스트레이드 (_AL은 통합)
 kiwoom-ticker NVDA NY:IBM                # 미국주식 (거래소 자동, ND:/NY:/NA:로 지정 가능)
 kiwoom-ticker prob 005930 NVDA -t 1,2     # 키움 일봉으로 1거래일 안에 +1%·+2% 수익 낼 확률 (toss-ticker prob와 같은 표)
 kiwoom-ticker sd 005930 NVDA             # 250일 표준편차(σ)와 비용 뺀 σ 익절 수익률·목표가 (sd 30 …이면 30거래일, toss-ticker sd와 같은 표, 키움 일봉)
+kiwoom-ticker ma 30 005930 NVDA          # 30일 종가 이동평균·괴리 (ma 5 20 60도 가능, 종목 생략 시 005930, toss-ticker ma와 같은 표, 키움 일봉)
 ```
 
 연결이 끊기면 알아서 다시 접속하고 등록을 복구합니다. 종료(Ctrl-C) 때 토큰을 폐기합니다.
