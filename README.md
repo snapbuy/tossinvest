@@ -50,7 +50,7 @@ toss-ticker histo 005930               # 최근 250거래일 전일 대비 종�
 toss-ticker prob 005930               # 지금 사면 1거래일 안에 비용 빼고 +N% 수익·-N% 손절에 닿을 과거 확률 (가격 사다리 표 + 막대, -t 1,2 -s 1,2 -d 거래일)
 toss-ticker rsi 14 005930 NVDA         # RSI(14) 한 줄씩 (rsi 2면 RSI(2), 숫자 생략 시 14), 200일선 위 빨강·아래 파랑
 toss-ticker ma 30 005930 NVDA          # 30일 종가 이동평균·괴리 한 줄씩 (ma 60, ma 5 20 60도 가능, 종목 생략 시 관심종목)
-toss-ticker sd 005930 NVDA             # 250일 표준편차(σ)와 비용 뺀 σ 익절 수익률·감시가 (sd 30 …이면 30거래일, 주문 없음)
+toss-ticker sd 005930 NVDA             # 250일 표준편차(σ)와 비용 뺀 σ 익절 수익률·목표가 (sd 30 …이면 30거래일, 주문 없음)
 toss-ticker per 005930 NVDA            # 현재가·EPS·PER·추정PER 한 줄씩 (EPS 네이버 증권 기준, PER = 현재가 ÷ EPS)
 toss-ticker eps 005930 NVDA            # 현재가·EPS·추정EPS 한 줄씩 (추정치는 국내 종목만)
 toss-ticker sml 005930 AAPL            # 증권시장선(베타 vs 수익률)
