@@ -32,7 +32,7 @@ alias ttw='프로젝트 루트 폴더 기준 ./target/release/toss-ticker watch'
 | `toss-ticker` | 터미널 시세 화면: 실시간 시세·호가, `watch`(관심종목), `chart`, `histo`(수익률 분포), `prob`(목표 수익 확률), `sml`(증권시장선), `alpha`(젠센 알파), `--rank`(순위) |
 | `toss-order` | 주문 CLI: 매수·매도, 익절 조건주문, 미체결 조회·취소, 이동평균 교차·볼린저 하단 매수 전략과 백테스트 |
 | `kiwoom-ticker` | 키움 실시간 호가·수익 확률·σ 익절 목표·이동평균·`sml`(증권시장선) |
-| `kiwoom-order` | 키움 **실계좌** 조회·주문 CLI: `status`, 매수·매도, `sdma`(시장가 매수 + σ 익절), 취소 |
+| `kiwoom-order` | 키움 **실계좌** 조회·주문 CLI: `status`, `balance`, 매수·매도, `sdma`(시장가 매수 + σ 익절), 취소 |
 | `toss-mcp` | Claude 같은 MCP 클라이언트용 **읽기 전용** 시세·잔고 서버 (주문 기능 없음) |
 
 자격증명은 `TOSS_CLIENT_ID` / `TOSS_CLIENT_SECRET` 환경변수, 없으면 `~/.config/toss/credentials`
@@ -128,6 +128,7 @@ sml은 키움에 접속하지 않고 네이버를 쓰고, sml이 붙어 있는 �
 ```bash
 export KIWOOM_REAL_APP_KEY=... KIWOOM_REAL_SECRET_KEY=...   # 실전투자용 키
 kiwoom-order status                        # 예수금·주문가능금액, 보유종목·평가손익, 당일 실현손익, 미체결 주문 (국내 + 미국)
+kiwoom-order balance                       # 예수금·주문가능금액, 보유종목·평가손익만 짧게
 kiwoom-order buy 005930 10 -p 70000 --dry-run   # 확인 화면과 보낼 요청만 (전송 안 함)
 kiwoom-order buy 005930 10 -p 70000        # 지정가 매수 (-p 없으면 시장가)
 kiwoom-order buy NVDA 1 -p 180.5           # 미국주식 (거래소 자동, NY:IBM처럼 지정 가능)
@@ -155,7 +156,7 @@ kiwoom-order cancel 0000138                # 미체결 잔량 전부 취소 (번
   - 체결을 확인하지 못하면 매도를 내지 않고 취소·매도 명령을 안내합니다. 기다리는 동안 끄면 매도가 나가지 않습니다.
 - 평가손익과 당일 실현손익은 키움 계산값으로 수수료·세금을 뺀 금액입니다. 당일 실현손익은 합계와 매도한 종목별로 금액과 손익률(매입금액 대비)이 나오고,
   국내는 한국 날짜, 미국은 키움이 정한 '당일' 기준입니다. 미국 미체결은 키움이 정한 '오늘' 주문일자 것만 나옵니다.
-- `status`에서 일부 조회가 실패하면 그 칸에 실패 이유를 보여 줍니다(0원이나 '없음'으로 표시하지 않음).
+- `status`·`balance`에서 일부 조회가 실패하면 그 칸에 실패 이유를 보여 줍니다(0원이나 '없음'으로 표시하지 않음).
 
 ## toss-order (실제 주문)
 
