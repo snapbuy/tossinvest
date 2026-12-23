@@ -7,7 +7,7 @@
 //! 터미널에서는 웹소켓 체결(trade)을 구독해 현재가를 실시간으로 고치고, REST로 주기적으로 다시 맞춘다.
 //! 종목명은 GET /api/v1/stocks로 한 번만 조회.
 //! EPS는 토스 API에 없어서 네이버 증권에서 받고(1시간마다 다시 받음), PER은 현재가 ÷ EPS로 계산한다.
-//! RSI14(Wilder)와 200일 이동평균은 같은 일봉 200개로 계산하고, 오늘 봉 종가 자리에 현재가를 넣어 체결마다 다시 계산한다.
+//! RSI(14·10·30, Wilder)와 200일 이동평균은 같은 일봉 200개로 계산하고, 오늘 봉 종가 자리에 현재가를 넣어 체결마다 다시 계산한다.
 
 use std::{
     collections::HashMap,
@@ -37,8 +37,10 @@ const BASE_REFRESH_SECS: u64 = 600;
 const CANDLE_FETCH_CONCURRENCY: usize = 8;
 const EPS_REFRESH_SECS: u64 = 3600; // EPS는 분기마다 바뀌므로 자주 받을 필요 없음
 pub const RSI_PERIOD: usize = 14;
-/// 표에 함께 보이는 단기 이동평균 기간 (MA(5)·MA(20))
-pub const SHORT_MAS: [usize; 2] = [5, 20];
+/// 표 끝에 함께 보이는 RSI 기간 (RSI(10)·RSI(30))
+pub const EXTRA_RSIS: [usize; 2] = [10, 30];
+/// 표에 함께 보이는 단기 이동평균 기간 (MA(5)·MA(30))
+pub const SHORT_MAS: [usize; 2] = [5, 30];
 pub const MA_PERIOD: usize = 200;
 /// 일봉 요청 개수: 200일선에 필요한 만큼 (한 페이지 한도와 같음)
 const DAILY_COUNT: usize = MA_PERIOD;
@@ -66,12 +68,12 @@ pub const USAGE: &str = "\
     --once           한 번만 표시하고 끝냄 (파이프 출력이면 자동으로 한 번만)
 
   EPS·PER: EPS는 네이버 증권에서 받은 최근 결산 기준, PER은 현재가 ÷ EPS (적자면 -)
-  RSI(14): 일봉 종가 14일 RSI (Wilder), 오늘 종가 자리에 현재가를 넣어 실시간 계산.
+  RSI(14)·RSI(10)·RSI(30): 일봉 종가 14·10·30일 RSI (Wilder), 오늘 종가 자리에 현재가를 넣어 실시간 계산.
            현재가가 200일 이동평균보다 위면 빨간색, 아래면 파란색 (일봉이 200개 미만이면 색 없음)
-  MA(5)·MA(20): 5일·20일 종가 이동평균 (오늘 종가 자리에 현재가). 현재가가 선 위면 빨강, 아래면 파랑
+  MA(5)·MA(30): 5일·30일 종가 이동평균 (오늘 종가 자리에 현재가). 현재가가 선 위면 빨강, 아래면 파랑
 
-  실시간: 터미널에서 실행하면 웹소켓 체결을 받아 현재가·등락을 바로 고칩니다(최대 100종목).
-          장 마감·휴장이면 체결이 오지 않으므로 최근 종가를 보여 줍니다.
+  실시간: 터미널에서 실행하면 웹소켓 체결을 받아 지표를 바로 고칩니다(최대 100종목).
+          장 마감·휴장이면 체결이 오지 않으므로 최근 종가로 계산합니다.
 
   목록 파일: $TOSS_WATCHLIST_FILE 또는 ~/.config/toss/watchlist (한 줄에 한 종목, # 주석)
   호가까지 보려면 종목 없이 `toss-ticker`를 실행하세요 (관심종목의 체결·호가를 구독).
@@ -256,6 +258,25 @@ pub struct Tech {
     pub ma_sum: Option<f64>,
     /// 직전 거래일까지 최근 (SHORT_MAS[i]-1)개 종가 합. 모자라면 None
     pub short_sums: [Option<f64>; 2],
+    /// EXTRA_RSIS[i]일 RSI용 평균 상승폭·하락폭 (avg와 같은 방식)
+    pub extra_avgs: [Option<(f64, f64)>; 2],
+}
+
+/// Wilder 평활한 (평균 상승폭, 평균 하락폭). 종가가 period개 이하면 None
+fn wilder_avg(hist: &[f64], period: usize) -> Option<(f64, f64)> {
+    if hist.len() <= period {
+        return None;
+    }
+    let diffs: Vec<f64> = hist.windows(2).map(|w| w[1] - w[0]).collect();
+    let n = period as f64;
+    let (mut g, mut l) = diffs[..period].iter().fold((0.0, 0.0), |(g, l), d| (g + d.max(0.0), l + (-d).max(0.0)));
+    g /= n;
+    l /= n;
+    for d in &diffs[period..] {
+        g = (g * (n - 1.0) + d.max(0.0)) / n;
+        l = (l * (n - 1.0) + (-d).max(0.0)) / n;
+    }
+    Some((g, l))
 }
 
 impl Tech {
@@ -271,34 +292,29 @@ impl Tech {
         }
         let hist = &closes[..closes.len().checked_sub(1)?];
         let prev_close = *hist.last()?;
-        let avg = if hist.len() > period {
-            let diffs: Vec<f64> = hist.windows(2).map(|w| w[1] - w[0]).collect();
-            let n = period as f64;
-            let (mut g, mut l) =
-                diffs[..period].iter().fold((0.0, 0.0), |(g, l), d| (g + d.max(0.0), l + (-d).max(0.0)));
-            g /= n;
-            l /= n;
-            for d in &diffs[period..] {
-                g = (g * (n - 1.0) + d.max(0.0)) / n;
-                l = (l * (n - 1.0) + (-d).max(0.0)) / n;
-            }
-            Some((g, l))
-        } else {
-            None
-        };
+        let avg = wilder_avg(hist, period);
         let ma_sum = (hist.len() >= MA_PERIOD - 1).then(|| hist[hist.len() - (MA_PERIOD - 1)..].iter().sum());
         let short_sums = SHORT_MAS.map(|n| (hist.len() >= n - 1).then(|| hist[hist.len() - (n - 1)..].iter().sum()));
-        Some(Tech { period, prev_close, avg, ma_sum, short_sums })
+        let extra_avgs = EXTRA_RSIS.map(|n| wilder_avg(hist, n));
+        Some(Tech { period, prev_close, avg, ma_sum, short_sums, extra_avgs })
     }
 
     /// 현재가를 오늘 종가로 본 RSI (0~100)
     pub fn rsi(&self, price: f64) -> Option<f64> {
-        let (g, l) = self.avg?;
-        let n = self.period as f64;
+        Some(self.rsi_of(self.avg?, self.period, price))
+    }
+
+    /// 현재가를 오늘 종가로 본 EXTRA_RSIS[i]일 RSI
+    pub fn extra_rsi(&self, i: usize, price: f64) -> Option<f64> {
+        Some(self.rsi_of(self.extra_avgs[i]?, EXTRA_RSIS[i], price))
+    }
+
+    fn rsi_of(&self, (g, l): (f64, f64), period: usize, price: f64) -> f64 {
+        let n = period as f64;
         let d = price - self.prev_close;
         let g = (g * (n - 1.0) + d.max(0.0)) / n;
         let l = (l * (n - 1.0) + (-d).max(0.0)) / n;
-        Some(if l == 0.0 {
+        if l == 0.0 {
             if g == 0.0 {
                 50.0
             } else {
@@ -306,7 +322,7 @@ impl Tech {
             }
         } else {
             100.0 - 100.0 / (1.0 + g / l)
-        })
+        }
     }
 
     /// 현재가를 오늘 종가로 본 200일 이동평균
@@ -340,6 +356,10 @@ impl Row {
     }
     pub fn rsi(&self) -> Option<f64> {
         self.tech?.rsi(self.price?)
+    }
+    /// 현재가를 오늘 종가로 본 EXTRA_RSIS[i]일 RSI
+    pub fn extra_rsi(&self, i: usize) -> Option<f64> {
+        self.tech?.extra_rsi(i, self.price?)
     }
     /// 현재가를 오늘 종가로 본 SHORT_MAS[i]일 이동평균
     pub fn short_ma(&self, i: usize) -> Option<f64> {
@@ -427,52 +447,29 @@ pub(crate) fn clip(s: &str, n: usize) -> String {
 pub fn render_table(rows: &[Row], color: bool) -> String {
     let (red, blue, rst) = if color { ("\x1b[31m", "\x1b[34m", "\x1b[0m") } else { ("", "", "") };
     let mut out = format!(
-        "{} {} {} {} {} {} {} {} {} {} {}\n",
+        "{} {} {} {} {} {} {} {} {} {}\n",
         right("", 3),
         left("종목", 8),
         left("종목명", 20),
-        right("현재가", 12),
-        right("전일대비", 12),
-        right("등락률", 9),
         right("EPS", 10),
         right("PER", 7),
         right("RSI(14)", 7),
         right(&format!("MA({})", SHORT_MAS[0]), 11),
-        right(&format!("MA({})", SHORT_MAS[1]), 11)
+        right(&format!("MA({})", SHORT_MAS[1]), 11),
+        right(&format!("RSI({})", EXTRA_RSIS[0]), 7),
+        right(&format!("RSI({})", EXTRA_RSIS[1]), 7)
     );
-    out += &"-".repeat(120);
+    out += &"-".repeat(100);
     out += "\n";
     for (i, r) in rows.iter().enumerate() {
         let krw = r.krw();
-        let price = r.price.map(|p| fmt_price(p, krw)).unwrap_or_else(|| "-".into());
-        let (chg, rate, c) = match r.change() {
-            Some((d, rt)) => {
-                let c = if d > 0.0 {
-                    red
-                } else if d < 0.0 {
-                    blue
-                } else {
-                    ""
-                };
-                let arrow = if d > 0.0 {
-                    "▲"
-                } else if d < 0.0 {
-                    "▼"
-                } else {
-                    " "
-                };
-                (format!("{arrow}{}", fmt_price(d.abs(), krw)), format!("{:+.2}%", rt * 100.0), c)
-            }
-            None => ("-".into(), "-".into(), ""),
-        };
-        let price = if !krw && r.price.is_some() { format!("${price}") } else { price };
         let eps = match r.eps {
             Some(e) if krw => fmt_price(e, true),
             Some(e) => format!("{}${}", if e < 0.0 { "-" } else { "" }, fmt_price(e.abs(), false)),
             None => "-".into(),
         };
         let per = r.per().map(|p| format!("{p:.2}")).unwrap_or_else(|| "-".into());
-        let rsi = r.rsi().map(|v| format!("{v:.1}")).unwrap_or_else(|| "-".into());
+        let rsi = |v: Option<f64>| right(&v.map(|v| format!("{v:.1}")).unwrap_or_else(|| "-".into()), 7);
         // 200일선 위 빨강, 아래 파랑
         let (rc, rr) = match r.vs_ma() {
             Some(1) if color => (red, rst),
@@ -499,21 +496,20 @@ pub fn render_table(rows: &[Row], color: bool) -> String {
                 }
             })
             .collect();
-        // 현재가가 없어 최근 일봉 종가로 대신한 종목은 가격 뒤에 *
-        let price = if r.from_close && r.price.is_some() { format!("{price}*") } else { price };
+        // 현재가가 없어 최근 일봉 종가로 계산한 종목은 코드 뒤에 *
+        let code = if r.from_close && r.price.is_some() { format!("{}*", r.code) } else { r.code.clone() };
         out += &format!(
-            "{} {} {} {c}{} {} {}{rst} {} {} {rc}{}{rr} {} {}\n",
+            "{} {} {} {} {} {rc}{}{rr} {} {} {rc}{} {}{rr}\n",
             right(&(i + 1).to_string(), 3),
-            left(&r.code, 8),
+            left(&code, 8),
             left(&clip(&r.name, 20), 20),
-            right(&price, 12),
-            right(&chg, 12),
-            right(&rate, 9),
             right(&eps, 10),
             right(&per, 7),
-            right(&rsi, 7),
+            rsi(r.rsi()),
             mas[0],
             mas[1],
+            rsi(r.extra_rsi(0)),
+            rsi(r.extra_rsi(1)),
         );
     }
     out
@@ -760,7 +756,7 @@ pub fn run_local(cmd: &Cmd, m: Market) -> Result<bool> {
 pub fn footnote(rows: &[Row], price_err: Option<&str>) -> String {
     let mut out = String::new();
     if rows.iter().any(|r| r.from_close) {
-        out += "\n* 현재가 뒤에 *가 붙은 종목은 현재가가 없어 최근 일봉 종가로 표시 (휴장·장 마감)";
+        out += "\n* 종목코드 뒤에 *가 붙은 종목은 현재가가 없어 최근 일봉 종가로 계산 (휴장·장 마감)";
     }
     let missing: Vec<&str> = rows.iter().filter(|r| r.price.is_none()).map(|r| r.code.as_str()).collect();
     if !missing.is_empty() {
@@ -1054,8 +1050,8 @@ mod tests {
         assert!(r.from_close);
         assert!(r.krw());
         let t = render_table(std::slice::from_ref(&r), false);
-        assert!(t.contains("56,500*"), "{t}");
-        assert!(t.contains("+1.25%"), "{t}");
+        assert!(t.contains("005930* "), "{t}");
+        assert_eq!(r.change(), Some((700.0, 700.0 / 55800.0)));
         assert!(footnote(&[r], None).contains("종가"));
         // 현재가가 오면 그걸 쓰고 종가 표시는 안 함
         let p = serde_json::json!({"lastPrice": "57000", "currency": "KRW", "timestamp": "2026-12-14T09:00:01+09:00"});
@@ -1091,32 +1087,20 @@ mod tests {
         let mut kr = row("005930", 56500.0, Some(55800.0));
         kr.name = "삼성전자".into();
         kr.currency = "KRW".into();
-        kr.ts = "2026-12-12T15:30:00+09:00".into();
+        kr.eps = Some(5000.0);
         let mut us = row("AAPL", 190.5, Some(195.0));
         us.currency = "USD".into();
         let t = render_table(&[kr, us, Row { code: "XYZ".into(), ..Default::default() }], false);
-        assert!(t.contains("56,500"), "{t}");
-        assert!(t.contains("▲700"), "{t}");
-        assert!(t.contains("+1.25%"), "{t}");
-        assert!(!t.contains("15:30:00") && !t.contains("시각"), "{t}");
-        assert!(t.contains("$190.50"), "{t}");
-        assert!(t.contains("▼4.50"), "{t}");
-        assert!(t.contains("-2.31%"), "{t}");
+        // 가격·등락 열은 없음
+        assert!(!t.contains("현재가") && !t.contains("56,500") && !t.contains("$190.50") && !t.contains('%'), "{t}");
+        let head: Vec<&str> = t.lines().next().unwrap().split_whitespace().collect();
+        assert_eq!(head, ["종목", "종목명", "EPS", "PER", "RSI(14)", "MA(5)", "MA(30)", "RSI(10)", "RSI(30)"], "{t}");
         assert!(!t.contains('\x1b'));
         // 행번호: 표시 순서대로 1부터
         let nums: Vec<&str> = t.lines().skip(2).map(|l| l.split_whitespace().next().unwrap_or("")).collect();
         assert_eq!(nums, ["1", "2", "3"], "{t}");
-        // 한글 이름이 있어도 열이 맞는지: 각 데이터 줄에서 현재가 끝 위치가 같다
-        let ends: Vec<usize> = t
-            .lines()
-            .skip(2)
-            .take(2)
-            .map(|l| {
-                let before = &l[..l.find(if l[4..].starts_with("AAPL") { "$190.50" } else { "56,500" }).unwrap()];
-                width(before)
-            })
-            .collect();
-        assert_eq!(ends[0] + "56,500".len(), ends[1] + "$190.50".len());
+        // 한글 이름이 있어도 줄 폭이 모두 같다
+        assert!(t.lines().all(|l| width(l) == 100), "{t}");
     }
 
     #[test]
@@ -1136,16 +1120,16 @@ mod tests {
         assert!(t.contains("-$1.50"), "{t}");
         // 적자·EPS 없음이면 PER은 "-"
         let loss_line = t.lines().find(|l| l[4..].starts_with("LOSS")).unwrap();
-        assert!(loss_line.split_whitespace().nth(6) == Some("-"), "{loss_line}");
+        assert!(loss_line.split_whitespace().nth(3) == Some("-"), "{loss_line}");
     }
 
     /// 교과서식 Wilder RSI: 전체 종가로 한 번에 계산
-    fn rsi_full(closes: &[f64]) -> f64 {
+    fn rsi_full(closes: &[f64], period: usize) -> f64 {
         let d: Vec<f64> = closes.windows(2).map(|w| w[1] - w[0]).collect();
-        let n = RSI_PERIOD as f64;
-        let mut g = d[..RSI_PERIOD].iter().map(|x| x.max(0.0)).sum::<f64>() / n;
-        let mut l = d[..RSI_PERIOD].iter().map(|x| (-x).max(0.0)).sum::<f64>() / n;
-        for x in &d[RSI_PERIOD..] {
+        let n = period as f64;
+        let mut g = d[..period].iter().map(|x| x.max(0.0)).sum::<f64>() / n;
+        let mut l = d[..period].iter().map(|x| (-x).max(0.0)).sum::<f64>() / n;
+        for x in &d[period..] {
             g = (g * (n - 1.0) + x.max(0.0)) / n;
             l = (l * (n - 1.0) + (-x).max(0.0)) / n;
         }
@@ -1161,11 +1145,17 @@ mod tests {
         let closes = wave(200);
         let t = Tech::from_closes(&closes).unwrap();
         let last = *closes.last().unwrap();
-        assert!((t.rsi(last).unwrap() - rsi_full(&closes)).abs() < 1e-9);
+        assert!((t.rsi(last).unwrap() - rsi_full(&closes, RSI_PERIOD)).abs() < 1e-9);
         // 현재가가 바뀌면 오늘 종가만 바꾼 것과 같다
         let mut moved = closes.clone();
         *moved.last_mut().unwrap() = last + 3.0;
-        assert!((t.rsi(last + 3.0).unwrap() - rsi_full(&moved)).abs() < 1e-9);
+        assert!((t.rsi(last + 3.0).unwrap() - rsi_full(&moved, RSI_PERIOD)).abs() < 1e-9);
+        for (i, n) in EXTRA_RSIS.into_iter().enumerate() {
+            assert!((t.extra_rsi(i, last + 3.0).unwrap() - rsi_full(&moved, n)).abs() < 1e-9, "RSI({n})");
+        }
+        // RSI(30)은 종가 32개부터
+        assert!(Tech::from_closes(&wave(31)).unwrap().extra_rsi(1, 100.0).is_none());
+        assert!(Tech::from_closes(&wave(32)).unwrap().extra_rsi(1, 100.0).is_some());
         let ma = closes.iter().sum::<f64>() / 200.0;
         assert!((t.ma(last).unwrap() - ma).abs() < 1e-9);
     }
@@ -1220,23 +1210,23 @@ mod tests {
     }
 
     #[test]
-    fn table_shows_ma5_ma20_colored_by_price() {
-        let closes: Vec<f64> = (1..=30).map(|i| i as f64).collect();
+    fn table_shows_ma5_ma30_colored_by_price() {
+        let closes: Vec<f64> = (1..=40).map(|i| i as f64).collect();
         let tech = Tech::from_closes(&closes);
-        // 5일선 = (26+27+28+29+p)/5, 20일선 = (11..=29 합 + p)/20
+        // 5일선 = (36+37+38+39+p)/5, 30일선 = (11..=39 합 + p)/30
         let t = tech.unwrap();
-        assert_eq!(t.short_ma(0, 30.0), Some(28.0));
-        assert_eq!(t.short_ma(1, 30.0), Some(20.5));
+        assert_eq!(t.short_ma(0, 40.0), Some(38.0));
+        assert_eq!(t.short_ma(1, 40.0), Some(25.5));
         assert!(Tech::from_closes(&closes[..4]).unwrap().short_ma(0, 1.0).is_none());
         assert!(Tech::from_closes(&closes[..5]).unwrap().short_ma(0, 1.0).is_some());
-        let mut mid = row("MID", 25.0, None); // 5일선(27) 아래, 20일선(20.25) 위
+        let mut mid = row("MID", 34.0, None); // 5일선(36.8) 아래, 30일선(25.3) 위
         mid.currency = "USD".into();
         mid.tech = tech;
         let tb = render_table(&[mid, row("NA", 1.0, None)], true);
-        assert!(tb.contains("MA(5)") && tb.contains("MA(20)"), "{tb}");
+        assert!(tb.contains("MA(5)") && tb.contains("MA(30)"), "{tb}");
         let line = tb.lines().find(|l| l.get(4..).is_some_and(|x| x.starts_with("MID"))).unwrap();
-        assert!(line.contains("\x1b[34m     $27.00\x1b[0m"), "{line}");
-        assert!(line.contains("\x1b[31m     $20.25\x1b[0m"), "{line}");
+        assert!(line.contains("\x1b[34m     $36.80\x1b[0m"), "{line}");
+        assert!(line.contains("\x1b[31m     $25.30\x1b[0m"), "{line}");
         let plain = render_table(&[row("NA", 1.0, None)], false);
         assert_eq!(plain.lines().next().map(width), plain.lines().nth(1).map(width), "{plain}");
     }
