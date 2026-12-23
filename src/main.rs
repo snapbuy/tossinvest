@@ -23,6 +23,9 @@
 //! 이동평균: toss-ticker ma <N...> [종목...]
 //!   (N일 종가 이동평균과 현재가 괴리. 예: ma 30 005930, ma 60. 종목 생략 시 관심종목. 자세한 옵션은 toss-ticker ma --help)
 //!
+//! 볼린저 밴드: toss-ticker bol [N] [종목...] [-k 배수] [-d 거래일]
+//!   (N일(기본 20) 볼린저 밴드 상단·중심·하단, -d 30이면 최근 30거래일 날짜별. 종목 생략 시 관심종목. 자세한 옵션은 toss-ticker bol --help)
+//!
 //! 변동성(σ): toss-ticker sd [기간] <종목...> [-k 배수] [-f 비용%]
 //!   (최근 250거래일 일간 수익률 표준편차와 비용 뺀 σ 익절 수익률·목표가. 주문 없음, 주문은 toss-order sd. 자세한 옵션은 toss-ticker sd --help)
 //!
@@ -38,6 +41,7 @@
 //!   종목코드 없이 실행하면 저장된 관심종목을 실시간으로 구독합니다 (비어 있으면 삼성전자).
 
 mod alpha;
+mod bol_toss;
 mod chart;
 mod fundamentals;
 mod histo;
@@ -433,6 +437,19 @@ async fn main() -> Result<()> {
         };
     }
 
+    if args.first().is_some_and(|a| toss_ticker::bollinger::is_cmd(a)) {
+        let Some(opts) = bol_toss::parse_args(&args)? else {
+            println!("{}", toss_ticker::bollinger::usage());
+            return Ok(());
+        };
+        let (client_id, client_secret) = load_credentials()?;
+        let auth = TokenCache::new(client_id, client_secret);
+        return tokio::select! {
+            r = bol_toss::run(opts, auth) => r,
+            _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
+        };
+    }
+
     if args.first().is_some_and(|a| toss_ticker::sd::is_cmd(a)) {
         let Some(opts) = sd_toss::parse_args(&args)? else {
             println!("{}", sd_toss::usage());
@@ -499,7 +516,7 @@ async fn main() -> Result<()> {
     let mut codes: Vec<String> = Vec::new();
     for c in args.iter().flat_map(|a| watch::split_codes(a)) {
         if !watch::valid_code(&c) || c.starts_with('-') {
-            bail!("알 수 없는 종목코드·옵션: {c}\n\n사용법: toss-ticker [종목...]  (chart, histo, prob, rsi, ma, per, eps, sml, alpha, watch, --rank 는 각 --help 참고)");
+            bail!("알 수 없는 종목코드·옵션: {c}\n\n사용법: toss-ticker [종목...]  (chart, histo, prob, rsi, ma, bol, per, eps, sml, alpha, watch, --rank 는 각 --help 참고)");
         }
         if !codes.contains(&c) {
             codes.push(c);
