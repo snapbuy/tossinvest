@@ -1,6 +1,6 @@
 TOSS 증권 API를 사용해서 시장 모니터링 및 전략매매를 Rust로 구현합니다.
 
-~/.zshrc 에 위의 내용을 넣어주고 "source ~/.zshrc" 하면 설정은 끝입니다.
+~/.zshrc 에 아래의 내용을 넣어주고 "source ~/.zshrc" 하면 설정은 끝입니다.
 예) 
 export TOSS_CLIENT_ID="발급 받은 클라이언트 키"
 export TOSS_CLIENT_SECRET='발급 받은 클라이언트 비밀 키'
