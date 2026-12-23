@@ -1,3 +1,16 @@
+## Rust 설치
+
+macOS 기준이며, Rust 1.89 이상이 필요합니다.
+
+```bash
+xcode-select --install                                            # 링커 등 빌드 도구 (이미 있으면 생략)
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh    # Rust 설치 (물어보면 Enter)
+source "$HOME/.cargo/env"                                         # 현재 터미널에 바로 적용
+cargo --version                                                   # 1.89 이상이면 완료
+```
+
+이미 rustup으로 설치했다면 `rustup update stable`로 최신 버전으로 올리면 됩니다.
+
 TOSS 증권 API를 사용해서 시장 모니터링 및 전략매매를 Rust로 구현합니다.
 
 ~/.zshrc 에 아래의 내용을 넣어주고 "source ~/.zshrc" 하면 설정은 끝입니다.
