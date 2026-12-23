@@ -1,6 +1,7 @@
 //! 토스증권 Open API 공용 코드 (터미널 뷰어 `toss-ticker`, 주문 CLI `toss-order`, MCP 서버 `toss-mcp`가 공유)
 //!
 //! - [`auth`]: 자격증명·토큰 발급·프로세스 간 토큰 공유
+//! - [`bollinger`]: 볼린저 밴드 상단·중심·하단 계산과 표 (toss-ticker bol)
 //! - [`http`]: REST 호출, 에러 판별, 재시도
 //! - [`ws`]: 웹소켓 구독 선언·에러 프레임 분류
 //! - [`live`]: 실시간 연결 관리 (재연결·PING·무응답 감지, 모든 실시간 화면 공용)
@@ -19,6 +20,7 @@
 //! 자주 쓰는 항목은 루트에서 다시 내보내므로 `toss_ticker::api_get`처럼 바로 쓸 수 있다.
 
 pub mod auth;
+pub mod bollinger;
 pub mod book_box;
 pub mod candles;
 pub mod http;
