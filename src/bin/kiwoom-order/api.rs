@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use toss_ticker::book_box::fmt_num;
-use toss_ticker::kiwoom::{self, TokenManager};
+use toss_ticker::kiwoom::{self, Rejected, TokenManager};
 
 pub const KR_ACNT: &str = "/api/dostk/acnt";
 pub const US_ACNT: &str = "/api/us/acnt";
@@ -17,6 +17,22 @@ const MAX_PAGES: usize = 20;
 /// 1700~1702: 허용된 요청 개수 초과
 fn is_rate_limited(msg: &str) -> bool {
     msg.contains("허용된") && msg.contains("초과")
+}
+
+/// 미국 계좌 TR은 내역이 없으면 빈 목록 대신 코드 20으로 거절한다:
+/// `[2000](571758:조회내역이 없습니다.)`, `[2000](571758:해당 계좌의미체결내역이 없습니다.)`.
+/// 코드 20은 다른 오류에도 쓰일 수 있어 안쪽 번호와 문구까지 맞을 때만 '없음'으로 본다
+fn is_no_rows(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Rejected>()
+        .is_some_and(|r| r.code == 20 && r.msg.contains("(571758:") && r.msg.contains("내역이 없습니다"))
+}
+
+/// '내역 없음' 거절을 빈 `result_list`로 바꾼다. 다른 오류는 그대로 둔다
+fn no_rows_as_empty(r: Result<Value>) -> Result<Value> {
+    match r {
+        Err(e) if is_no_rows(&e) => Ok(json!({"result_list": []})),
+        r => r,
+    }
 }
 
 /// TR 한 번 (연속조회면 `list` 배열을 이어 붙임). 호출 한도에 걸리면 조금 쉬었다가 다시
@@ -32,6 +48,8 @@ pub async fn query(tokens: &TokenManager, id: &str, path: &str, body: Value, lis
                     Some(s) => tokio::time::sleep(Duration::from_secs(s)).await,
                     None => return Err(e),
                 },
+                // 이어받는 중이면 다음 쪽이 없다는 뜻이므로 앞에서 받은 줄을 돌려준다
+                Err(e) if is_no_rows(&e) && out.is_some() => break (Value::Null, None),
                 r => break r?,
             }
         };
@@ -79,7 +97,7 @@ pub async fn us_holdings(t: &TokenManager) -> Result<Value> {
 
 pub async fn us_open(t: &TokenManager) -> Result<Value> {
     let body = json!({"ord_dt": "", "slby_tp": "0", "stex_tp": "", "stk_cd": ""});
-    query(t, "ust21050", US_ACNT, body, "result_list").await
+    no_rows_as_empty(query(t, "ust21050", US_ACNT, body, "result_list").await)
 }
 
 /// 국내 당일 실현손익 합계 (수수료·세금 뺀 값)
@@ -96,7 +114,7 @@ pub async fn kr_realized_rows(t: &TokenManager) -> Result<Value> {
 /// 미국 당일 실현손익 (달러, 합계와 체결별)
 pub async fn us_realized(t: &TokenManager) -> Result<Value> {
     let body = json!({"stex_tp": "", "stk_cd": "", "fc_krw_tp": "0"});
-    query(t, "ust21630", US_ACNT, body, "result_list").await
+    no_rows_as_empty(query(t, "ust21630", US_ACNT, body, "result_list").await)
 }
 
 /// 키움 숫자 문자열 ("-00000000196888", "+74100", "1,507.70") → 수. 비었거나 숫자가 아니면 None
@@ -134,6 +152,24 @@ mod tests {
         assert_eq!(first["oso"].as_array().unwrap().len(), 2);
         append_rows(&mut first, json!({}), "oso");
         assert_eq!((first["oso"].as_array().unwrap().len(), first["x"].as_str()), (2, Some("keep")));
+    }
+
+    #[test]
+    fn only_no_rows_rejection_becomes_empty() {
+        let rejected = |code, msg: &str| -> Result<Value> {
+            Err(Rejected { api_id: "ust21050".into(), code, msg: msg.into() }.into())
+        };
+        // 실계좌에서 받은 문구 그대로
+        for msg in ["[2000](571758:조회내역이 없습니다.)", "[2000](571758:해당 계좌의미체결내역이 없습니다.)"]
+        {
+            assert_eq!(no_rows_as_empty(rejected(20, msg)).unwrap(), json!({"result_list": []}));
+            assert!(no_rows_as_empty(rejected(1, msg)).is_err());
+        }
+        for msg in ["해외주식 미신청", "[2000](571758:조회할 수 없습니다.)", "[2000](500000:계좌내역이 없습니다.)"]
+        {
+            assert!(no_rows_as_empty(rejected(20, msg)).is_err(), "{msg}");
+        }
+        assert!(no_rows_as_empty(Err(anyhow!("시간 초과"))).is_err());
     }
 
     #[test]
