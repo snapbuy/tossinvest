@@ -239,6 +239,10 @@ impl Screen {
         note: impl Fn(&Value) -> String,
     ) {
         match r {
+            // 내역이 없다는 응답에는 합계가 없다
+            Ok(v) if v[key].is_null() && v["result_list"].as_array().is_some_and(|x| x.is_empty()) => {
+                self.line(&format!("\n  {}{}", pad("당일 실현손익", 16), rpad("없음", 20)));
+            }
             Ok(v) => {
                 let total = num(&v[key]);
                 let cost = rows.and_then(|x| x.iter().map(|x| x.cost).sum::<Option<f64>>());
@@ -510,6 +514,21 @@ mod tests {
             assert!(s.contains(want), "{want:?} 없음\n{s}");
         }
         assert!(!s.contains("실현손익") && !s.contains("미체결"), "{s}");
+    }
+
+    #[test]
+    fn no_us_history_is_shown_as_none() {
+        let mut a = sample();
+        let d = a.today.as_mut().unwrap();
+        d.us_open = Ok(json!({"result_list": []}));
+        d.us_realized = Ok(json!({"result_list": []}));
+        let s = render(&a, "t", false);
+        let us = &s[s.find("(달러)").unwrap()..];
+        assert!(us.contains(&format!("당일 실현손익   {}\n", rpad("없음", 20))), "{us}");
+        assert!(us.contains("미체결 주문 0 (오늘 주문일자)") && !us.contains("실패"), "{us}");
+        // 목록조차 없는 응답은 '없음'이라고 하지 않는다
+        a.today.as_mut().unwrap().us_realized = Ok(json!({}));
+        assert!(!render(&a, "t", false).contains("없음"));
     }
 
     #[test]
