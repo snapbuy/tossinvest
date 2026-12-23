@@ -31,6 +31,12 @@ pub fn fmt_price(p: f64, kr: bool) -> String {
     }
 }
 
+/// 호가 단위로 내린 가격 (지정가 매수가 기준가를 넘지 않도록)
+pub fn floor_price(p: f64, kr: bool) -> f64 {
+    let t = tick(p, kr);
+    (p / t + 1e-9).floor() * t
+}
+
 /// 기준가 × (1 + rate%) 를 호가 단위로 올림 → 수익률이 rate% 이상이 되도록
 pub fn take_profit_price(base: f64, rate: f64, kr: bool) -> String {
     let up = |x: f64| {
@@ -65,6 +71,16 @@ mod tests {
         assert_eq!(take_profit_price(700_000.0, 3.0, true), "721000");
         // 가격대 경계를 넘으면 새 호가 단위에 맞춘다: 1950 × 1.03 = 2008.5 → 5원 단위 2010
         assert_eq!(take_profit_price(1_950.0, 3.0, true), "2010");
+    }
+
+    #[test]
+    fn floor_price_rounds_down_to_tick() {
+        assert_eq!(fmt_price(floor_price(71_290.0, true), true), "71200");
+        assert_eq!(fmt_price(floor_price(71_200.0, true), true), "71200");
+        assert_eq!(fmt_price(floor_price(2_003.9, true), true), "2000");
+        assert_eq!(fmt_price(floor_price(171.239, false), false), "171.23");
+        assert_eq!(fmt_price(floor_price(0.29, false), false), "0.29");
+        assert_eq!(fmt_price(floor_price(0.12349, false), false), "0.1234");
     }
 
     #[test]

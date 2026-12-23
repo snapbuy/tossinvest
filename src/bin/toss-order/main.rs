@@ -29,6 +29,7 @@
 //!   toss-order strategy [ma-cross] <종목> <수량|--amount A> [-p 가격] [--take-profit R]
 //!                                                                 매수 신호면 미보유일 때만 매수, 매도 신호면 보유분 전량 시장가 매도
 //!   toss-order backtest [ma-cross] <종목> [--days 500] [--fee 0.1]  과거 일봉으로 성과 확인 (주문 없음)
+//!   toss-order signal|strategy|backtest bol [30] <종목> ...          볼린저 하단 매수·홀딩: 미보유면 밴드 하단에 지정가 매수, 매도 없음
 //!
 //!   공통: --account <accountSeq> (생략 시 첫 계좌), --dry-run (보낼 요청만 출력)
 //!
@@ -66,7 +67,7 @@ use crate::{
     cli::{expire_date, is_all, parse, today_kst, USAGE},
     cond::{build_oto, cancel_cond, list_cond, place_oto, print_cond_dry_run, resolve_oto, take_profit},
     order::{build_order, cancel, list, place, print_dry_run},
-    strategy::{backtest, build_strategy_buy, fee_rate, periods, signal, strategy, strategy_args},
+    strategy::{backtest, fee_rate, signal, strategy, strategy_args},
 };
 
 #[tokio::main]
@@ -132,15 +133,14 @@ async fn main() -> Result<()> {
         _ => None,
     };
 
-    // 전략 명령: 전략 이름을 떼고, 매수 신호에서 낼 주문과 기간·비용 입력을 미리 검증한다
+    // 전략 명령: 전략 이름·기간을 떼고, 매수 신호에서 낼 주문과 기간·비용 입력을 미리 검증한다
     let strat = match cmd.as_str() {
         "signal" | "strategy" | "backtest" => {
             let s = strategy_args(&args)?;
-            periods(&s)?;
-            fee_rate(&s)?;
+            fee_rate(&s.args)?;
             if cmd == "strategy" {
-                build_strategy_buy(&s)?;
-            } else if s.take_profit.is_some() || s.amount.is_some() || s.price.is_some() {
+                s.check_buy()?;
+            } else if s.args.take_profit.is_some() || s.args.amount.is_some() || s.args.price.is_some() {
                 bail!("{cmd}는 조회 전용이라 주문 옵션(-p, --amount, --take-profit)을 받지 않습니다");
             }
             Some(s)
