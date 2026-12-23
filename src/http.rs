@@ -79,7 +79,7 @@ pub fn is_not_found(e: &anyhow::Error) -> bool {
     e.downcast_ref::<ApiError>().is_some_and(|a| a.status == 404)
 }
 
-const MAX_429_RETRIES: u32 = 2;
+pub const MAX_429_RETRIES: u32 = 2;
 
 /// 일봉·분봉(`/api/v1/candles`, MARKET_DATA_CHART 그룹)의 초당 요청 수. 문서 한도는 20/s인데
 /// 다른 창(watch 등) 몫과 시계 오차를 남겨 조금 낮게 잡는다.
@@ -108,7 +108,7 @@ async fn pace(path: &str) {
 const NOT_FOUND_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 /// 429면 기다릴 시간: Retry-After(초, 최대 5초) 또는 1초, 2초
-fn retry_after(resp: &reqwest::Response, attempt: u32) -> Duration {
+pub fn retry_after(resp: &reqwest::Response, attempt: u32) -> Duration {
     let hinted = resp
         .headers()
         .get(reqwest::header::RETRY_AFTER)

@@ -1,17 +1,23 @@
 //! 토스 주문 API 호출: 인증 헤더·계좌 헤더, 401 재시도, 에러 응답을 사람이 읽을 메시지로 바꾸기.
-//! 주문·취소처럼 서버 상태를 바꾸는 요청은 응답을 못 받아도 자동으로 다시 보내지 않는다.
+//! 조회(GET)가 429(요청 한도 초과)로 거절되면 잠깐 쉬고 다시 시도한다.
+//! 주문·취소처럼 서버 상태를 바꾸는 요청은 응답을 못 받거나 429여도 자동으로 다시 보내지 않는다.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
-use toss_ticker::{read_body, TokenCache, API_BASE};
+use toss_ticker::{
+    http::{retry_after, MAX_429_RETRIES},
+    read_body, TokenCache, API_BASE,
+};
 
 pub const COND_PATH: &str = "/api/v1/conditional-orders";
 
 pub struct Api {
     pub http: reqwest::Client,
     pub auth: TokenCache,
+    /// 계좌 목록. `/api/v1/accounts` 한도가 초당 1회뿐이라 한 번 받은 것을 실행이 끝날 때까지 다시 쓴다
+    accounts: Option<Vec<i64>>,
 }
 
 impl Api {
@@ -19,6 +25,7 @@ impl Api {
         Ok(Self {
             http: reqwest::Client::builder().timeout(Duration::from_secs(15)).build()?,
             auth: TokenCache::new(client_id, client_secret),
+            accounts: None,
         })
     }
 
@@ -30,7 +37,8 @@ impl Api {
         account: Option<i64>,
         body: Option<&Value>,
     ) -> Result<Value> {
-        for attempt in 0..2 {
+        let (mut retried_401, mut waits_429) = (false, 0);
+        loop {
             let tok = self.auth.get().await?;
             let mut req = self.http.request(method.clone(), format!("{API_BASE}{path}")).query(query).bearer_auth(&tok);
             if let Some(seq) = account {
@@ -47,8 +55,14 @@ impl Api {
             };
             let status = resp.status();
             // 401은 요청이 처리되기 전 인증 단계 실패 → 재시도해도 주문이 중복되지 않음 (clientOrderId도 동일)
-            if status.as_u16() == 401 && attempt == 0 {
+            if status.as_u16() == 401 && !retried_401 {
+                retried_401 = true;
                 self.auth.invalidate();
+                continue;
+            }
+            if status.as_u16() == 429 && method == reqwest::Method::GET && waits_429 < MAX_429_RETRIES {
+                tokio::time::sleep(retry_after(&resp, waits_429)).await;
+                waits_429 += 1;
                 continue;
             }
             let text = read_body(resp).await;
@@ -89,7 +103,6 @@ impl Api {
             }
             return Ok(v["result"].clone());
         }
-        bail!("인증 실패 (401)")
     }
 
     pub async fn get(&mut self, path: &str, query: &[(&str, &str)], account: Option<i64>) -> Result<Value> {
@@ -101,8 +114,16 @@ impl Api {
     }
 
     pub async fn account(&mut self, wanted: Option<i64>) -> Result<i64> {
-        let list = self.get("/api/v1/accounts", &[], None).await?;
-        let seqs: Vec<i64> = list.as_array().into_iter().flatten().filter_map(|a| a["accountSeq"].as_i64()).collect();
+        let seqs = match &self.accounts {
+            Some(s) => s.clone(),
+            None => {
+                let list = self.get("/api/v1/accounts", &[], None).await?;
+                let seqs: Vec<i64> =
+                    list.as_array().into_iter().flatten().filter_map(|a| a["accountSeq"].as_i64()).collect();
+                self.accounts = Some(seqs.clone());
+                seqs
+            }
+        };
         match wanted {
             Some(w) if seqs.contains(&w) => Ok(w),
             Some(w) => bail!("accountSeq {w} 계좌가 없습니다 (있는 계좌: {seqs:?})"),
@@ -133,4 +154,20 @@ pub fn unsent_hint(path: &str, body: Option<&Value>, e: &reqwest::Error) -> Stri
 pub fn client_order_id() -> String {
     let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     format!("cli-{}-{}-{}", t.as_secs(), t.subsec_nanos(), std::process::id())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn account_reuses_the_first_list() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut api = Api::new("id".into(), "secret".into()).unwrap();
+        // 이미 받은 목록이 있으면 네트워크(토큰 발급 포함) 없이 답한다
+        api.accounts = Some(vec![7, 8]);
+        assert_eq!(api.account(None).await.unwrap(), 7);
+        assert_eq!(api.account(Some(8)).await.unwrap(), 8);
+        assert!(api.account(Some(9)).await.is_err());
+    }
 }
