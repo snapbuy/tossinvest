@@ -7,7 +7,7 @@
 //! 터미널에서는 웹소켓 체결(trade)을 구독해 현재가를 실시간으로 고치고, REST로 주기적으로 다시 맞춘다.
 //! 종목명은 GET /api/v1/stocks로 한 번만 조회.
 //! EPS는 토스 API에 없어서 네이버 증권에서 받고(1시간마다 다시 받음), PER은 현재가 ÷ EPS로 계산한다.
-//! RSI(14·10·30, Wilder)와 200일 이동평균은 같은 일봉 200개로 계산하고, 오늘 봉 종가 자리에 현재가를 넣어 체결마다 다시 계산한다.
+//! RSI(14·30, Wilder)와 200일 이동평균은 같은 일봉 200개로 계산하고, 오늘 봉 종가 자리에 현재가를 넣어 체결마다 다시 계산한다.
 
 use std::{
     collections::HashMap,
@@ -37,8 +37,8 @@ const BASE_REFRESH_SECS: u64 = 600;
 const CANDLE_FETCH_CONCURRENCY: usize = 8;
 const EPS_REFRESH_SECS: u64 = 3600; // EPS는 분기마다 바뀌므로 자주 받을 필요 없음
 pub const RSI_PERIOD: usize = 14;
-/// 표 끝에 함께 보이는 RSI 기간 (RSI(10)·RSI(30))
-pub const EXTRA_RSIS: [usize; 2] = [10, 30];
+/// 표에 함께 보이는 긴 RSI 기간 (RSI(30))
+pub const LONG_RSI_PERIOD: usize = 30;
 /// 표에 함께 보이는 단기 이동평균 기간 (MA(5)·MA(30))
 pub const SHORT_MAS: [usize; 2] = [5, 30];
 pub const MA_PERIOD: usize = 200;
@@ -68,7 +68,7 @@ pub const USAGE: &str = "\
     --once           한 번만 표시하고 끝냄 (파이프 출력이면 자동으로 한 번만)
 
   EPS·PER: EPS는 네이버 증권에서 받은 최근 결산 기준, PER은 현재가 ÷ EPS (적자면 -)
-  RSI(14)·RSI(10)·RSI(30): 일봉 종가 14·10·30일 RSI (Wilder), 오늘 종가 자리에 현재가를 넣어 실시간 계산.
+  RSI(14)·RSI(30): 일봉 종가 14·30일 RSI (Wilder), 오늘 종가 자리에 현재가를 넣어 실시간 계산.
            현재가가 200일 이동평균보다 위면 빨간색, 아래면 파란색 (일봉이 200개 미만이면 색 없음)
   MA(5)·MA(30): 5일·30일 종가 이동평균 (오늘 종가 자리에 현재가). 현재가가 선 위면 빨강, 아래면 파랑
 
@@ -258,8 +258,8 @@ pub struct Tech {
     pub ma_sum: Option<f64>,
     /// 직전 거래일까지 최근 (SHORT_MAS[i]-1)개 종가 합. 모자라면 None
     pub short_sums: [Option<f64>; 2],
-    /// EXTRA_RSIS[i]일 RSI용 평균 상승폭·하락폭 (avg와 같은 방식)
-    pub extra_avgs: [Option<(f64, f64)>; 2],
+    /// LONG_RSI_PERIOD일 RSI용 평균 상승폭·하락폭 (avg와 같은 방식)
+    pub long_avg: Option<(f64, f64)>,
 }
 
 /// Wilder 평활한 (평균 상승폭, 평균 하락폭). 종가가 period개 이하면 None
@@ -295,8 +295,8 @@ impl Tech {
         let avg = wilder_avg(hist, period);
         let ma_sum = (hist.len() >= MA_PERIOD - 1).then(|| hist[hist.len() - (MA_PERIOD - 1)..].iter().sum());
         let short_sums = SHORT_MAS.map(|n| (hist.len() >= n - 1).then(|| hist[hist.len() - (n - 1)..].iter().sum()));
-        let extra_avgs = EXTRA_RSIS.map(|n| wilder_avg(hist, n));
-        Some(Tech { period, prev_close, avg, ma_sum, short_sums, extra_avgs })
+        let long_avg = wilder_avg(hist, LONG_RSI_PERIOD);
+        Some(Tech { period, prev_close, avg, ma_sum, short_sums, long_avg })
     }
 
     /// 현재가를 오늘 종가로 본 RSI (0~100)
@@ -304,9 +304,9 @@ impl Tech {
         Some(self.rsi_of(self.avg?, self.period, price))
     }
 
-    /// 현재가를 오늘 종가로 본 EXTRA_RSIS[i]일 RSI
-    pub fn extra_rsi(&self, i: usize, price: f64) -> Option<f64> {
-        Some(self.rsi_of(self.extra_avgs[i]?, EXTRA_RSIS[i], price))
+    /// 현재가를 오늘 종가로 본 LONG_RSI_PERIOD일 RSI
+    pub fn long_rsi(&self, price: f64) -> Option<f64> {
+        Some(self.rsi_of(self.long_avg?, LONG_RSI_PERIOD, price))
     }
 
     fn rsi_of(&self, (g, l): (f64, f64), period: usize, price: f64) -> f64 {
@@ -357,9 +357,9 @@ impl Row {
     pub fn rsi(&self) -> Option<f64> {
         self.tech?.rsi(self.price?)
     }
-    /// 현재가를 오늘 종가로 본 EXTRA_RSIS[i]일 RSI
-    pub fn extra_rsi(&self, i: usize) -> Option<f64> {
-        self.tech?.extra_rsi(i, self.price?)
+    /// 현재가를 오늘 종가로 본 LONG_RSI_PERIOD일 RSI
+    pub fn long_rsi(&self) -> Option<f64> {
+        self.tech?.long_rsi(self.price?)
     }
     /// 현재가를 오늘 종가로 본 SHORT_MAS[i]일 이동평균
     pub fn short_ma(&self, i: usize) -> Option<f64> {
@@ -447,21 +447,20 @@ pub(crate) fn clip(s: &str, n: usize) -> String {
 pub fn render_table(rows: &[Row], color: bool) -> String {
     let (red, blue, rst) = if color { ("\x1b[31m", "\x1b[34m", "\x1b[0m") } else { ("", "", "") };
     let mut out = format!(
-        "{} {} {} {} {} {} {} {} {} {} {} {}\n",
+        "{} {} {} {} {} {} {} {} {} {} {}\n",
         right("", 3),
         left("종목", 8),
         left("종목명", 20),
         right("EPS", 10),
         right("PER", 7),
-        right("RSI(14)", 7),
         right(&format!("MA({})", SHORT_MAS[0]), 11),
         right(&format!("MA({})", SHORT_MAS[1]), 11),
-        right(&format!("RSI({})", EXTRA_RSIS[0]), 7),
-        right(&format!("RSI({})", EXTRA_RSIS[1]), 7),
+        right(&format!("RSI({RSI_PERIOD})"), 7),
+        right(&format!("RSI({LONG_RSI_PERIOD})"), 7),
         right("현재가", 12),
         right("등락률", 9)
     );
-    out += &"-".repeat(123);
+    out += &"-".repeat(115);
     out += "\n";
     for (i, r) in rows.iter().enumerate() {
         let krw = r.krw();
@@ -519,17 +518,16 @@ pub fn render_table(rows: &[Row], color: bool) -> String {
             })
             .collect();
         out += &format!(
-            "{} {} {} {} {} {rc}{}{rr} {} {} {rc}{} {}{rr} {c}{} {}{rst}\n",
+            "{} {} {} {} {} {} {} {rc}{}{rr} {rc}{}{rr} {c}{} {}{rst}\n",
             right(&(i + 1).to_string(), 3),
             left(&r.code, 8),
             left(&clip(&r.name, 20), 20),
             right(&eps, 10),
             right(&per, 7),
-            rsi(r.rsi()),
             mas[0],
             mas[1],
-            rsi(r.extra_rsi(0)),
-            rsi(r.extra_rsi(1)),
+            rsi(r.rsi()),
+            rsi(r.long_rsi()),
             right(&price, 12),
             right(&rate, 9),
         );
@@ -1117,7 +1115,7 @@ mod tests {
         let head: Vec<&str> = t.lines().next().unwrap().split_whitespace().collect();
         assert_eq!(
             head,
-            ["종목", "종목명", "EPS", "PER", "RSI(14)", "MA(5)", "MA(30)", "RSI(10)", "RSI(30)", "현재가", "등락률"],
+            ["종목", "종목명", "EPS", "PER", "MA(5)", "MA(30)", "RSI(14)", "RSI(30)", "현재가", "등락률"],
             "{t}"
         );
         assert!(!t.contains('\x1b'));
@@ -1125,7 +1123,7 @@ mod tests {
         let nums: Vec<&str> = t.lines().skip(2).map(|l| l.split_whitespace().next().unwrap_or("")).collect();
         assert_eq!(nums, ["1", "2", "3"], "{t}");
         // 한글 이름이 있어도 줄 폭이 모두 같다
-        assert!(t.lines().all(|l| width(l) == 123), "{t}");
+        assert!(t.lines().all(|l| width(l) == 115), "{t}");
     }
 
     #[test]
@@ -1175,12 +1173,10 @@ mod tests {
         let mut moved = closes.clone();
         *moved.last_mut().unwrap() = last + 3.0;
         assert!((t.rsi(last + 3.0).unwrap() - rsi_full(&moved, RSI_PERIOD)).abs() < 1e-9);
-        for (i, n) in EXTRA_RSIS.into_iter().enumerate() {
-            assert!((t.extra_rsi(i, last + 3.0).unwrap() - rsi_full(&moved, n)).abs() < 1e-9, "RSI({n})");
-        }
+        assert!((t.long_rsi(last + 3.0).unwrap() - rsi_full(&moved, LONG_RSI_PERIOD)).abs() < 1e-9);
         // RSI(30)은 종가 32개부터
-        assert!(Tech::from_closes(&wave(31)).unwrap().extra_rsi(1, 100.0).is_none());
-        assert!(Tech::from_closes(&wave(32)).unwrap().extra_rsi(1, 100.0).is_some());
+        assert!(Tech::from_closes(&wave(31)).unwrap().long_rsi(100.0).is_none());
+        assert!(Tech::from_closes(&wave(32)).unwrap().long_rsi(100.0).is_some());
         let ma = closes.iter().sum::<f64>() / 200.0;
         assert!((t.ma(last).unwrap() - ma).abs() < 1e-9);
     }
