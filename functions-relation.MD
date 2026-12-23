@@ -66,7 +66,7 @@ flowchart TD
     end
     subgraph KiwoomOrder[ kiwoom-order · src/bin/kiwoom-order/ ]
         KOM[main] --> KOP[parse] --> KOL[login: 실전 서버 토큰] --> KOD{명령}
-        KOD -->|status| KOS[status::status: fetch → render]
+        KOD -->|status / balance| KOS[status::status / balance: fetch → render]
         KOD -->|buy / sell| KOO[order::order: quote → 확인 y → send]
         KOD -->|sdma| KOM2[sdma::sdma: σ 계산 → 확인 y → 매수 send → 체결 대기 → 매도 send]
         KOD -->|cancel| KOC[order::cancel: 미체결 찾기 → 확인 y → send]

@@ -1,6 +1,7 @@
 //! 키움증권 실계좌 조회·주문 CLI (터미널 전용)
 //!
 //!   kiwoom-order status                                 예수금, 보유종목·평가손익, 당일 실현손익, 미체결 (국내 + 미국)
+//!   kiwoom-order balance                                예수금, 보유종목·평가손익만 짧게
 //!   kiwoom-order buy  <종목> <수량> [-p 가격]            매수 (가격 있으면 지정가, 없으면 시장가)
 //!   kiwoom-order sell <종목> <수량|all> [-p 가격]        매도 (all은 매도가능수량 전부)
 //!   kiwoom-order sdma [기간] <종목> [수량|all]           시장가 매수 → 체결되면 보유 전량을 σ 익절 지정가로 매도
@@ -31,6 +32,7 @@ const HELP: &str = "\
 
 사용법:
   kiwoom-order status                              예수금, 보유종목·평가손익, 당일 실현손익, 미체결 주문 (국내 + 미국)
+  kiwoom-order balance                             예수금, 보유종목·평가손익만 짧게
   kiwoom-order buy  <종목> <수량> [-p 가격]         매수 (-p 없으면 시장가)
   kiwoom-order sell <종목> <수량|all> [-p 가격]     매도 (all은 매도가능수량 전부)
   kiwoom-order sdma [기간] <종목> [수량|all]        시장가 매수(기본: 현금으로 살 수 있는 만큼) → 체결되면
@@ -57,6 +59,7 @@ sdma의 매도 지정가는 당일만 유효합니다 (키움 API에 조건주�
 enum Cmd {
     Help,
     Status,
+    Balance,
     Order(order::Req),
     Sdma(sdma::SdmaReq),
     Cancel(order::CancelReq),
@@ -70,6 +73,8 @@ fn parse(args: &[String]) -> Result<Cmd> {
     match args[0].as_str() {
         "status" if rest.is_empty() => Ok(Cmd::Status),
         "status" => bail!("status는 인자가 없습니다: {}", rest.join(" ")),
+        "balance" if rest.is_empty() => Ok(Cmd::Balance),
+        "balance" => bail!("balance는 인자가 없습니다: {}", rest.join(" ")),
         "buy" => Ok(Cmd::Order(order::parse(order::Side::Buy, rest)?)),
         "sell" => Ok(Cmd::Order(order::parse(order::Side::Sell, rest)?)),
         "sdma" => Ok(Cmd::Sdma(sdma::parse(rest)?)),
@@ -113,6 +118,7 @@ async fn main() -> Result<()> {
     let result = match &cmd {
         Cmd::Help => Ok(()),
         Cmd::Status => status::status(&tokens).await,
+        Cmd::Balance => status::balance(&tokens).await,
         Cmd::Order(r) => order::order(&tokens, r).await,
         Cmd::Sdma(r) => sdma::sdma(&tokens, r).await,
         Cmd::Cancel(r) => order::cancel(&tokens, r).await,
