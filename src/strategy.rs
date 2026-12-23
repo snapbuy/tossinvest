@@ -1,4 +1,4 @@
-//! 매매 신호 계산 (네트워크 없음): 이동평균 교차(골든크로스/데드크로스)와 그 백테스트
+//! 매매 신호 계산 (네트워크 없음): 이동평균 교차(골든크로스/데드크로스), 볼린저 하단 매수·홀딩과 그 백테스트
 //!
 //! 신호는 **끝난 봉**의 종가로만 계산한다. 장중의 오늘 봉은 종가가 계속 바뀌어 신호가 생겼다
 //! 사라질 수 있으므로 `completed()`로 빼고 쓴다.
@@ -6,12 +6,13 @@
 //! ## 전략 고치기
 //! - 기본값(기간·수수료)은 아래 상수를 바꾸면 `toss-order signal / strategy / backtest`에 모두 반영된다.
 //!   명령마다 `--fast`, `--slow`, `--fee`로 덮어쓸 수도 있다.
-//! - 매수·매도 규칙 자체는 `ma_cross()` 한 곳에서 정한다. 백테스트(`backtest_ma_cross()`)도 이 함수를
+//! - 이동평균 교차의 매수·매도 규칙은 `ma_cross()`, 볼린저 하단 매수가는 `bol_band()` 한 곳에서 정한다. 백테스트(`backtest_*()`)도 이 함수를
 //!   그대로 부르므로, 규칙을 바꾸면 실주문 신호와 백테스트가 함께 바뀐다.
 //! - 고친 뒤 `cargo test strategy`로 확인하고 `toss-order backtest ma-cross <종목>`으로 과거 성과를 본다.
 //!
 //! 이 파일은 신호만 계산한다. 실제 주문 전송·확인(`y`)은 `src/bin/toss-order/`가 맡는다.
 
+use crate::bollinger::{band, Band};
 use crate::candles::Candle;
 
 // ───────────────────────── 편집할 기본값 ─────────────────────────
@@ -20,6 +21,10 @@ use crate::candles::Candle;
 pub const DEFAULT_FAST: usize = 20;
 /// 장기 이동평균 기간(거래일)
 pub const DEFAULT_SLOW: usize = 60;
+/// 볼린저 하단 매수·홀딩: 밴드 기간(거래일)
+pub const DEFAULT_BOL_PERIOD: usize = 30;
+/// 볼린저 하단 매수·홀딩: 표준편차 배수
+pub const DEFAULT_BOL_MULT: f64 = 2.0;
 /// 백테스트에서 매수·매도 한 번마다 빼는 비용(%) — 수수료·세금·슬리피지 대략치
 pub const DEFAULT_FEE_PCT: f64 = 0.1;
 /// 백테스트 기본 기간(거래일)
@@ -87,6 +92,15 @@ pub fn ma_cross(closes: &[f64], fast: usize, slow: usize) -> Option<MaCross> {
         Signal::Hold
     };
     Some(MaCross { fast_now, slow_now, fast_prev, slow_prev, signal })
+}
+
+/// 끝난 봉 종가 최근 n개의 볼린저 밴드. 하단이 다음 거래일의 지정가 매수가가 된다.
+/// 종가가 모자라거나 하단이 0 이하면(살 수 없는 가격) None
+pub fn bol_band(closes: &[f64], n: usize, k: f64) -> Option<Band> {
+    if n < 2 || closes.len() < n {
+        return None;
+    }
+    band(&closes[closes.len() - n..], k).filter(|b| b.lower > 0.0)
 }
 
 /// 봉 시각(`2026-12-15T00:00:00+09:00` 꼴)의 날짜와 UTC 오프셋(초). 오프셋이 없으면 UTC로 본다
@@ -227,22 +241,63 @@ pub fn backtest_ma_cross(cs: &[Candle], fast: usize, slow: usize, fee: f64) -> O
         });
     }
 
-    let base = cs[start].o;
-    let (mut bh_peak, mut bh_mdd) = (base, 0.0_f64);
-    for c in &cs[start..] {
-        bh_peak = bh_peak.max(c.c);
-        bh_mdd = bh_mdd.max(1.0 - c.c / bh_peak);
-    }
-    let buy_hold = if base > 0.0 { cs.last()?.c / base - 1.0 } else { 0.0 };
+    let (buy_hold, buy_hold_mdd) = hold_result(&cs[start..])?;
     Some(Backtest {
         trades,
         total: last_value - 1.0,
         buy_hold,
         mdd,
-        buy_hold_mdd: bh_mdd,
+        buy_hold_mdd,
         from: cs[start].ts.clone(),
         to: cs.last()?.ts.clone(),
     })
+}
+
+/// 첫 봉 시가에 사서 마지막 종가까지 그냥 보유했을 때의 (수익률, 최대낙폭)
+fn hold_result(cs: &[Candle]) -> Option<(f64, f64)> {
+    let base = cs.first()?.o;
+    let (mut peak, mut mdd) = (base, 0.0_f64);
+    for c in cs {
+        peak = peak.max(c.c);
+        mdd = mdd.max(1.0 - c.c / peak);
+    }
+    Some((if base > 0.0 { cs.last()?.c / base - 1.0 } else { 0.0 }, mdd))
+}
+
+/// 볼린저 하단 매수·홀딩 백테스트 (전액 한 번 매수, 매도 없음).
+/// 날마다 전날 종가까지의 n일 밴드 하단에 지정가를 걸고, 그날 저가가 닿으면 체결로 본다
+/// (시가가 이미 하단보다 낮으면 시가에 체결). 산 뒤에는 마지막 봉까지 보유한다.
+/// 하단에 닿은 날이 없으면 `trades`가 비고 수익률은 0이다.
+pub fn backtest_bol_hold(cs: &[Candle], n: usize, k: f64, fee: f64) -> Option<Backtest> {
+    if n < 2 || cs.len() < n + 1 {
+        return None;
+    }
+    let closes: Vec<f64> = cs.iter().map(|c| c.c).collect();
+    let last = cs.last()?;
+    let fill = (n..cs.len()).find_map(|i| {
+        let limit = bol_band(&closes[..i], n, k)?.lower;
+        (cs[i].l > 0.0 && cs[i].l <= limit).then(|| (i, cs[i].o.min(limit)))
+    });
+    let (mut trades, mut total, mut mdd) = (Vec::new(), 0.0, 0.0_f64);
+    if let Some((e, entry)) = fill {
+        let mut peak = 1.0_f64;
+        for c in &cs[e..] {
+            let value = (1.0 - fee) * c.c / entry;
+            peak = peak.max(value);
+            mdd = mdd.max(1.0 - value / peak);
+        }
+        total = (1.0 - fee) * last.c / entry - 1.0;
+        trades.push(Trade {
+            entry_ts: cs[e].ts.clone(),
+            entry,
+            exit_ts: last.ts.clone(),
+            exit: last.c,
+            ret: total,
+            open: true,
+        });
+    }
+    let (buy_hold, buy_hold_mdd) = hold_result(&cs[n..])?;
+    Some(Backtest { trades, total, buy_hold, mdd, buy_hold_mdd, from: cs[n].ts.clone(), to: last.ts.clone() })
 }
 
 #[cfg(test)]
@@ -378,6 +433,49 @@ mod tests {
         let want = 0.99 * 15.0 / 12.0 - 1.0;
         assert!((t.ret - want).abs() < 1e-12);
         assert!((bt.total - want).abs() < 1e-12);
+    }
+
+    #[test]
+    fn bol_band_uses_last_n_closes() {
+        // 최근 2개 [8, 12]: 중심 10, 모표준편차 2
+        let b = bol_band(&[100.0, 8.0, 12.0], 2, 2.0).unwrap();
+        assert_eq!((b.lower, b.mid, b.upper), (6.0, 10.0, 14.0));
+        assert!(bol_band(&[8.0], 2, 2.0).is_none());
+        assert!(bol_band(&[1.0, 100.0], 2, 2.0).is_none()); // 하단이 음수
+    }
+
+    #[test]
+    fn bol_backtest_fills_at_previous_day_band_and_holds() {
+        let bar = |d: u32, o: f64, l: f64, cl: f64| Candle { l, ..c(&format!("2026-01-{d:02}T00:00:00+09:00"), o, cl) };
+        let mut cs = vec![
+            bar(1, 8.0, 8.0, 8.0),
+            bar(2, 12.0, 12.0, 12.0), // 하단 6 (3일의 지정가)
+            bar(3, 12.0, 6.5, 12.0),  // 안 닿음. 하단 12 (4일의 지정가)
+            bar(4, 13.0, 11.0, 14.0), // 장중에 닿음 → 12에 체결 (그날 종가가 들어간 밴드는 쓰지 않음)
+            bar(5, 14.0, 7.0, 7.0),   // 다시 급락해도 더 사지도 팔지도 않음
+            bar(6, 7.0, 7.0, 18.0),
+        ];
+        let bt = backtest_bol_hold(&cs, 2, 2.0, 0.01).unwrap();
+        assert_eq!(bt.trades.len(), 1);
+        let t = &bt.trades[0];
+        assert_eq!((t.entry, t.exit, t.open, &t.entry_ts[..10]), (12.0, 18.0, true, "2026-01-04"));
+        assert!((bt.total - (0.99 * 18.0 / 12.0 - 1.0)).abs() < 1e-12);
+        assert!((bt.mdd - 0.5).abs() < 1e-12); // 종가 14 → 7
+        assert!((bt.buy_hold - 0.5).abs() < 1e-12); // 3일 시가 12 → 18
+
+        // 시가가 하단보다 낮게 출발하면 시가에 체결
+        cs[3].o = 11.5;
+        assert_eq!(backtest_bol_hold(&cs, 2, 2.0, 0.0).unwrap().trades[0].entry, 11.5);
+    }
+
+    #[test]
+    fn bol_backtest_without_touch_stays_in_cash() {
+        let up: Vec<f64> = (0..10).map(|i| 100.0 + 5.0 * i as f64).collect();
+        let bt = backtest_bol_hold(&series(&up), 3, 2.0, 0.001).unwrap();
+        assert!(bt.trades.is_empty());
+        assert_eq!((bt.total, bt.mdd), (0.0, 0.0));
+        assert!(bt.buy_hold > 0.0);
+        assert!(backtest_bol_hold(&series(&[1.0, 2.0, 3.0]), 3, 2.0, 0.0).is_none());
     }
 
     #[test]

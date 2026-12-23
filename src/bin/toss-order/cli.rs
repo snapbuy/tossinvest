@@ -38,11 +38,15 @@ pub const USAGE: &str = "\
     σ 산출기간(기본 250거래일)은 명령 뒤 숫자나 --days로: toss-order sdma 30 005930, toss-order sd 60 AAPL 3
     σ 값만 보기 (주문 없음): toss-ticker sd [기간] <종목...>
 
-매매 전략 (이동평균 교차, 기본값은 src/strategy.rs에서 편집):
+매매 전략 (기본값은 src/strategy.rs에서 편집):
   toss-order signal   [ma-cross] <종목>                    20일선·60일선과 매수/매도/관망 신호 (조회만)
   toss-order strategy [ma-cross] <종목> <수량> [-p 가격]    신호대로 주문: 매수 신호 + 미보유면 매수,
   toss-order strategy [ma-cross] <종목> --amount <달러>       매도 신호 + 보유면 전량 시장가 매도, 아니면 아무것도 안 함
   toss-order backtest [ma-cross] <종목> [--days 500]        과거 일봉 성과 vs 그냥 보유 (조회만)
+  toss-order signal   bol [30] <종목>                      30일 볼린저 밴드와 하단 매수가 (조회만)
+  toss-order strategy bol [30] <종목> <수량>                미보유면 밴드 하단 가격에 지정가 매수(당일 유효), 보유 중이면 홀딩.
+                                                          매도하지 않음. 체결될 때까지 거래일마다 다시 실행
+  toss-order backtest bol [30] <종목> [--days 500]          하단에서 한 번 사서 계속 보유한 성과 vs 처음부터 보유 (조회만)
 
   -p, --price P     지정가 (생략하면 시장가)
   --tif T           DAY(기본) / CLS(미국 지정가 장마감) / OPG(국내 시가단일가)
@@ -57,6 +61,7 @@ pub const USAGE: &str = "\
   --base P          take-profit 기준가 (생략 시 보유 평균단가)
   --cond            list/cancel을 조건주문 대상으로
   --fast N / --slow N   이동평균 기간 (기본 20 / 60거래일)
+  -k, --mult K      bol 전략의 표준편차 배수 (기본 2)
   --days N          backtest 일봉 수 (기본 500, 최대 1000) / σ 익절 산출기간 거래일 (기본 250, 10~1000)
   --fee P           backtest 매매마다 빼는 비용 % (기본 0.1) / σ 익절의 왕복 비용 % (기본 국내 0.23, 미국 0.2)
   --once            status: 한 번만 출력하고 끝냄 (터미널이 아니면 자동)
@@ -83,6 +88,7 @@ pub struct Args {
     pub cond: bool,
     pub fast: Option<usize>,
     pub slow: Option<usize>,
+    pub mult: Option<f64>,
     pub days: Option<usize>,
     pub fee: Option<String>,
     pub include_today: bool,
@@ -110,6 +116,7 @@ pub fn parse(args: &[String]) -> Result<Args> {
             "--cond" => a.cond = true,
             "--fast" => a.fast = Some(val()?.parse().map_err(|_| anyhow!("--fast는 숫자"))?),
             "--slow" => a.slow = Some(val()?.parse().map_err(|_| anyhow!("--slow는 숫자"))?),
+            "-k" | "--mult" => a.mult = Some(val()?.parse().map_err(|_| anyhow!("--mult는 숫자 (예: 2.5)"))?),
             "--days" => a.days = Some(val()?.parse().map_err(|_| anyhow!("--days는 숫자"))?),
             "--fee" => a.fee = Some(val()?),
             "--include-today" => a.include_today = true,

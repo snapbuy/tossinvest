@@ -103,7 +103,7 @@ pub fn is_cmd(cmd: &str) -> bool {
 }
 
 /// 기간 인자: 5자리 이하 숫자 (6자리 숫자는 국내 종목코드)
-fn as_period(a: &str) -> Option<usize> {
+pub fn as_period(a: &str) -> Option<usize> {
     (!a.is_empty() && a.len() < 6 && a.bytes().all(|b| b.is_ascii_digit())).then(|| a.parse().ok()).flatten()
 }
 

@@ -117,7 +117,7 @@ flowchart TD
     CK --> BUILD{요청 본문 생성}
     BUILD -->|일반 매수·매도| BO[order::build_order]
     BUILD -->|매수 + 익절| BC[cond::build_oto]
-    BUILD -->|전략 명령| SA[strategy_args → periods / fee_rate 검증]
+    BUILD -->|전략 명령| SA[strategy_args → Strat(ma-cross / bol) / fee_rate 검증]
     CK --> AUTH[load_credentials → Api::new]
     AUTH --> DISPATCH{명령 디스패치}
     BO --> DISPATCH
@@ -165,7 +165,7 @@ flowchart LR
     FEAT --> F[fundamentals: EPS·PER 자료]
     FEAT --> SY[symbol: 국내/해외 판별·코드 정규화]
     FEAT --> P[prob: 확률 계산·표시]
-    ORD[toss-order 전략] --> ST[lib::strategy: 이동평균·백테스트]
+    ORD[toss-order 전략] --> ST[lib::strategy: 이동평균·볼린저 하단·백테스트]
     ORD --> CND
     TICK[src/main.rs] --> BB[book_box: 호가 상자·터미널 출력]
     LIVE[실시간 기능] --> HUB[hub: 로컬 웹소켓 허브]
