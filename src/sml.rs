@@ -1168,6 +1168,8 @@ mod tests {
         // 점·궤적이 없는 열에는 모두 빨간 실선이 한 칸 이상 있다
         let s = sml_with(vec![pt("NVDA", 1.9, 0.55, 0.14, 250)]);
         let (graph, _) = render_parts(&s, 80, 16, true, None);
+        // 머리의 식은 빨간 볼드, 뒤의 설명은 흐리게
+        assert!(graph.contains("\x1b[1;31mSML: E(R) = 4.30% + β × (14.00% − 4.30%)\x1b[0m   \x1b[2mrf"), "{graph}");
         let mut cols = std::collections::BTreeSet::new();
         for row in graph.lines().filter_map(|l| l.split_once('┤').map(|x| x.1)) {
             let (mut x, mut red) = (0, false);

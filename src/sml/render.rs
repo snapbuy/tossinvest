@@ -17,7 +17,7 @@ const RST: &str = "\x1b[0m";
 const SEL_TRAIL: &str = "\x1b[1;33m"; // 선택한 종목 궤적: 굵은 노랑
 /// 증권시장선: 빨강. 이 값으로 시장선 칸을 알아보므로 종목 기호의 RED와 문자열이 달라야 한다 (보이는 색은 같음)
 const SML_LINE: &str = "\x1b[0;31m";
-const SEL_RED: &str = "\x1b[1;31m";
+const SEL_RED: &str = "\x1b[1;31m"; // 선택한 종목 기호와 머리의 SML 식
 const SEL_BLUE: &str = "\x1b[1;34m";
 
 /// 알파가 이보다 큰 종목(과 궤적의 과거 위치)은 그래프에 그리지 않는다 (소수, 1.0 = +100%). 표에는 남긴다
@@ -188,7 +188,8 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool, sel: Opti
     out +=
         &format!("{b}{}{r}  {d}{} ~ {} · {}거래일 · 시장 {}{r}\n", s.title, s.period.0, s.period.1, s.days, s.market);
     out += &format!(
-        "SML: E(R) = {:.2}% + β × ({:.2}% − {:.2}%)   {d}rf 무위험수익률, Rm 시장수익률{}{r}\n\n",
+        "{}SML: E(R) = {:.2}% + β × ({:.2}% − {:.2}%){r}   {d}rf 무위험수익률, Rm 시장수익률{}{r}\n\n",
+        col(SEL_RED),
         s.rf * 100.0,
         s.rm * 100.0,
         s.rf * 100.0,
