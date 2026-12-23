@@ -15,6 +15,8 @@ const DIM: &str = "\x1b[2m";
 const BOLD: &str = "\x1b[1m";
 const RST: &str = "\x1b[0m";
 const SEL_TRAIL: &str = "\x1b[1;33m"; // 선택한 종목 궤적: 굵은 노랑
+/// 증권시장선: 빨강. 이 값으로 시장선 칸을 알아보므로 종목 기호의 RED와 문자열이 달라야 한다 (보이는 색은 같음)
+const SML_LINE: &str = "\x1b[0;31m";
 const SEL_RED: &str = "\x1b[1;31m";
 const SEL_BLUE: &str = "\x1b[1;34m";
 
@@ -127,7 +129,7 @@ pub(super) fn arrow(dx: isize, dy: isize) -> char {
     }
 }
 
-/// 선택한 종목 궤적의 실선 칸이 이어지는 방향 (비트로 합침)
+/// 실선(증권시장선·선택한 종목 궤적) 칸이 이어지는 방향 (비트로 합침)
 const UP: u8 = 1;
 const DOWN: u8 = 2;
 const LEFT: u8 = 4;
@@ -250,14 +252,15 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool, sel: Opti
         }
     }
 
-    // SML: 열마다 기대수익률 위치에 점선
-    #[allow(clippy::needless_range_loop)] // x는 열 위치 계산에도 쓰여서 인덱스 루프가 더 읽기 쉬움
-    for x in 0..pw {
-        let bv = bmin + (bmax - bmin) * x as f64 / (pw - 1) as f64;
-        let y = s.expected(bv);
-        if y >= ylo && y <= yhi {
-            grid[yrow(y)][x] = ('·', YELLOW);
-        }
+    // SML: 열마다 기대수익률 위치를 이은 빨간 실선
+    let sml: Vec<(usize, usize)> =
+        (0..pw).map(|x| (x, yrow(s.expected(bmin + (bmax - bmin) * x as f64 / (pw - 1) as f64)))).collect();
+    let mut path = vec![sml[0]];
+    for w in sml.windows(2) {
+        path.extend(line_cells(w[0], w[1]).into_iter().skip(1));
+    }
+    for ((x, y), links) in solid_links(&path) {
+        grid[y][x] = (line_char(links), SML_LINE);
     }
     // rf(β=0), 시장(β=1)
     if bmin <= 0.0 {
@@ -280,7 +283,7 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool, sel: Opti
         let other_trail = |ch: char| picked && matches!(ch, '⋅' | '∘' | '→' | '←' | '↑' | '↓' | '↗' | '↘' | '↖' | '↙');
         let mut cells: Vec<(usize, usize)> = past.iter().map(|&(b, a)| (xcol(b), yrow(s.expected(b) + a))).collect();
         cells.push((xcol(p.beta), yrow(s.plot_y(p))));
-        let free = |ch: char| matches!(ch, ' ' | '┈' | '┊' | '·');
+        let free = |ch: char| matches!(ch, ' ' | '┈' | '┊');
         let mut path: Vec<(usize, usize)> = Vec::new();
         for w in cells.windows(2) {
             for c in line_cells(w[0], w[1]) {
@@ -294,13 +297,14 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool, sel: Opti
         if picked {
             // 실선은 화살표 칸까지만
             for ((x, y), links) in solid_links(&path[..head.map_or(0, |h| h + 1)]) {
-                if (x, y) != cur && (free(grid[y][x].0) || other_trail(grid[y][x].0)) {
+                let (ch, st) = grid[y][x];
+                if (x, y) != cur && (free(ch) || other_trail(ch) || st == SML_LINE) {
                     grid[y][x] = (line_char(links), style);
                 }
             }
         } else {
             for &(x, y) in &path {
-                if (x, y) != cur && (free(grid[y][x].0) || other_trail(grid[y][x].0)) && grid[y][x].1 != YELLOW {
+                if (x, y) != cur && (free(grid[y][x].0) || other_trail(grid[y][x].0)) {
                     grid[y][x] = ('⋅', style);
                 }
             }
@@ -323,7 +327,8 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool, sel: Opti
                 (dx, dy)
             };
             let ch = grid[ay][ax].0;
-            if free(ch) || matches!(ch, '⋅' | '∘') || other_trail(ch) || grid[ay][ax].1 == SEL_TRAIL {
+            let line = matches!(grid[ay][ax].1, SML_LINE | SEL_TRAIL);
+            if free(ch) || matches!(ch, '⋅' | '∘') || other_trail(ch) || line {
                 grid[ay][ax] = (arrow(dx, dy), style);
             }
         }
@@ -359,9 +364,8 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool, sel: Opti
                 continue;
             }
             let cell = &mut grid[yy as usize][xx as usize];
-            let bg =
-                matches!(cell.0, ' ' | '┈' | '┊' | '·' | '⋅' | '∘' | '→' | '←' | '↑' | '↓' | '↗' | '↘' | '↖' | '↙');
-            if bg && cell.1 != SEL_TRAIL {
+            let bg = matches!(cell.0, ' ' | '┈' | '┊' | '⋅' | '∘' | '→' | '←' | '↑' | '↓' | '↗' | '↘' | '↖' | '↙');
+            if (bg || cell.1 == SML_LINE) && cell.1 != SEL_TRAIL {
                 *cell = (ch, SEL_TRAIL);
             }
         }
@@ -409,8 +413,8 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool, sel: Opti
     out += &format!("{}  {d}{}{r}\n", " ".repeat(lw), axis.into_iter().collect::<String>().trim_end());
     out += &format!("{}  {d}{}β (베타){r}\n", " ".repeat(lw), " ".repeat(pw.saturating_sub(8)));
     out += &format!(
-        "{d}{}·{r} SML   {}◆{r} rf   {}M{r} 시장   {}●{r} 선 위(알파 +)   {}●{r} 선 아래(알파 −){}\n\n",
-        col(YELLOW),
+        "{d}{}─{r} SML   {}◆{r} rf   {}M{r} 시장   {}●{r} 선 위(알파 +)   {}●{r} 선 아래(알파 −){}\n\n",
+        col(SML_LINE),
         col(YELLOW),
         col(YELLOW),
         col(RED),

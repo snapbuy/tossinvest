@@ -873,7 +873,7 @@ mod tests {
         };
         let out = render(&s, 80, 14, false);
         assert!(out.contains("SML: E(R) = 3.60% + β × (12.00% − 3.60%)"));
-        assert!(out.contains('M') && out.contains('◆') && out.contains('·'));
+        assert!(out.contains('M') && out.contains('◆') && out.contains("─ SML"));
         assert!(out.contains('1') && out.contains('2'));
         // 삼성: 기대 3.6 + 1.2×8.4 = 13.68% → 알파 +16.3%
         assert!(out.contains("+13.7%") && out.contains("+16.3%"));
@@ -1161,6 +1161,34 @@ mod tests {
         // 궤적이 없으면 범례도 없음
         let out = render(&sml_with(vec![pt("NVDA", 1.9, 0.55, 0.14, 250)]), 80, 16, false);
         assert!(!out.contains('∘') && !out.contains("궤적"));
+    }
+
+    #[test]
+    fn security_market_line_is_unbroken_red() {
+        // 점·궤적이 없는 열에는 모두 빨간 실선이 한 칸 이상 있다
+        let s = sml_with(vec![pt("NVDA", 1.9, 0.55, 0.14, 250)]);
+        let (graph, _) = render_parts(&s, 80, 16, true, None);
+        let mut cols = std::collections::BTreeSet::new();
+        for row in graph.lines().filter_map(|l| l.split_once('┤').map(|x| x.1)) {
+            let (mut x, mut red) = (0, false);
+            let mut it = row.strip_prefix("\x1b[0m").unwrap().chars();
+            while let Some(ch) = it.next() {
+                if ch == '\x1b' {
+                    let code: String = it.by_ref().take_while(|c| *c != 'm').collect();
+                    red = code == "[0;31";
+                    continue;
+                }
+                if red {
+                    assert!("─│╭╮╰╯".contains(ch), "{graph}");
+                    cols.insert(x);
+                }
+                x += 1;
+            }
+        }
+        // 폭 전체에서 ◆(rf)와 M(시장) 두 칸만 빠진다
+        let (first, last) = (*cols.first().unwrap(), *cols.last().unwrap());
+        assert!(first <= 1 && last - first >= 70, "{graph}");
+        assert!((first..=last).filter(|x| !cols.contains(x)).count() <= 1, "{graph}");
     }
 
     #[test]
