@@ -72,8 +72,8 @@ pub const USAGE: &str = "\
            현재가가 200일 이동평균보다 위면 빨간색, 아래면 파란색 (일봉이 200개 미만이면 색 없음)
   MA(5)·MA(30): 5일·30일 종가 이동평균 (오늘 종가 자리에 현재가). 현재가가 선 위면 빨강, 아래면 파랑
 
-  실시간: 터미널에서 실행하면 웹소켓 체결을 받아 지표를 바로 고칩니다(최대 100종목).
-          장 마감·휴장이면 체결이 오지 않으므로 최근 종가로 계산합니다.
+  실시간: 터미널에서 실행하면 웹소켓 체결을 받아 현재가·등락률·지표를 바로 고칩니다(최대 100종목).
+          장 마감·휴장이면 체결이 오지 않으므로 최근 종가를 보여 줍니다.
 
   목록 파일: $TOSS_WATCHLIST_FILE 또는 ~/.config/toss/watchlist (한 줄에 한 종목, # 주석)
   호가까지 보려면 종목 없이 `toss-ticker`를 실행하세요 (관심종목의 체결·호가를 구독).
@@ -447,7 +447,7 @@ pub(crate) fn clip(s: &str, n: usize) -> String {
 pub fn render_table(rows: &[Row], color: bool) -> String {
     let (red, blue, rst) = if color { ("\x1b[31m", "\x1b[34m", "\x1b[0m") } else { ("", "", "") };
     let mut out = format!(
-        "{} {} {} {} {} {} {} {} {} {}\n",
+        "{} {} {} {} {} {} {} {} {} {} {} {}\n",
         right("", 3),
         left("종목", 8),
         left("종목명", 20),
@@ -457,12 +457,34 @@ pub fn render_table(rows: &[Row], color: bool) -> String {
         right(&format!("MA({})", SHORT_MAS[0]), 11),
         right(&format!("MA({})", SHORT_MAS[1]), 11),
         right(&format!("RSI({})", EXTRA_RSIS[0]), 7),
-        right(&format!("RSI({})", EXTRA_RSIS[1]), 7)
+        right(&format!("RSI({})", EXTRA_RSIS[1]), 7),
+        right("현재가", 12),
+        right("등락률", 9)
     );
-    out += &"-".repeat(100);
+    out += &"-".repeat(123);
     out += "\n";
     for (i, r) in rows.iter().enumerate() {
         let krw = r.krw();
+        let price = match r.price {
+            Some(p) if krw => fmt_price(p, true),
+            Some(p) => format!("${}", fmt_price(p, false)),
+            None => "-".into(),
+        };
+        // 현재가가 없어 최근 일봉 종가로 대신한 종목은 가격 뒤에 *
+        let price = if r.from_close && r.price.is_some() { format!("{price}*") } else { price };
+        let (rate, c) = match r.change() {
+            Some((d, rt)) => {
+                let c = if d > 0.0 {
+                    red
+                } else if d < 0.0 {
+                    blue
+                } else {
+                    ""
+                };
+                (format!("{:+.2}%", rt * 100.0), c)
+            }
+            None => ("-".into(), ""),
+        };
         let eps = match r.eps {
             Some(e) if krw => fmt_price(e, true),
             Some(e) => format!("{}${}", if e < 0.0 { "-" } else { "" }, fmt_price(e.abs(), false)),
@@ -496,12 +518,10 @@ pub fn render_table(rows: &[Row], color: bool) -> String {
                 }
             })
             .collect();
-        // 현재가가 없어 최근 일봉 종가로 계산한 종목은 코드 뒤에 *
-        let code = if r.from_close && r.price.is_some() { format!("{}*", r.code) } else { r.code.clone() };
         out += &format!(
-            "{} {} {} {} {} {rc}{}{rr} {} {} {rc}{} {}{rr}\n",
+            "{} {} {} {} {} {rc}{}{rr} {} {} {rc}{} {}{rr} {c}{} {}{rst}\n",
             right(&(i + 1).to_string(), 3),
-            left(&code, 8),
+            left(&r.code, 8),
             left(&clip(&r.name, 20), 20),
             right(&eps, 10),
             right(&per, 7),
@@ -510,6 +530,8 @@ pub fn render_table(rows: &[Row], color: bool) -> String {
             mas[1],
             rsi(r.extra_rsi(0)),
             rsi(r.extra_rsi(1)),
+            right(&price, 12),
+            right(&rate, 9),
         );
     }
     out
@@ -756,7 +778,7 @@ pub fn run_local(cmd: &Cmd, m: Market) -> Result<bool> {
 pub fn footnote(rows: &[Row], price_err: Option<&str>) -> String {
     let mut out = String::new();
     if rows.iter().any(|r| r.from_close) {
-        out += "\n* 종목코드 뒤에 *가 붙은 종목은 현재가가 없어 최근 일봉 종가로 계산 (휴장·장 마감)";
+        out += "\n* 현재가 뒤에 *가 붙은 종목은 현재가가 없어 최근 일봉 종가로 표시 (휴장·장 마감)";
     }
     let missing: Vec<&str> = rows.iter().filter(|r| r.price.is_none()).map(|r| r.code.as_str()).collect();
     if !missing.is_empty() {
@@ -1050,8 +1072,7 @@ mod tests {
         assert!(r.from_close);
         assert!(r.krw());
         let t = render_table(std::slice::from_ref(&r), false);
-        assert!(t.contains("005930* "), "{t}");
-        assert_eq!(r.change(), Some((700.0, 700.0 / 55800.0)));
+        assert!(t.contains("56,500*") && t.contains("+1.25%"), "{t}");
         assert!(footnote(&[r], None).contains("종가"));
         // 현재가가 오면 그걸 쓰고 종가 표시는 안 함
         let p = serde_json::json!({"lastPrice": "57000", "currency": "KRW", "timestamp": "2026-12-14T09:00:01+09:00"});
@@ -1091,16 +1112,20 @@ mod tests {
         let mut us = row("AAPL", 190.5, Some(195.0));
         us.currency = "USD".into();
         let t = render_table(&[kr, us, Row { code: "XYZ".into(), ..Default::default() }], false);
-        // 가격·등락 열은 없음
-        assert!(!t.contains("현재가") && !t.contains("56,500") && !t.contains("$190.50") && !t.contains('%'), "{t}");
+        assert!(t.contains("56,500") && t.contains("+1.25%"), "{t}");
+        assert!(t.contains("$190.50") && t.contains("-2.31%"), "{t}");
         let head: Vec<&str> = t.lines().next().unwrap().split_whitespace().collect();
-        assert_eq!(head, ["종목", "종목명", "EPS", "PER", "RSI(14)", "MA(5)", "MA(30)", "RSI(10)", "RSI(30)"], "{t}");
+        assert_eq!(
+            head,
+            ["종목", "종목명", "EPS", "PER", "RSI(14)", "MA(5)", "MA(30)", "RSI(10)", "RSI(30)", "현재가", "등락률"],
+            "{t}"
+        );
         assert!(!t.contains('\x1b'));
         // 행번호: 표시 순서대로 1부터
         let nums: Vec<&str> = t.lines().skip(2).map(|l| l.split_whitespace().next().unwrap_or("")).collect();
         assert_eq!(nums, ["1", "2", "3"], "{t}");
         // 한글 이름이 있어도 줄 폭이 모두 같다
-        assert!(t.lines().all(|l| width(l) == 100), "{t}");
+        assert!(t.lines().all(|l| width(l) == 123), "{t}");
     }
 
     #[test]

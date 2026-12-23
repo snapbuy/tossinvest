@@ -44,7 +44,7 @@ npm ci
 ```bash
 toss-ticker 005930 AAPL                # 실시간 호가 상자, kiwoom-ticker와 같은 양식 (생략하면 관심종목)
 toss-ticker watch add 005930 TSLA      # 관심종목 추가 / watch rm, list, clear
-toss-ticker watch                      # 관심종목 실시간 표 (EPS·PER 네이버 증권 기준, RSI(14)·MA(5)·MA(30)·RSI(10)·RSI(30) 열, RSI는 200일선 위 빨강·아래 파랑)
+toss-ticker watch                      # 관심종목 실시간 표 (EPS·PER 네이버 증권 기준, RSI(14)·MA(5)·MA(30)·RSI(10)·RSI(30)·현재가·등락률 열, RSI는 200일선 위 빨강·아래 파랑)
 toss-ticker watch kr                   # 위와 같음 (기본 국내 시가총액 상위 30, watch kr add/rm으로 수정, reset으로 되돌림)
 toss-ticker watch us                   # 미국 시가총액 상위 30종목 (watch us add/rm으로 수정, reset으로 되돌림)
 toss-ticker chart 005930               # 가격 차트 (-m 분봉)
