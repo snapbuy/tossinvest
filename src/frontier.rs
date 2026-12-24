@@ -24,7 +24,7 @@ pub const USAGE: &str = "\
   아래 표에 종목별 수익률·변동성·샤프와 최소위험·최대샤프 조합의 비중이 나옵니다.
 
   옵션:
-    기간, -n N     최근 N거래일 (30~1000, 기본 250). 여러 개 적으면 기간마다 하나씩 그립니다
+    기간, -n N     최근 N거래일 (10~1000, 기본 250). 여러 개 적으면 기간마다 하나씩 그립니다
     --top N        시가총액 상위 N종목 (2~100, 네이버 증권 순위). --kr 국내(기본), --us 미국
     --rf PCT       무위험수익률 (연 %, 기본 국내 3.6 국고채 3년, 해외 종목만이면 4.3 미 국채 3개월)
     -H, --height N 그래프 높이(줄) (기본: 터미널 높이에 맞춤)
@@ -39,8 +39,8 @@ pub const USAGE: &str = "\
       toss-ticker frontier --us --top 20
       toss-ticker frontier --kr 120 --top 20";
 
-/// 평균 수익률을 믿기에 너무 짧은 기간은 받지 않는다
-pub const MIN_DAYS: usize = 30;
+/// 이보다 짧은 기간은 연율화한 수익률이 크게 부풀려질 수 있어 표 아래에 알린다 (약 3개월, `sml`과 같은 기준)
+const SHORT_DAYS: usize = 60;
 const TRADING_DAYS: f64 = 252.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -381,6 +381,12 @@ pub fn render(
     if best.is_none() {
         out += &format!("{d}rf {rf:.1}%보다 수익률이 높은 종목이 없어 최대샤프 조합은 그리지 않습니다{r}\n");
     }
+    let days = series[0].len();
+    if days < SHORT_DAYS {
+        out += &format!(
+            "{d}{days}거래일의 움직임을 1년치로 늘린 값이라 수익률·샤프가 실제보다 크게 보일 수 있습니다. 비중도 기간에 따라 크게 바뀝니다{r}\n"
+        );
+    }
     out += &format!(
         "{d}지난 기간 실적으로 계산한 값이며 앞으로의 수익률 예측이 아닙니다. 공매도 없음, 비용·배당·환율 미포함{r}\n"
     );
@@ -471,6 +477,10 @@ mod tests {
         assert!(!s.contains('\x1b'));
         assert!(s.lines().take(20).all(|l| l.chars().count() <= 80), "{s}");
         assert!(render(&codes, &names, &noise(3, 60), 3.6, 80, None, true).contains(GREEN));
+        // 짧은 기간은 연율화 주의를 붙인다
+        assert!(!s.contains("1년치로 늘린"));
+        assert!(render(&codes, &names, &noise(3, 20), 3.6, 80, Some(16), false)
+            .contains("20거래일의 움직임을 1년치로 늘린"));
         // 무위험수익률이 더 높으면 최대샤프 조합 없이 그린다
         assert!(render(&codes, &names, &noise(3, 60), 9999.0, 80, Some(16), false).contains("그리지 않습니다"));
     }
