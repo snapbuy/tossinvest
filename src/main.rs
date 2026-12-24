@@ -36,6 +36,9 @@
 //! 알파: toss-ticker alpha [kr|us] [종목...] [-n 거래일] [--rf PCT] [--rm PCT]
 //!   (sml과 같은 계산의 젠센 알파를 알파 큰 순으로 표 한 번 출력. 자세한 옵션은 toss-ticker alpha --help)
 //!
+//! 공분산·상관계수: toss-ticker cov|corl [기간] <종목1> <종목2> [종목...]
+//!   (최근 250거래일 일간 수익률의 종목 간 공분산·상관계수 표. 자세한 옵션은 toss-ticker cov --help)
+//!
 //! 관심종목: toss-ticker watch [kr|us] [add|rm|list|clear] [종목...] [-s rate] [--once]
 //!   (자세한 옵션은 toss-ticker watch --help)
 //!   종목코드 없이 실행하면 저장된 관심종목을 실시간으로 구독합니다 (비어 있으면 삼성전자).
@@ -43,6 +46,7 @@
 mod alpha;
 mod bol_toss;
 mod chart;
+mod covcorl;
 mod fundamentals;
 mod histo;
 mod ma_toss;
@@ -487,6 +491,19 @@ async fn main() -> Result<()> {
         };
     }
 
+    if args.first().and_then(|a| covcorl::Kind::of(a)).is_some() {
+        let Some(opts) = covcorl::parse_args(&args)? else {
+            println!("{}", covcorl::USAGE);
+            return Ok(());
+        };
+        let (client_id, client_secret) = load_credentials()?;
+        let auth = TokenCache::new(client_id, client_secret);
+        return tokio::select! {
+            r = covcorl::run(opts, auth) => r,
+            _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
+        };
+    }
+
     if matches!(args.first().map(String::as_str), Some("sml" | "--sml")) {
         let opts = sml_toss::parse_args(&args[1..])?;
         let (client_id, client_secret) = load_credentials()?;
@@ -516,7 +533,7 @@ async fn main() -> Result<()> {
     let mut codes: Vec<String> = Vec::new();
     for c in args.iter().flat_map(|a| watch::split_codes(a)) {
         if !watch::valid_code(&c) || c.starts_with('-') {
-            bail!("알 수 없는 종목코드·옵션: {c}\n\n사용법: toss-ticker [종목...]  (chart, histo, prob, rsi, ma, bol, per, eps, sml, alpha, watch, --rank 는 각 --help 참고)");
+            bail!("알 수 없는 종목코드·옵션: {c}\n\n사용법: toss-ticker [종목...]  (chart, histo, prob, rsi, ma, bol, per, eps, sml, alpha, cov, corl, watch, --rank 는 각 --help 참고)");
         }
         if !codes.contains(&c) {
             codes.push(c);
