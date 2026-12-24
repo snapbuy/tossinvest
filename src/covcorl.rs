@@ -1,4 +1,5 @@
 //! `toss-ticker cov <종목...>` / `toss-ticker corl <종목...>`: 종목들 간 일간 수익률의 공분산·상관계수 행렬
+//! (`toss-ticker frontier`도 종목 입력과 일봉 준비를 함께 쓰고, 그래프는 [`frontier`]가 그린다)
 //!
 //! 수정주가 일봉에서 모든 종목이 함께 거래한 날짜만 골라 종가 수익률을 만들고, 모든 칸을 같은 기간으로 계산한다.
 //! 표본 공분산(n−1)이라 대각선(분산)의 제곱근은 `toss-ticker sd`·`histo`의 표준편차와 같은 정의다.
@@ -8,10 +9,11 @@ use std::{collections::HashMap, io::IsTerminal, time::Duration};
 use anyhow::{anyhow, bail, Result};
 use toss_ticker::candles::{fetch_daily_many, Candle};
 use toss_ticker::sml::render::{padl, padr};
+use toss_ticker::sml::{DEFAULT_RF_KR, DEFAULT_RF_US};
 use toss_ticker::watchlist::Market;
 use toss_ticker::{book_box, is_kr, normalize_code, TokenCache};
 
-use crate::{marketcap, watch};
+use crate::{frontier, marketcap, watch};
 
 const DEFAULT_DAYS: usize = 250;
 const MIN_DAYS: usize = 10;
@@ -59,6 +61,7 @@ pub const USAGE: &str = "\
 pub enum Kind {
     Cov,
     Corl,
+    Frontier(frontier::Params),
 }
 
 impl Kind {
@@ -66,7 +69,22 @@ impl Kind {
         match cmd {
             "cov" | "--cov" => Some(Kind::Cov),
             "corl" | "--corl" => Some(Kind::Corl),
+            "frontier" | "--frontier" => Some(Kind::Frontier(Default::default())),
             _ => None,
+        }
+    }
+
+    pub fn usage(self) -> &'static str {
+        match self {
+            Kind::Frontier(_) => frontier::USAGE,
+            _ => USAGE,
+        }
+    }
+
+    fn min_days(self) -> usize {
+        match self {
+            Kind::Frontier(_) => frontier::MIN_DAYS,
+            _ => MIN_DAYS,
         }
     }
 }
@@ -87,14 +105,15 @@ fn as_days(a: &str) -> Option<usize> {
     (!n.is_empty() && n.len() < 6 && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.parse().ok()).flatten()
 }
 
-/// args[0]은 "cov" 또는 "corl". 도움말이면 Ok(None)
+/// args[0]은 "cov", "corl" 또는 "frontier". 도움말이면 Ok(None)
 pub fn parse_args(args: &[String]) -> Result<Option<Opts>> {
-    let kind = args.first().and_then(|a| Kind::of(a)).ok_or_else(|| anyhow!("{USAGE}"))?;
+    let mut kind = args.first().and_then(|a| Kind::of(a)).ok_or_else(|| anyhow!("{USAGE}"))?;
+    let (usage, min_days) = (kind.usage(), kind.min_days());
     let mut symbols: Vec<String> = Vec::new();
     let mut days: Vec<usize> = Vec::new();
     let mut add_days = |s: &str| -> Result<()> {
-        let n = as_days(s).filter(|n| (MIN_DAYS..=MAX_DAYS).contains(n));
-        let n = n.ok_or_else(|| anyhow!("기간은 {MIN_DAYS}~{MAX_DAYS}거래일입니다: {s}\n\n{USAGE}"))?;
+        let n = as_days(s).filter(|n| (min_days..=MAX_DAYS).contains(n));
+        let n = n.ok_or_else(|| anyhow!("기간은 {min_days}~{MAX_DAYS}거래일입니다: {s}\n\n{usage}"))?;
         if !days.contains(&n) {
             days.push(n);
         }
@@ -109,24 +128,35 @@ pub fn parse_args(args: &[String]) -> Result<Option<Opts>> {
         match a.as_str() {
             "-h" | "--help" => return Ok(None),
             "-n" | "--days" => {
-                let v = it.next().ok_or_else(|| anyhow!("{a} 값이 필요합니다\n\n{USAGE}"))?;
+                let v = it.next().ok_or_else(|| anyhow!("{a} 값이 필요합니다\n\n{usage}"))?;
                 v.split(',').try_for_each(&mut add_days)?;
             }
+            "--rf" | "-H" | "--height" if matches!(kind, Kind::Frontier(_)) => {
+                let v = it.next().ok_or_else(|| anyhow!("{a} 값이 필요합니다\n\n{usage}"))?;
+                let Kind::Frontier(p) = &mut kind else { unreachable!("위에서 확인") };
+                if a == "--rf" {
+                    let rf = v.trim_end_matches('%').parse().ok().filter(|r: &f64| r.abs() <= 100.0);
+                    p.rf = Some(rf.ok_or_else(|| anyhow!("--rf는 연 % 숫자입니다 (예: 3.5): {v}"))?);
+                } else {
+                    let h: usize = v.parse().map_err(|_| anyhow!("--height는 숫자입니다: {v}"))?;
+                    p.height = Some(h.clamp(10, 80));
+                }
+            }
             "--top" => {
-                let v = it.next().ok_or_else(|| anyhow!("--top 값이 필요합니다\n\n{USAGE}"))?;
+                let v = it.next().ok_or_else(|| anyhow!("--top 값이 필요합니다\n\n{usage}"))?;
                 let n = v.trim_end_matches('개').parse().ok().filter(|n| (2..=marketcap::MAX_TOP).contains(n));
-                top = Some(n.ok_or_else(|| anyhow!("--top은 2~{}종목입니다: {v}\n\n{USAGE}", marketcap::MAX_TOP))?);
+                top = Some(n.ok_or_else(|| anyhow!("--top은 2~{}종목입니다: {v}\n\n{usage}", marketcap::MAX_TOP))?);
             }
             s if matches!(s, "--kr" | "--us") || (has_top && matches!(s.to_lowercase().as_str(), "kr" | "us")) => {
                 if !has_top {
-                    bail!("{s}는 --top과 함께 씁니다 (예: {s} --top 20)\n\n{USAGE}");
+                    bail!("{s}는 --top과 함께 씁니다 (예: {s} --top 20)\n\n{usage}");
                 }
                 let m = if s.to_lowercase().ends_with("us") { Market::Us } else { Market::Kr };
                 if market.replace(m).is_some_and(|old| old != m) {
-                    bail!("--kr과 --us 중 하나만 고를 수 있습니다\n\n{USAGE}");
+                    bail!("--kr과 --us 중 하나만 고를 수 있습니다\n\n{usage}");
                 }
             }
-            s if s.starts_with('-') => bail!("알 수 없는 옵션: {s}\n\n{USAGE}"),
+            s if s.starts_with('-') => bail!("알 수 없는 옵션: {s}\n\n{usage}"),
             s => {
                 for c in watch::split_codes(s) {
                     if as_days(&c).is_some() {
@@ -135,7 +165,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<Opts>> {
                     }
                     let c = normalize_code(&c);
                     if !watch::valid_code(&c) {
-                        bail!("알 수 없는 종목코드: {c}\n\n{USAGE}");
+                        bail!("알 수 없는 종목코드: {c}\n\n{usage}");
                     }
                     if !symbols.contains(&c) {
                         symbols.push(c);
@@ -145,7 +175,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<Opts>> {
         }
     }
     if top.is_none() && symbols.len() < 2 {
-        bail!("서로 다른 종목이 2개 이상 필요합니다\n\n{USAGE}");
+        bail!("서로 다른 종목이 2개 이상 필요합니다\n\n{usage}");
     }
     if days.is_empty() {
         days.push(DEFAULT_DAYS);
@@ -185,7 +215,7 @@ fn common_returns(candles: &[&[Candle]], days: usize) -> Option<Returns> {
 }
 
 /// 표본 공분산 행렬 (수익률 %끼리라 단위는 %²)
-fn covariance(series: &[Vec<f64>]) -> Vec<Vec<f64>> {
+pub fn covariance(series: &[Vec<f64>]) -> Vec<Vec<f64>> {
     let dev: Vec<Vec<f64>> = series
         .iter()
         .map(|r| {
@@ -273,28 +303,36 @@ fn report(
     if stocks.len() < 2 {
         bail!("계산할 수 있는 종목이 2개보다 적습니다\n{why}");
     }
+    let min_days = kind.min_days();
     let candles: Vec<&[Candle]> = stocks.iter().map(|(_, cs)| cs.as_slice()).collect();
     let rets = common_returns(&candles, days)
-        .filter(|r| r.series[0].len() >= MIN_DAYS)
-        .ok_or_else(|| anyhow!("모든 종목이 함께 거래한 날이 {MIN_DAYS}거래일보다 적습니다\n{why}"))?;
-    let cov = covariance(&rets.series);
-    let (title, unit, cells) = match kind {
-        Kind::Cov => {
-            let text = |v: &f64| Some((format!("{v:.3}"), *v));
-            ("공분산", " · 단위 %², 대각선은 분산", cov.iter().map(|r| r.iter().map(text).collect()).collect())
-        }
-        Kind::Corl => {
-            let text = |v: &Option<f64>| v.map(|v| (format!("{v:.3}"), v));
-            let m: Vec<Vec<_>> = correlation(&cov).iter().map(|r| r.iter().map(text).collect()).collect();
-            ("상관계수", "", m)
-        }
-    };
+        .filter(|r| r.series[0].len() >= min_days)
+        .ok_or_else(|| anyhow!("모든 종목이 함께 거래한 날이 {min_days}거래일보다 적습니다\n{why}"))?;
     let col = |c: &'static str| if color { c } else { "" };
     let (b, d, r) = (col("\x1b[1m"), col("\x1b[2m"), col("\x1b[0m"));
     let n = rets.series[0].len();
-    let mut out = format!("{b}일간 수익률 {title}{r}  {d}{} ~ {} ({n}거래일){unit}{r}\n", rets.from, rets.to);
     let codes: Vec<&str> = stocks.iter().map(|(c, _)| c.as_str()).collect();
-    out += &matrix(&codes, names, &cells, width, color);
+    let head =
+        |title: &str, unit: &str| format!("{b}{title}{r}  {d}{} ~ {} ({n}거래일){unit}{r}\n", rets.from, rets.to);
+    let mut out = match kind {
+        Kind::Cov => {
+            let text = |v: &f64| Some((format!("{v:.3}"), *v));
+            let m: Vec<Vec<_>> = covariance(&rets.series).iter().map(|r| r.iter().map(text).collect()).collect();
+            head("일간 수익률 공분산", " · 단위 %², 대각선은 분산") + &matrix(&codes, names, &m, width, color)
+        }
+        Kind::Corl => {
+            let text = |v: &Option<f64>| v.map(|v| (format!("{v:.3}"), v));
+            let m = correlation(&covariance(&rets.series));
+            let m: Vec<Vec<_>> = m.iter().map(|r| r.iter().map(text).collect()).collect();
+            head("일간 수익률 상관계수", "") + &matrix(&codes, names, &m, width, color)
+        }
+        Kind::Frontier(p) => {
+            let default = if codes.iter().any(|c| is_kr(c)) { DEFAULT_RF_KR } else { DEFAULT_RF_US };
+            let rf = p.rf.unwrap_or(default);
+            head("효율적 투자선 (efficient frontier)", "")
+                + &frontier::render(&codes, names, &rets.series, rf, width, p.height, color)
+        }
+    };
     if n < days {
         let short = stocks.iter().min_by_key(|(_, cs)| cs.len()).map_or("", |(c, _)| c.as_str());
         out += &format!("{d}함께 거래한 날이 {n}거래일뿐이라 요청한 {days}거래일보다 짧습니다 (일봉이 가장 적은 종목: {short}){r}\n");
@@ -309,7 +347,7 @@ fn report(
 }
 
 /// 표시 폭 w 안에 들어가게 뒤를 자른다
-fn clip(s: &str, w: usize) -> String {
+pub fn clip(s: &str, w: usize) -> String {
     let mut out = String::new();
     for c in s.chars() {
         out.push(c);
@@ -415,6 +453,12 @@ mod tests {
             "cov NVDA AAPL -n",
             "corl -x A B",
         ] {
+            assert!(parse_args(&a(bad)).is_err(), "{bad}");
+        }
+        let o = parse_args(&a("frontier --us --top 20 --rf 4% -H 24")).unwrap().unwrap();
+        let p = frontier::Params { rf: Some(4.0), height: Some(24) };
+        assert_eq!((o.kind, o.top, o.days), (Kind::Frontier(p), Some((Market::Us, 20)), vec![250]));
+        for bad in ["frontier NVDA", "frontier 10 NVDA AAPL", "frontier NVDA AAPL --rf x", "corl NVDA AAPL --rf 3"] {
             assert!(parse_args(&a(bad)).is_err(), "{bad}");
         }
         // 시가총액 상위

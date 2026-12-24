@@ -58,7 +58,8 @@ pub fn pctf(x: f64) -> String {
     format!("{:+.1}%", x * 100.0)
 }
 
-fn nice_step(range: f64, ticks: usize) -> f64 {
+/// 눈금 간격: range를 ticks개쯤으로 나누는 1·2·2.5·5×10ⁿ
+pub fn nice_step(range: f64, ticks: usize) -> f64 {
     let raw = (range / ticks.max(1) as f64).max(1e-9);
     let mag = 10f64.powf(raw.log10().floor());
     let n = raw / mag;
@@ -92,7 +93,7 @@ pub fn padl(s: &str, w: usize) -> String {
 }
 
 /// 두 칸 사이를 잇는 칸들 (브레젠험, 양 끝 포함)
-pub(super) fn line_cells(a: (usize, usize), b: (usize, usize)) -> Vec<(usize, usize)> {
+pub fn line_cells(a: (usize, usize), b: (usize, usize)) -> Vec<(usize, usize)> {
     let (mut x, mut y) = (a.0 as isize, a.1 as isize);
     let (x1, y1) = (b.0 as isize, b.1 as isize);
     let (dx, dy) = ((x1 - x).abs(), -(y1 - y).abs());
@@ -136,7 +137,7 @@ const LEFT: u8 = 4;
 const RIGHT: u8 = 8;
 
 /// 이어지는 방향 → 실선 글자. 한쪽만 이어진 끝 칸도 온전한 가로/세로 선으로
-fn line_char(links: u8) -> char {
+pub fn line_char(links: u8) -> char {
     match links {
         l if l & (LEFT | RIGHT) == 0 => '│',
         l if l & (UP | DOWN) == 0 => '─',
@@ -153,7 +154,7 @@ fn line_char(links: u8) -> char {
 }
 
 /// 경로의 칸마다 이어지는 방향. 대각선 걸음은 가로→세로로 꺾어 선이 끊기지 않게 한다
-fn solid_links(path: &[(usize, usize)]) -> HashMap<(usize, usize), u8> {
+pub fn solid_links(path: &[(usize, usize)]) -> HashMap<(usize, usize), u8> {
     let mut links: HashMap<(usize, usize), u8> = HashMap::new();
     for w in path.windows(2) {
         let ((x0, y0), (x1, y1)) = (w[0], w[1]);
