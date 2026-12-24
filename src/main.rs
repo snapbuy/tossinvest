@@ -38,6 +38,8 @@
 //!
 //! 공분산·상관계수: toss-ticker cov|corl [기간] <종목1> <종목2> [종목...] | [--kr|--us] --top N
 //!   (최근 250거래일 일간 수익률의 종목 간 공분산·상관계수 표. 자세한 옵션은 toss-ticker cov --help)
+//! 효율적 투자선: toss-ticker frontier [기간] <종목1> <종목2> [종목...] | [--kr|--us] --top N
+//!   (변동성·수익률 그래프와 최대샤프·최소위험 비중 표. 자세한 옵션은 toss-ticker frontier --help)
 //!
 //! 관심종목: toss-ticker watch [kr|us] [add|rm|list|clear] [종목...] [-s rate] [--once]
 //!   (자세한 옵션은 toss-ticker watch --help)
@@ -47,6 +49,7 @@ mod alpha;
 mod bol_toss;
 mod chart;
 mod covcorl;
+mod frontier;
 mod fundamentals;
 mod histo;
 mod ma_toss;
@@ -492,9 +495,9 @@ async fn main() -> Result<()> {
         };
     }
 
-    if args.first().and_then(|a| covcorl::Kind::of(a)).is_some() {
+    if let Some(kind) = args.first().and_then(|a| covcorl::Kind::of(a)) {
         let Some(opts) = covcorl::parse_args(&args)? else {
-            println!("{}", covcorl::USAGE);
+            println!("{}", kind.usage());
             return Ok(());
         };
         let (client_id, client_secret) = load_credentials()?;
@@ -534,7 +537,7 @@ async fn main() -> Result<()> {
     let mut codes: Vec<String> = Vec::new();
     for c in args.iter().flat_map(|a| watch::split_codes(a)) {
         if !watch::valid_code(&c) || c.starts_with('-') {
-            bail!("알 수 없는 종목코드·옵션: {c}\n\n사용법: toss-ticker [종목...]  (chart, histo, prob, rsi, ma, bol, per, eps, sml, alpha, cov, corl, watch, --rank 는 각 --help 참고)");
+            bail!("알 수 없는 종목코드·옵션: {c}\n\n사용법: toss-ticker [종목...]  (chart, histo, prob, rsi, ma, bol, per, eps, sml, alpha, cov, corl, frontier, watch, --rank 는 각 --help 참고)");
         }
         if !codes.contains(&c) {
             codes.push(c);

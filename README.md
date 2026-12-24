@@ -29,7 +29,7 @@ alias ttw='프로젝트 루트 폴더 기준 ./target/release/toss-ticker watch'
 
 | 바이너리 | 하는 일 |
 |---|---|
-| `toss-ticker` | 터미널 시세 화면: 실시간 시세·호가, `watch`(관심종목), `chart`, `histo`(수익률 분포), `prob`(목표 수익 확률), `sml`(증권시장선), `alpha`(젠센 알파), `cov`·`corl`(종목 간 공분산·상관계수), `--rank`(순위) |
+| `toss-ticker` | 터미널 시세 화면: 실시간 시세·호가, `watch`(관심종목), `chart`, `histo`(수익률 분포), `prob`(목표 수익 확률), `sml`(증권시장선), `alpha`(젠센 알파), `cov`·`corl`(종목 간 공분산·상관계수), `frontier`(효율적 투자선), `--rank`(순위) |
 | `toss-order` | 주문 CLI: 매수·매도, 익절 조건주문, 미체결 조회·취소, 이동평균 교차·볼린저 하단 매수 전략과 백테스트 |
 | `kiwoom-ticker` | 키움 실시간 호가·수익 확률·σ 익절 목표·이동평균·`sml`(증권시장선) |
 | `kiwoom-order` | 키움 **실계좌** 조회·주문 CLI: `status`, `balance`, 매수·매도, `sdma`(시장가 매수 + σ 익절), 취소 |
@@ -86,10 +86,11 @@ toss-ticker alpha                      # 젠센 알파 표, 알파 큰 순 (sml�
 toss-ticker cov 005930, 000660         # 종목 간 일간 수익률 공분산 표 (단위 %², 대각선은 분산, 기본 250거래일)
 toss-ticker corl 005930, 000660, NVDA  # 종목 간 상관계수 표 (corl 20 …이면 20거래일, corl 10 20 60 …이면 기간마다 표 하나씩, 함께 거래한 날짜만 사용)
 toss-ticker corl --kr --top 20         # 국내 시가총액 상위 20종목 상관계수 (--us --top 30이면 미국 상위 30, 최대 100, 네이버 증권 순위, cov도 같음)
+toss-ticker frontier --us --top 20     # 효율적 투자선 그래프와 최대샤프·최소위험 비중 (종목 나열·기간·--kr/--us --top은 corl과 같음, --rf 무위험수익률)
 toss-ticker --rank KR gainers          # 시장 순위
 ```
 
-`sml`·`alpha`·`prob`·`histo`·`sd`·`rsi`·`ma`·`bol`·`cov`·`corl`과 `toss-order` 신호·백테스트는 받은 일봉을 `~/.cache/tossinvest/daily`에 두고, 다음 실행부터는 종목마다 최근 10개 봉만 받아 붙입니다
+`sml`·`alpha`·`prob`·`histo`·`sd`·`rsi`·`ma`·`bol`·`cov`·`corl`·`frontier`와 `toss-order` 신호·백테스트는 받은 일봉을 `~/.cache/tossinvest/daily`에 두고, 다음 실행부터는 종목마다 최근 10개 봉만 받아 붙입니다
 (수정주가가 바뀌어 겹치는 봉 종가가 다르면 전부 다시 받음). 다른 폴더는 `TOSS_CANDLE_CACHE=경로`, 끄려면 `TOSS_CANDLE_CACHE=off`.
 일봉 요청은 토스 한도(초당 20회) 아래인 초당 18회로 간격을 맞춰 보내 429 대기가 생기지 않게 합니다.
 
