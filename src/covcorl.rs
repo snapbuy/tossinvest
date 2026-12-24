@@ -19,7 +19,7 @@ const DEFAULT_DAYS: usize = 250;
 const MIN_DAYS: usize = 10;
 const MAX_DAYS: usize = 1000;
 /// 일봉을 동시에 받는 종목 수
-const FETCH_CONCURRENCY: usize = 8;
+pub const FETCH_CONCURRENCY: usize = 8;
 /// 행 제목(종목명 + 코드)의 표시 폭
 const NAME_W: usize = 17;
 const CODE_W: usize = 8;
@@ -93,7 +93,7 @@ pub struct Opts {
 }
 
 /// 기간 인자: 5자리 이하 숫자, 뒤에 "일"을 붙여도 됨 (6자리 숫자는 국내 종목코드)
-fn as_days(a: &str) -> Option<usize> {
+pub fn as_days(a: &str) -> Option<usize> {
     let n = a.trim().trim_end_matches('일');
     (!n.is_empty() && n.len() < 6 && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.parse().ok()).flatten()
 }
@@ -184,16 +184,16 @@ fn day(ts: &str) -> &str {
 
 /// 모든 종목이 함께 거래한 날짜로 맞춘 일간 수익률(%)
 #[derive(Debug, PartialEq)]
-struct Returns {
+pub struct Returns {
     /// 종목별 수익률 (길이가 모두 같음)
-    series: Vec<Vec<f64>>,
+    pub series: Vec<Vec<f64>>,
     /// 첫·마지막 수익률의 날짜
-    from: String,
-    to: String,
+    pub from: String,
+    pub to: String,
 }
 
 /// 종목별 일봉(오래된 봉이 먼저) → 공통 날짜의 최근 days개 수익률. 공통 수익률이 2개 미만이면 None
-fn common_returns(candles: &[&[Candle]], days: usize) -> Option<Returns> {
+pub fn common_returns(candles: &[&[Candle]], days: usize) -> Option<Returns> {
     let maps: Vec<HashMap<&str, f64>> =
         candles.iter().map(|cs| cs.iter().filter(|c| c.c > 0.0).map(|c| (day(&c.ts), c.c)).collect()).collect();
     let mut dates: Vec<&str> =
@@ -272,11 +272,11 @@ pub async fn run(mut o: Opts, mut auth: TokenCache) -> Result<()> {
     Ok(())
 }
 
-type Stock = (String, Vec<Candle>);
+pub type Stock = (String, Vec<Candle>);
 
 /// 수익률 days개를 못 만드는(상장한 지 얼마 안 된) 종목을 이유와 함께 떼어 낸다.
 /// 상위 목록에 한 종목만 끼어도 표 전체의 기간이 짧아지기 때문
-fn drop_short(stocks: &[Stock], days: usize) -> (Vec<Stock>, Vec<(String, String)>) {
+pub fn drop_short(stocks: &[Stock], days: usize) -> (Vec<Stock>, Vec<(String, String)>) {
     let (ok, short): (Vec<Stock>, Vec<Stock>) = stocks.iter().cloned().partition(|(_, cs)| cs.len() > days);
     let why = |(c, cs): Stock| (c, format!("일봉이 {}개뿐이라 {days}거래일을 채우지 못합니다", cs.len()));
     (ok, short.into_iter().map(why).collect())

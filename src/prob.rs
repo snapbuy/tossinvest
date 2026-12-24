@@ -201,7 +201,7 @@ pub struct Count {
 
 impl Count {
     pub fn pct(&self) -> Option<f64> {
-        (self.n >= MIN_WINDOWS).then(|| self.hit as f64 / self.n as f64 * 100.0)
+        (self.n >= MIN_WINDOWS).then_some(self.hit as f64 / self.n as f64 * 100.0)
     }
 }
 
