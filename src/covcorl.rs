@@ -80,13 +80,6 @@ impl Kind {
             _ => USAGE,
         }
     }
-
-    fn min_days(self) -> usize {
-        match self {
-            Kind::Frontier(_) => frontier::MIN_DAYS,
-            _ => MIN_DAYS,
-        }
-    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -108,12 +101,12 @@ fn as_days(a: &str) -> Option<usize> {
 /// args[0]은 "cov", "corl" 또는 "frontier". 도움말이면 Ok(None)
 pub fn parse_args(args: &[String]) -> Result<Option<Opts>> {
     let mut kind = args.first().and_then(|a| Kind::of(a)).ok_or_else(|| anyhow!("{USAGE}"))?;
-    let (usage, min_days) = (kind.usage(), kind.min_days());
+    let usage = kind.usage();
     let mut symbols: Vec<String> = Vec::new();
     let mut days: Vec<usize> = Vec::new();
     let mut add_days = |s: &str| -> Result<()> {
-        let n = as_days(s).filter(|n| (min_days..=MAX_DAYS).contains(n));
-        let n = n.ok_or_else(|| anyhow!("기간은 {min_days}~{MAX_DAYS}거래일입니다: {s}\n\n{usage}"))?;
+        let n = as_days(s).filter(|n| (MIN_DAYS..=MAX_DAYS).contains(n));
+        let n = n.ok_or_else(|| anyhow!("기간은 {MIN_DAYS}~{MAX_DAYS}거래일입니다: {s}\n\n{usage}"))?;
         if !days.contains(&n) {
             days.push(n);
         }
@@ -303,11 +296,10 @@ fn report(
     if stocks.len() < 2 {
         bail!("계산할 수 있는 종목이 2개보다 적습니다\n{why}");
     }
-    let min_days = kind.min_days();
     let candles: Vec<&[Candle]> = stocks.iter().map(|(_, cs)| cs.as_slice()).collect();
     let rets = common_returns(&candles, days)
-        .filter(|r| r.series[0].len() >= min_days)
-        .ok_or_else(|| anyhow!("모든 종목이 함께 거래한 날이 {min_days}거래일보다 적습니다\n{why}"))?;
+        .filter(|r| r.series[0].len() >= MIN_DAYS)
+        .ok_or_else(|| anyhow!("모든 종목이 함께 거래한 날이 {MIN_DAYS}거래일보다 적습니다\n{why}"))?;
     let col = |c: &'static str| if color { c } else { "" };
     let (b, d, r) = (col("\x1b[1m"), col("\x1b[2m"), col("\x1b[0m"));
     let n = rets.series[0].len();
@@ -458,7 +450,9 @@ mod tests {
         let o = parse_args(&a("frontier --us --top 20 --rf 4% -H 24")).unwrap().unwrap();
         let p = frontier::Params { rf: Some(4.0), height: Some(24) };
         assert_eq!((o.kind, o.top, o.days), (Kind::Frontier(p), Some((Market::Us, 20)), vec![250]));
-        for bad in ["frontier NVDA", "frontier 10 NVDA AAPL", "frontier NVDA AAPL --rf x", "corl NVDA AAPL --rf 3"] {
+        let o = parse_args(&a("frontier 20 --us --top 20")).unwrap().unwrap();
+        assert_eq!((o.top, o.days), (Some((Market::Us, 20)), vec![20]));
+        for bad in ["frontier NVDA", "frontier 9 NVDA AAPL", "frontier NVDA AAPL --rf x", "corl NVDA AAPL --rf 3"] {
             assert!(parse_args(&a(bad)).is_err(), "{bad}");
         }
         // 시가총액 상위
