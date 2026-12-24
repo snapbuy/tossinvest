@@ -344,14 +344,11 @@ pub fn render(
     // 표
     let head: String = ["수익률", "변동성", "샤프", "★ 비중", "▲ 비중"].iter().map(|h| padl(h, NUM_W)).collect();
     out += &format!("{b}   {}{}{head}{r}\n", padr("종목", NAME_W), padr("코드", CODE_W));
+    // 한국식: 0 이상 빨강, 음수 파랑
+    let signed = |text: String, v: f64| format!("{}{}{r}", col(if v < 0.0 { BLUE } else { RED }), padl(&text, NUM_W));
     let nums = |ret: f64, vol: f64| {
-        let c = col(if ret < 0.0 { BLUE } else { RED });
-        let ret_s = padl(&format!("{ret:+.1}%"), NUM_W);
-        format!(
-            "{c}{ret_s}{r}{}{}",
-            padl(&format!("{vol:.1}%"), NUM_W),
-            padl(&format!("{:.2}", sharpe(ret, vol, rf)), NUM_W)
-        )
+        let s = sharpe(ret, vol, rf);
+        signed(format!("{ret:+.1}%"), ret) + &padl(&format!("{vol:.1}%"), NUM_W) + &signed(format!("{s:.2}"), s)
     };
     let weight = |p: Option<&Port>, i: usize| match p.map(|p| p.w[i] * 100.0) {
         Some(w) if w >= 0.05 => padl(&format!("{w:.1}%"), NUM_W),
@@ -477,6 +474,13 @@ mod tests {
         assert!(!s.contains('\x1b'));
         assert!(s.lines().take(20).all(|l| l.chars().count() <= 80), "{s}");
         assert!(render(&codes, &names, &noise(3, 60), 3.6, 80, None, true).contains(GREEN));
+        // 샤프 색은 수익률이 아니라 샤프의 부호를 따른다: 하루 평균 +0.01%(연 +2.5%)도 rf보다 낮으면 파랑
+        let up = [[0.51, -0.49].repeat(30), [1.5, -0.5].repeat(30)];
+        let s = render(&codes[..2], &names, &up, 3.6, 80, Some(16), true);
+        let row = |code: &str| s.lines().find(|l| l.contains(code)).unwrap().to_string();
+        assert!(row("AAA").contains(&format!("{RED}{}", padl("+2.5%", NUM_W))), "{s}");
+        assert!(row("AAA").contains(&format!("{BLUE}{}", padl("-0.13", NUM_W))), "{s}");
+        assert_eq!((row("BBB").matches(RED).count(), row("BBB").matches(BLUE).count()), (2, 0), "{s}");
         // 짧은 기간은 연율화 주의를 붙인다
         assert!(!s.contains("1년치로 늘린"));
         assert!(render(&codes, &names, &noise(3, 20), 3.6, 80, Some(16), false)
