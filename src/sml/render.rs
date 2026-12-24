@@ -137,7 +137,7 @@ const LEFT: u8 = 4;
 const RIGHT: u8 = 8;
 
 /// 이어지는 방향 → 실선 글자. 한쪽만 이어진 끝 칸도 온전한 가로/세로 선으로
-pub fn line_char(links: u8) -> char {
+fn line_char(links: u8) -> char {
     match links {
         l if l & (LEFT | RIGHT) == 0 => '│',
         l if l & (UP | DOWN) == 0 => '─',
@@ -154,7 +154,7 @@ pub fn line_char(links: u8) -> char {
 }
 
 /// 경로의 칸마다 이어지는 방향. 대각선 걸음은 가로→세로로 꺾어 선이 끊기지 않게 한다
-pub fn solid_links(path: &[(usize, usize)]) -> HashMap<(usize, usize), u8> {
+fn solid_links(path: &[(usize, usize)]) -> HashMap<(usize, usize), u8> {
     let mut links: HashMap<(usize, usize), u8> = HashMap::new();
     for w in path.windows(2) {
         let ((x0, y0), (x1, y1)) = (w[0], w[1]);
