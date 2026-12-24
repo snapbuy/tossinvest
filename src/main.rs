@@ -36,7 +36,7 @@
 //! 알파: toss-ticker alpha [kr|us] [종목...] [-n 거래일] [--rf PCT] [--rm PCT]
 //!   (sml과 같은 계산의 젠센 알파를 알파 큰 순으로 표 한 번 출력. 자세한 옵션은 toss-ticker alpha --help)
 //!
-//! 공분산·상관계수: toss-ticker cov|corl [기간] <종목1> <종목2> [종목...]
+//! 공분산·상관계수: toss-ticker cov|corl [기간] <종목1> <종목2> [종목...] | [--kr|--us] --top N
 //!   (최근 250거래일 일간 수익률의 종목 간 공분산·상관계수 표. 자세한 옵션은 toss-ticker cov --help)
 //!
 //! 관심종목: toss-ticker watch [kr|us] [add|rm|list|clear] [종목...] [-s rate] [--once]
@@ -50,6 +50,7 @@ mod covcorl;
 mod fundamentals;
 mod histo;
 mod ma_toss;
+mod marketcap;
 mod prob_toss;
 mod rank;
 mod rsi;

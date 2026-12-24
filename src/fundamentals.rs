@@ -41,7 +41,7 @@ pub fn us_candidates(code: &str) -> Vec<String> {
     vec![base.clone(), format!("{base}.O"), format!("{base}.K")]
 }
 
-async fn get_json(http: &reqwest::Client, url: &str) -> Result<Value> {
+pub async fn get_json(http: &reqwest::Client, url: &str) -> Result<Value> {
     let resp = http.get(url).send().await?;
     let status = resp.status();
     if !status.is_success() {

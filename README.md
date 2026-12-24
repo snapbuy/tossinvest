@@ -85,6 +85,7 @@ toss-ticker sml 005930 AAPL            # 증권시장선(베타 vs 수익률)
 toss-ticker alpha                      # 젠센 알파 표, 알파 큰 순 (sml과 같은 계산, alpha kr|us, alpha 100 NVDA = 100거래일)
 toss-ticker cov 005930, 000660         # 종목 간 일간 수익률 공분산 표 (단위 %², 대각선은 분산, 기본 250거래일)
 toss-ticker corl 005930, 000660, NVDA  # 종목 간 상관계수 표 (corl 20 …이면 20거래일, corl 10 20 60 …이면 기간마다 표 하나씩, 함께 거래한 날짜만 사용)
+toss-ticker corl --kr --top 20         # 국내 시가총액 상위 20종목 상관계수 (--us --top 30이면 미국 상위 30, 최대 100, 네이버 증권 순위, cov도 같음)
 toss-ticker --rank KR gainers          # 시장 순위
 ```
 
