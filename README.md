@@ -1,6 +1,6 @@
 ## Rust 설치
 
-macOS 기준이며, Rust 1.89 이상이 필요합니다.
+macOS 기준이며, Rust 1.89 이상이 필요합니다.(윈도우도 가능합니다)
 
 ```bash
 xcode-select --install                                            # 링커 등 빌드 도구 (이미 있으면 생략)
