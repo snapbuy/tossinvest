@@ -8,23 +8,24 @@ use std::{collections::HashMap, io::IsTerminal, time::Duration};
 use anyhow::{anyhow, bail, Result};
 use toss_ticker::candles::{fetch_daily_many, Candle};
 use toss_ticker::sml::render::{padl, padr};
+use toss_ticker::watchlist::Market;
 use toss_ticker::{book_box, is_kr, normalize_code, TokenCache};
 
-use crate::watch;
+use crate::{marketcap, watch};
 
 const DEFAULT_DAYS: usize = 250;
 const MIN_DAYS: usize = 10;
 const MAX_DAYS: usize = 1000;
 /// 일봉을 동시에 받는 종목 수
 const FETCH_CONCURRENCY: usize = 8;
-/// 행 제목(종목명 + 코드)과 값 한 칸의 표시 폭
+/// 행 제목(종목명 + 코드)의 표시 폭
 const NAME_W: usize = 17;
 const CODE_W: usize = 8;
-const CELL_W: usize = 10;
 
 pub const USAGE: &str = "\
 사용법: toss-ticker cov  [기간] <종목1> <종목2> [종목...]    공분산 표
         toss-ticker corl [기간] <종목1> <종목2> [종목...]    상관계수 표
+        toss-ticker cov|corl [--kr|--us] [기간] --top N   시가총액 상위 N종목끼리
 
   전일 대비 종가 수익률로 종목들 간의 공분산(cov)·상관계수(corl)를 계산합니다.
     cov   단위는 %² (수익률을 %로 계산. 소수 수익률 기준 값은 ÷10,000). 대각선은 그 종목의 분산(σ²)
@@ -35,6 +36,10 @@ pub const USAGE: &str = "\
 
   옵션:
     -n, --days N   최근 N거래일 (여러 개는 10,20,60)
+    --top N        시가총액 상위 N종목 (2~100, 네이버 증권 순위). --kr 국내(기본), --us 미국
+                   국내는 우선주·ETF, 미국은 해외 기업을 빼고 한 회사는 한 종목만 넣습니다.
+                   상장한 지 얼마 안 돼 기간을 못 채우는 종목은 표에서 빼고 아래에 적습니다.
+                   종목을 함께 적으면 그 종목도 표에 더합니다
 
   모든 종목이 함께 거래한 날짜만 씁니다. 상장한 지 얼마 안 된 종목이 있으면 전체 기간이 그만큼 짧아집니다.
   국내와 해외를 섞으면 같은 날짜끼리 비교합니다. 국내 장이 먼저 끝나 미국 장의 움직임은 다음 날 반영되므로
@@ -44,7 +49,9 @@ pub const USAGE: &str = "\
   예: toss-ticker cov 005930, 000660
       toss-ticker corl NVDA, AAPL, TSLA
       toss-ticker corl 20 005930 000660 NVDA
-      toss-ticker corl 10일 20일 60일 005930 000660";
+      toss-ticker corl 10일 20일 60일 005930 000660
+      toss-ticker corl --kr --top 20
+      toss-ticker cov --us 60 --top 30";
 
 // ───────────────────────── 옵션 ─────────────────────────
 
@@ -68,6 +75,8 @@ impl Kind {
 pub struct Opts {
     pub kind: Kind,
     pub symbols: Vec<String>,
+    /// 시가총액 상위 몇 종목을 더할지
+    pub top: Option<(Market, usize)>,
     /// 기간(거래일). 적은 순서대로 표를 하나씩
     pub days: Vec<usize>,
 }
@@ -91,6 +100,10 @@ pub fn parse_args(args: &[String]) -> Result<Option<Opts>> {
         }
         Ok(())
     };
+    // 다른 명령처럼 `us --top 20`으로 써도 받되, --top이 없으면 티커로 본다 (KR은 크로거)
+    let has_top = args.iter().any(|a| a == "--top");
+    let mut top: Option<usize> = None;
+    let mut market: Option<Market> = None;
     let mut it = args[1..].iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -98,6 +111,20 @@ pub fn parse_args(args: &[String]) -> Result<Option<Opts>> {
             "-n" | "--days" => {
                 let v = it.next().ok_or_else(|| anyhow!("{a} 값이 필요합니다\n\n{USAGE}"))?;
                 v.split(',').try_for_each(&mut add_days)?;
+            }
+            "--top" => {
+                let v = it.next().ok_or_else(|| anyhow!("--top 값이 필요합니다\n\n{USAGE}"))?;
+                let n = v.trim_end_matches('개').parse().ok().filter(|n| (2..=marketcap::MAX_TOP).contains(n));
+                top = Some(n.ok_or_else(|| anyhow!("--top은 2~{}종목입니다: {v}\n\n{USAGE}", marketcap::MAX_TOP))?);
+            }
+            s if matches!(s, "--kr" | "--us") || (has_top && matches!(s.to_lowercase().as_str(), "kr" | "us")) => {
+                if !has_top {
+                    bail!("{s}는 --top과 함께 씁니다 (예: {s} --top 20)\n\n{USAGE}");
+                }
+                let m = if s.to_lowercase().ends_with("us") { Market::Us } else { Market::Kr };
+                if market.replace(m).is_some_and(|old| old != m) {
+                    bail!("--kr과 --us 중 하나만 고를 수 있습니다\n\n{USAGE}");
+                }
             }
             s if s.starts_with('-') => bail!("알 수 없는 옵션: {s}\n\n{USAGE}"),
             s => {
@@ -117,13 +144,13 @@ pub fn parse_args(args: &[String]) -> Result<Option<Opts>> {
             }
         }
     }
-    if symbols.len() < 2 {
+    if top.is_none() && symbols.len() < 2 {
         bail!("서로 다른 종목이 2개 이상 필요합니다\n\n{USAGE}");
     }
     if days.is_empty() {
         days.push(DEFAULT_DAYS);
     }
-    Ok(Some(Opts { kind, symbols, days }))
+    Ok(Some(Opts { kind, symbols, top: top.map(|n| (market.unwrap_or_default(), n)), days }))
 }
 
 // ───────────────────────── 계산 ─────────────────────────
@@ -182,8 +209,13 @@ fn correlation(cov: &[Vec<f64>]) -> Vec<Vec<Option<f64>>> {
 
 // ───────────────────────── 실행·출력 ─────────────────────────
 
-pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
+pub async fn run(mut o: Opts, mut auth: TokenCache) -> Result<()> {
     let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
+    if let Some((market, n)) = o.top {
+        let mut list = marketcap::top(&http, market, n).await?;
+        list.extend(o.symbols.into_iter().filter(|s| !list.contains(s)).collect::<Vec<_>>());
+        o.symbols = list;
+    }
     // 휴장일이 다른 국내·해외를 섞으면 공통 거래일이 줄어드므로 여유 있게 받는다
     let mixed = o.symbols.iter().any(|s| is_kr(s)) && o.symbols.iter().any(|s| !is_kr(s));
     let max = o.days.iter().copied().max().unwrap_or(DEFAULT_DAYS);
@@ -195,11 +227,12 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
         toss_ticker::fetch_names(&http, &mut auth_names, &o.symbols),
         fetch_daily_many(&http, &mut auth, &o.symbols, count, FETCH_CONCURRENCY),
     );
-    let mut ok: Vec<(String, Vec<Candle>)> = Vec::new();
+    let mut ok: Vec<Stock> = Vec::new();
     let mut skipped: Vec<(String, String)> = Vec::new();
     for (code, r) in daily {
         match r {
-            Ok(cs) if cs.len() > MIN_DAYS => ok.push((code, cs)),
+            // 상위 목록에 갓 상장한 종목이 끼어도 기간별로 거르므로(report) 여기서는 남긴다
+            Ok(cs) if cs.len() > MIN_DAYS || o.top.is_some() => ok.push((code, cs)),
             Ok(cs) => skipped.push((code, format!("일봉이 {}개뿐입니다", cs.len()))),
             Err(e) => skipped.push((code, format!("일봉 조회 실패: {e:#}"))),
         }
@@ -207,17 +240,30 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
     let tty = std::io::stdout().is_terminal();
     let color = tty && std::env::var_os("NO_COLOR").is_none();
     let width = if tty { book_box::term_size().0 } else { usize::MAX };
-    let tables: Vec<String> =
-        o.days.iter().map(|&n| report(o.kind, n, &ok, &names, &skipped, width, color)).collect::<Result<_>>()?;
+    let tables = o.days.iter().map(|&n| {
+        let (stocks, short) = if o.top.is_some() { drop_short(&ok, n) } else { (ok.clone(), vec![]) };
+        report(o.kind, n, &stocks, &names, &[skipped.as_slice(), &short].concat(), width, color)
+    });
+    let tables: Vec<String> = tables.collect::<Result<_>>()?;
     print!("{}", tables.join("\n"));
     Ok(())
+}
+
+type Stock = (String, Vec<Candle>);
+
+/// 수익률 days개를 못 만드는(상장한 지 얼마 안 된) 종목을 이유와 함께 떼어 낸다.
+/// 상위 목록에 한 종목만 끼어도 표 전체의 기간이 짧아지기 때문
+fn drop_short(stocks: &[Stock], days: usize) -> (Vec<Stock>, Vec<(String, String)>) {
+    let (ok, short): (Vec<Stock>, Vec<Stock>) = stocks.iter().cloned().partition(|(_, cs)| cs.len() > days);
+    let why = |(c, cs): Stock| (c, format!("일봉이 {}개뿐이라 {days}거래일을 채우지 못합니다", cs.len()));
+    (ok, short.into_iter().map(why).collect())
 }
 
 /// 받은 일봉 → 화면에 보일 표 전체
 fn report(
     kind: Kind,
     days: usize,
-    stocks: &[(String, Vec<Candle>)],
+    stocks: &[Stock],
     names: &HashMap<String, String>,
     skipped: &[(String, String)],
     width: usize,
@@ -285,12 +331,15 @@ fn matrix(
 ) -> String {
     let col = |c: &'static str| if color { c } else { "" };
     let (b, r) = (col("\x1b[1m"), col("\x1b[0m"));
-    let per = (width.saturating_sub(NAME_W + CODE_W) / CELL_W).max(1);
+    // 값과 코드 중 가장 긴 것 + 간격 2칸
+    let texts = cells.iter().flatten().flatten().map(|(t, _)| t.len());
+    let cell_w = texts.chain(codes.iter().map(|c| c.len())).max().unwrap_or(0) + 2;
+    let per = (width.saturating_sub(NAME_W + CODE_W) / cell_w).max(1);
     let idx: Vec<usize> = (0..codes.len()).collect();
     let blocks: Vec<String> = idx
         .chunks(per)
         .map(|js| {
-            let head: String = js.iter().map(|&j| padl(codes[j], CELL_W)).collect();
+            let head: String = js.iter().map(|&j| padl(codes[j], cell_w)).collect();
             let mut out = format!("{b}{}{}{head}{r}\n", padr("종목", NAME_W), padr("코드", CODE_W));
             for (i, code) in codes.iter().enumerate() {
                 let name = clip(names.get(*code).map_or("", |s| s.trim()), NAME_W - 1);
@@ -301,7 +350,7 @@ fn matrix(
                         Some((t, v)) => (t.as_str(), col(if *v < 0.0 { "\x1b[34m" } else { "\x1b[31m" })),
                         None => ("-", ""),
                     };
-                    out += &format!("{c}{}{}", padl(text, CELL_W), if c.is_empty() { "" } else { r });
+                    out += &format!("{c}{}{}", padl(text, cell_w), if c.is_empty() { "" } else { r });
                 }
                 out.push('\n');
             }
@@ -341,9 +390,9 @@ mod tests {
     #[test]
     fn parses() {
         let o = parse_args(&a("cov 005930, nvda")).unwrap().unwrap();
-        assert_eq!(o, Opts { kind: Kind::Cov, symbols: a("005930 NVDA"), days: vec![250] });
+        assert_eq!(o, Opts { kind: Kind::Cov, symbols: a("005930 NVDA"), top: None, days: vec![250] });
         let o = parse_args(&a("corl 60 005930,000660 , NVDA")).unwrap().unwrap();
-        assert_eq!(o, Opts { kind: Kind::Corl, symbols: a("005930 000660 NVDA"), days: vec![60] });
+        assert_eq!(o, Opts { kind: Kind::Corl, symbols: a("005930 000660 NVDA"), top: None, days: vec![60] });
         assert_eq!(parse_args(&a("corl AAPL NVDA -n 120")).unwrap().unwrap().days, [120]);
         // 기간은 "일"을 붙이거나 여러 개도 됨
         for s in [
@@ -366,6 +415,21 @@ mod tests {
             "cov NVDA AAPL -n",
             "corl -x A B",
         ] {
+            assert!(parse_args(&a(bad)).is_err(), "{bad}");
+        }
+        // 시가총액 상위
+        let top = |s: &str| parse_args(&a(s)).unwrap().unwrap();
+        assert_eq!(top("cov --top 20").top, Some((Market::Kr, 20)));
+        for s in ["corl --us --top 40", "corl --top 40 --us", "corl us --top 40개"] {
+            assert_eq!(top(s).top, Some((Market::Us, 40)), "{s}");
+        }
+        assert_eq!(top("cov --kr --top 20").top, Some((Market::Kr, 20)));
+        let o = top("corl --top 30 60 kr 069500");
+        assert_eq!((o.top, o.days, o.symbols), (Some((Market::Kr, 30)), vec![60], a("069500")));
+        assert_eq!(top("corl KR WMT").symbols, a("KR WMT")); // --top이 없으면 크로거
+        for bad in
+            ["cov --top", "cov --top 1", "cov --top 101", "cov --top x", "cov --kr --us --top 20", "cov --us NVDA AAPL"]
+        {
             assert!(parse_args(&a(bad)).is_err(), "{bad}");
         }
         // 대문자는 티커로 남긴다
@@ -412,7 +476,16 @@ mod tests {
     }
 
     #[test]
+    fn newly_listed_stock_is_dropped_from_top_table() {
+        let stocks = vec![("AAA".to_string(), path(&R)), ("NEW".to_string(), path(&R[..5]))];
+        let (ok, short) = drop_short(&stocks, 12);
+        assert_eq!((ok.len(), ok[0].0.as_str(), short.len(), short[0].0.as_str()), (1, "AAA", 1, "NEW"));
+        assert_eq!(drop_short(&stocks, 5).0.len(), 2);
+    }
+
+    #[test]
     fn wide_matrix_wraps_columns() {
+        const CELL_W: usize = 7; // "0.500" + 간격
         let codes = ["AAA", "BBB", "CCC"];
         let cells = vec![vec![Some(("0.500".to_string(), 0.5)); 3]; 3];
         let wrapped = matrix(&codes, &HashMap::new(), &cells, NAME_W + CODE_W + 2 * CELL_W, false);
