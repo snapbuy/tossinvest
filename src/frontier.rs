@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use toss_ticker::book_box;
-use toss_ticker::sml::render::{line_cells, marker, nice_step, padl, padr};
+use toss_ticker::sml::render::{line_cells, line_char, marker, nice_step, padl, padr, solid_links};
 
 use crate::covcorl::{clip, covariance};
 
@@ -222,9 +222,6 @@ const DIM: &str = "\x1b[2m";
 const BOLD: &str = "\x1b[1m";
 const RST: &str = "\x1b[0m";
 
-/// 점자 문자의 점 비트 [세로 0~3][가로 0~1]
-const DOT: [[u8; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
-
 const NAME_W: usize = 19;
 const CODE_W: usize = 8;
 const NUM_W: usize = 10;
@@ -280,31 +277,17 @@ pub fn render(
             }
         }
     }
-    // 투자선: 꺾이는 점 사이도 (변동성, 수익률) 평면에서는 곡선이라 잘게 나눠 잇는다.
-    // 글자 칸 단위로는 계단이 지므로 한 칸을 가로 2 × 세로 4로 나누는 점자 문자로 그린다
-    let fine = |p: &Port| {
-        // 칸 가운데를 기준으로 맞춰야 표시(★ ▲)와 종목 기호를 지난다
-        let sub = |t: f64, cells: usize, k: usize| (t * (cells - 1) as f64 + 0.5) * k as f64;
-        // 세로는 두 점 두께의 윗점 (두 점의 가운데가 값에 오게)
-        let y = (sub((yhi - p.ret) / (yhi - ylo), ph, 4).round() as usize).clamp(1, ph * 4 - 1) - 1;
-        ((sub(p.vol / xmax, pw, 2) as usize).min(pw * 2 - 1), y)
-    };
-    let mut path = vec![fine(&cs[0])];
+    // 투자선: 꺾이는 점 사이도 (변동성, 수익률) 평면에서는 곡선이라 잘게 나눠 잇는다
+    let mut path = vec![at(cs[0].vol, cs[0].ret)];
     for w in cs.windows(2) {
         for k in 1..=40 {
-            let from = path[path.len() - 1];
-            path.extend(line_cells(from, fine(&between(&w[0], &w[1], k as f64 / 40.0, &mu, &cov))).into_iter().skip(1));
+            let p = between(&w[0], &w[1], k as f64 / 40.0, &mu, &cov);
+            let (from, to) = (path[path.len() - 1], at(p.vol, p.ret));
+            path.extend(line_cells(from, to).into_iter().skip(1));
         }
     }
-    let mut dots: HashMap<(usize, usize), u8> = HashMap::new();
-    for (x, y) in path {
-        // 두 점 두께로 그려 점선이 아니라 실선으로 보이게
-        for y in [y, y + 1] {
-            *dots.entry((x / 2, y / 4)).or_default() |= DOT[y % 4][x % 2];
-        }
-    }
-    for ((x, y), bits) in dots {
-        grid[y][x] = (char::from_u32(0x2800 + bits as u32).unwrap_or(' '), GREEN);
+    for ((x, y), links) in solid_links(&path) {
+        grid[y][x] = (line_char(links), GREEN);
     }
     // 조합 표시를 먼저 놓고, 종목 기호는 겹치면 옆 칸으로 비킨다
     let mut taken: Vec<(usize, usize)> = Vec::new();
@@ -489,8 +472,6 @@ mod tests {
             assert!(s.contains(want), "{want}\n{s}");
         }
         assert!(!s.contains('\x1b'));
-        // 투자선은 계단 모양 선 문자가 아니라 점자 문자로 그린다
-        assert!(s.chars().filter(|c| ('\u{2801}'..='\u{28ff}').contains(c)).count() > 5 && !s.contains('╭'), "{s}");
         assert!(s.lines().take(20).all(|l| l.chars().count() <= 80), "{s}");
         assert!(render(&codes, &names, &noise(3, 60), 3.6, 80, None, true).contains(GREEN));
         // 샤프 색은 수익률이 아니라 샤프의 부호를 따른다: 하루 평균 +0.01%(연 +2.5%)도 rf보다 낮으면 파랑
