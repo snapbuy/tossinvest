@@ -19,7 +19,7 @@ use toss_ticker::watchlist::Market;
 use toss_ticker::{is_kr, normalize_code, TokenCache};
 
 use crate::covcorl::{as_days, clip, common_returns, drop_short, Returns, Stock, FETCH_CONCURRENCY};
-use crate::{marketcap, watch};
+use crate::{frontier, marketcap, watch};
 
 const DEFAULT_DAYS: usize = 250;
 const MIN_DAYS: usize = 60;
@@ -45,9 +45,11 @@ pub const USAGE: &str = "\
 
   표:
     계수      다른 종목이 그대로일 때, 이 종목이 1% 오른 날 대상 종목이 평균 몇 % 움직였는지
+    ±오차     계수의 표준오차. 종목을 고르는 과정의 불확실성은 빠져 있어 실제 오차는 이보다 큽니다
     영향력    종목마다 다른 변동성을 맞춘 계수 (계수 × 이 종목의 σ ÷ 대상 종목의 σ). 큰 순서로 보여 줍니다
     상관계수  corl과 같은 값 (다른 종목의 영향을 빼지 않은 단순 관계)
-    설명력    앞 75% 기간으로 계산한 식으로 나머지 최근 25%의 등락을 맞혀 본 R². 1이면 완벽, 0 이하면 쓸모없음
+    설명력    앞 75% 기간만으로 종목 고르기부터 다시 한 식으로 나머지 최근 25%의 등락을 맞혀 본 R².
+              1이면 완벽, 0 이하면 쓸모없음. 위의 계수는 전체 기간으로 계산하므로 고른 종목이 다를 수 있습니다
 
   같은 날의 움직임을 설명하는 값이며 다음 날 등락을 예측하지 않습니다. 원인을 뜻하지도 않습니다.
   비슷한 종목이 여럿이면 그중 하나만 남을 수 있고, 기간을 바꾸면 고른 종목이 달라질 수 있습니다.
@@ -139,6 +141,13 @@ const FOLDS: usize = 5;
 /// 벌점 후보 수와 가장 큰 벌점 대비 가장 작은 벌점의 비율
 const ALPHAS: usize = 100;
 const ALPHA_MIN: f64 = 1e-3;
+/// 벌점 하나에 쓰는 좌표 하강 반복 한도와, 다 풀렸다고 보는 계수 변화 (변동성을 맞춘 계수, %p)
+const SWEEPS: usize = 20_000;
+const TOL: f64 = 1e-6;
+/// 고른 종목끼리 이보다 비슷하게 움직이면(상관계수) 계수가 불안정하다고 알린다
+const ALIKE: f64 = 0.8;
+/// 다른 고른 종목들로 거의 설명되는 종목의 기준 (분산팽창계수 VIF)
+const MAX_VIF: f64 = 5.0;
 
 fn mean(v: &[f64]) -> f64 {
     v.iter().sum::<f64>() / v.len() as f64
@@ -194,20 +203,28 @@ impl Moments {
         self.xy.iter().fold(0.0, |m, v| m.max(v.abs()))
     }
 
-    /// 벌점(큰 순서)마다 ½·평균제곱오차 + α·Σ|b| 를 최소로 하는 식을 좌표 하강법으로 구한다
-    fn path(&self, alphas: &[f64]) -> Vec<Model> {
+    /// 벌점(큰 순서)마다 ½·평균제곱오차 + α·Σ|b| 를 최소로 하는 식을 좌표 하강법으로 구한다.
+    /// 반복 한도 안에 다 풀지 못한 벌점의 수를 함께 돌려준다
+    ///
+    /// 거의 똑같이 움직이는 후보(같은 지수를 따르는 ETF 등)가 있으면 수천 번 되풀이해야 하므로, 계수가 0이 아닌 후보만
+    /// 먼저 풀고 나머지는 다 풀린 뒤에 한 번씩 확인한다.
+    fn path(&self, alphas: &[f64]) -> (Vec<Model>, usize) {
         let p = self.xy.len();
         let mut b = vec![0.0; p];
         // 기울기 Xᵀ(y − Xb)/n. 계수가 바뀔 때마다 함께 고친다
         let mut g = self.xy.clone();
         let mut out = Vec::with_capacity(alphas.len());
+        let mut unsolved = 0;
         for &alpha in alphas {
-            for _ in 0..5000 {
+            let mut active_only = false;
+            let mut solved = false;
+            for _ in 0..SWEEPS {
                 let mut moved = 0.0_f64;
                 for j in 0..p {
                     let q = self.gram[j][j];
-                    if q <= 1e-12 {
-                        continue; // 이 기간에 가격이 변하지 않은 종목
+                    // 이 기간에 가격이 변하지 않은 종목은 뺀다
+                    if q <= 1e-12 || (active_only && b[j] == 0.0) {
+                        continue;
                     }
                     let z = g[j] + q * b[j];
                     let new = z.signum() * (z.abs() - alpha).max(0.0) / q;
@@ -218,18 +235,37 @@ impl Moments {
                         moved = moved.max(step.abs());
                     }
                 }
-                if moved < 1e-7 {
-                    break;
+                if moved < TOL {
+                    if !active_only {
+                        solved = true;
+                        break;
+                    }
+                    active_only = false;
+                } else {
+                    active_only = true;
                 }
             }
+            unsolved += usize::from(!solved);
             out.push(Model { a: self.my - dot(&b, &self.mx), b: b.clone() });
         }
-        out
+        (out, unsolved)
     }
 }
 
+/// 후보를 고르고 다시 계산한 결과
+#[derive(Clone, Debug)]
+struct Fit {
+    model: Model,
+    /// 계수의 표준오차 (고르지 않은 후보는 0)
+    se: Vec<f64>,
+    /// 분산팽창계수: 다른 고른 종목들과 겹쳐서 계수의 분산이 몇 배로 커졌는지
+    vif: Vec<f64>,
+    /// 반복 한도 안에 풀지 못한 벌점 수
+    unsolved: usize,
+}
+
 /// 교차검증한 라쏘로 후보를 고르고(1-SE 규칙) 고른 후보만으로 최소제곱 회귀한 식. 계수는 원래 수익률 단위
-fn fit(xs: &[Vec<f64>], y: &[f64]) -> Model {
+fn fit(xs: &[Vec<f64>], y: &[f64]) -> Fit {
     let n = y.len();
     // 변동성이 큰 종목이 유리하지 않게 모두 표준편차 1로 맞춰 벌점을 준다
     let sds: Vec<f64> = xs.iter().map(|x| std(x)).map(|s| if s > 1e-9 { s } else { 1.0 }).collect();
@@ -238,15 +274,22 @@ fn fit(xs: &[Vec<f64>], y: &[f64]) -> Model {
     let full = Moments::new(&xs, y, &all);
     let max = full.alpha_max();
     if max <= 0.0 {
-        return Model { a: mean(y), b: vec![0.0; xs.len()] };
+        let zero = vec![0.0; xs.len()];
+        return Fit { model: Model { a: mean(y), b: zero.clone() }, se: zero.clone(), vif: zero, unsolved: 0 };
     }
     let alphas: Vec<f64> = (0..ALPHAS).map(|k| max * ALPHA_MIN.powf(k as f64 / (ALPHAS - 1) as f64)).collect();
     let mut err = vec![[0.0; FOLDS]; ALPHAS];
+    let mut unsolved = 0;
     for k in 0..FOLDS {
-        // 날짜 순서대로 이어진 토막을 하나씩 빼고 나머지로 계산한 식을 뺀 토막에서 채점
+        // 날짜 순서대로 이어진 토막을 하나씩 빼고 앞뒤 나머지로 계산한 식을 뺀 토막에서 채점.
+        // 과거로만 계산하는 전진 검증도 국내·미국 상위 30종목으로 견줘 봤는데(2022-06~2026-12, 다음 60거래일로 채점)
+        // 설명력이 국내 0.464 → 0.455, 미국 0.352 → 0.347로 나아지지 않았다. 계산에 쓰는 날이 줄어드는 손해가 더 크다.
+        // 화면의 설명력은 여기서 쓰지 않은 최근 기간으로 따로 채점하므로(check) 미래 정보가 섞이지 않는다.
         let (from, to) = (k * n / FOLDS, (k + 1) * n / FOLDS);
         let rows: Vec<usize> = (0..from).chain(to..n).collect();
-        for (e, m) in err.iter_mut().zip(Moments::new(&xs, y, &rows).path(&alphas)) {
+        let (models, bad) = Moments::new(&xs, y, &rows).path(&alphas);
+        unsolved += bad;
+        for (e, m) in err.iter_mut().zip(models) {
             e[k] = (from..to).map(|t| (y[t] - m.predict(&xs, t)).powi(2)).sum::<f64>() / (to - from) as f64;
         }
     }
@@ -254,7 +297,8 @@ fn fit(xs: &[Vec<f64>], y: &[f64]) -> Model {
     let low = (0..ALPHAS).min_by(|&i, &j| avg[i].total_cmp(&avg[j])).unwrap_or(0);
     // 표준오차 = 표본 표준편차 ÷ √토막 수 = std ÷ √(토막 수 − 1)
     let se = |v: &[f64]| std(v) / (FOLDS as f64 - 1.0).sqrt();
-    let models = full.path(&alphas[..=low]);
+    let (models, bad) = full.path(&alphas[..=low]);
+    unsolved += bad;
     // 조건에 맞는 가장 큰 벌점에서 남는 후보
     let keep_at = |ok: &dyn Fn(usize) -> bool| -> Vec<usize> {
         let k = (0..low).find(|&k| ok(k)).unwrap_or(low);
@@ -268,12 +312,41 @@ fn fit(xs: &[Vec<f64>], y: &[f64]) -> Model {
             mean(&diff) <= se(&diff)
         });
     }
-    let chosen: Vec<Vec<f64>> = keep.iter().map(|&i| xs[i].clone()).collect();
-    let ols = Moments::new(&chosen, y, &all).path(&[0.0]).pop().expect("벌점이 하나");
-    let mut m = Model { a: ols.a, b: vec![0.0; xs.len()] };
-    keep.iter().zip(&ols.b).for_each(|(&i, b)| m.b[i] = *b);
-    m.b.iter_mut().zip(&sds).for_each(|(b, s)| *b /= s);
-    m
+    let ols = least_squares(&full, &mut keep);
+    let mut out = Fit {
+        model: Model { a: full.my, b: vec![0.0; xs.len()] },
+        se: vec![0.0; xs.len()],
+        vif: vec![0.0; xs.len()],
+        unsolved,
+    };
+    for (&i, (b, _)) in keep.iter().zip(&ols) {
+        out.model.a -= b * full.mx[i];
+        out.model.b[i] = *b;
+    }
+    let rss: f64 = (0..n).map(|t| (y[t] - out.model.predict(&xs, t)).powi(2)).sum();
+    let var = rss / n.saturating_sub(keep.len() + 1).max(1) as f64;
+    for (&i, (_, inv)) in keep.iter().zip(&ols) {
+        out.se[i] = (var * inv / n as f64).sqrt() / sds[i];
+        out.vif[i] = inv * full.gram[i][i];
+        out.model.b[i] /= sds[i];
+    }
+    out
+}
+
+/// `keep` 후보만으로 최소제곱 회귀: 후보마다 (계수, (XᵀX/n)⁻¹의 대각선). 똑같이 움직이는 후보가 있어 풀 수 없으면
+/// 풀릴 때까지 뒤쪽 후보를 `keep`에서 뺀다
+fn least_squares(m: &Moments, keep: &mut Vec<usize>) -> Vec<(f64, f64)> {
+    loop {
+        let gram: Vec<Vec<f64>> = keep.iter().map(|&i| keep.iter().map(|&j| m.gram[i][j]).collect()).collect();
+        let one = |k: usize| {
+            let rhs = keep.iter().enumerate().map(|(r, &i)| [m.xy[i], if r == k { 1.0 } else { 0.0 }]).collect();
+            frontier::solve(gram.clone(), rhs).map(|x| (x[k][0], x[k][1])).filter(|x| x.1 > 0.0 && x.1 < 1e9)
+        };
+        if let Some(out) = (0..keep.len()).map(one).collect() {
+            return out;
+        }
+        keep.pop();
+    }
 }
 
 /// 앞 75%로 계산한 식을 최근 25%에서 채점한 R²
@@ -283,6 +356,9 @@ struct Check {
     /// 시장 ETF 하나로만 설명했을 때
     market: Option<f64>,
     days: usize,
+    /// 채점한 식이 고른 후보
+    picked: Vec<usize>,
+    unsolved: usize,
 }
 
 fn check(xs: &[Vec<f64>], y: &[f64], market: Option<&[f64]>) -> Option<Check> {
@@ -301,8 +377,9 @@ fn check(xs: &[Vec<f64>], y: &[f64], market: Option<&[f64]>) -> Option<Check> {
         let a = base - slope * mean(&x[..cut]);
         Some(r2(&|t| a + slope * x[t]))
     });
-    let model = fit(&head, &y[..cut]);
-    Some(Check { lasso: r2(&|t| model.predict(xs, t)), market, days: n - cut })
+    let Fit { model, unsolved, .. } = fit(&head, &y[..cut]);
+    let picked = (0..xs.len()).filter(|&i| model.b[i] != 0.0).collect();
+    Some(Check { lasso: r2(&|t| model.predict(xs, t)), market, days: n - cut, picked, unsolved })
 }
 
 fn corr(a: &[f64], b: &[f64]) -> f64 {
@@ -372,6 +449,30 @@ const BAR_W: usize = 20;
 /// 제외된 종목 중 이름을 보여 줄 개수
 const DROPPED: usize = 5;
 
+/// 고른 종목들이 서로 비슷하게 움직여 계수를 나눠 가졌을 때의 경고 (없으면 빈 목록)
+fn alike(picked: &[usize], xs: &[Vec<f64>], vif: &[f64], name: &dyn Fn(usize) -> String) -> Vec<String> {
+    let mut pairs: Vec<(usize, usize, f64)> = Vec::new();
+    for (k, &i) in picked.iter().enumerate() {
+        pairs.extend(picked[k + 1..].iter().map(|&j| (i, j, corr(&xs[i], &xs[j]))).filter(|p| p.2.abs() >= ALIKE));
+    }
+    pairs.sort_by(|a, b| b.2.abs().total_cmp(&a.2.abs()));
+    let mut out: Vec<String> =
+        pairs.iter().take(3).map(|&(i, j, c)| format!("주의: {}·{} 상관계수 {c:+.2}", name(i), name(j))).collect();
+    // 두 종목씩은 비슷하지 않아도 여러 종목을 합치면 거의 같은 경우
+    let paired = |i: usize| pairs.iter().any(|p| p.0 == i || p.1 == i);
+    let mixed: Vec<String> = picked.iter().filter(|&&i| vif[i] >= MAX_VIF && !paired(i)).map(|&i| name(i)).collect();
+    if !mixed.is_empty() {
+        out.push(format!("주의: {}의 움직임은 다른 고른 종목들을 합친 것과 거의 같음", mixed.join(", ")));
+    }
+    if !out.is_empty() {
+        out.push(
+            "  → 비슷한 종목끼리 계수를 나눠 가져 하나하나의 값은 불안정합니다. 각자의 독립적인 영향으로 보지 마세요"
+                .into(),
+        );
+    }
+    out
+}
+
 /// 받은 일봉(맨 앞이 대상 종목) → 화면에 보일 표. `use_etf`가 false면 시장 ETF는 설명력 비교에만 쓴다
 fn report(
     stocks: &[Stock],
@@ -413,7 +514,7 @@ fn report(
     if sy <= 0.0 {
         bail!("{target}의 가격이 이 기간에 변하지 않아 계산할 수 없습니다");
     }
-    let model = fit(&xs, &y);
+    let Fit { model, se: errs, vif, mut unsolved } = fit(&xs, &y);
 
     let col = |c: &'static str| if color { c } else { "" };
     let (b, d, r) = (col(BOLD), col(DIM), col(RST));
@@ -429,22 +530,25 @@ fn report(
     if picked.is_empty() {
         out += "후보 중에 등락을 설명하는 종목을 찾지 못했습니다\n";
     } else {
-        let head: String = ["계수", "영향력", "상관계수"].iter().map(|h| padl(h, NUM_W)).collect();
+        let head: String = ["계수", "±오차", "영향력", "상관계수"].iter().map(|h| padl(h, NUM_W)).collect();
         out += &format!("{b}{}{}{head}{r}\n", padr("종목", NAME_W), padr("코드", CODE_W));
         let max = effect(picked[0]).abs();
         for &i in &picked {
             let (e, c) = (effect(i), corr(&xs[i], &y));
             let bar = "█".repeat(((e.abs() / max * BAR_W as f64).round() as usize).max(1));
             out += &format!(
-                "{}{}{}{}{}  {}{bar}{r}\n",
+                "{}{}{}{}{}{}  {}{bar}{r}\n",
                 padr(&clip(&name(codes[i]), NAME_W - 1), NAME_W),
                 padr(codes[i], CODE_W),
                 signed(format!("{:+.3}", model.b[i]), e),
+                padl(&format!("{:.3}", errs[i]), NUM_W),
                 signed(format!("{e:+.3}"), e),
                 signed(format!("{c:+.3}"), c),
                 sign(e),
             );
         }
+        out += &format!("{d}계수·영향력·오차는 전체 {n}거래일로 계산한 값입니다{r}\n");
+        out += &alike(&picked, &xs, &vif, &|i| name(codes[i])).iter().map(|l| format!("{l}\n")).collect::<String>();
     }
     out.push('\n');
     if let Some(c) = check(&xs, &y, market.as_deref()) {
@@ -452,7 +556,22 @@ fn report(
         if let Some(m) = c.market {
             out += &format!("  {d}{} 하나만 쓰면 {m:.2}{r}", name(etf));
         }
-        out += &format!("  {d}(최근 {}거래일로 채점, 1이 완벽){r}\n", c.days);
+        out += &format!(
+            "  {d}(앞 {}거래일만으로 따로 계산한 식을 최근 {}거래일로 채점, 1이 완벽){r}\n",
+            n - c.days,
+            c.days
+        );
+        let list: Vec<String> = c.picked.iter().map(|&i| name(codes[i])).collect();
+        let same = c.picked.iter().filter(|i| picked.contains(i)).count();
+        out += &match list.is_empty() {
+            true => format!("{d}채점한 식은 아무 종목도 고르지 않았습니다{r}\n"),
+            false => format!(
+                "{d}채점한 식이 고른 종목 {}개 중 {same}개가 위 표와 같음: {}{r}\n",
+                list.len(),
+                list.join(", ")
+            ),
+        };
+        unsolved += c.unsolved;
         if c.lasso <= 0.0 {
             out += &format!("{d}고른 종목들이 최근 등락을 설명하지 못했으니 표를 믿기 어렵습니다{r}\n");
         } else if c.market.is_some_and(|m| m > c.lasso) {
@@ -473,6 +592,11 @@ fn report(
             dropped.iter().take(DROPPED).map(|&i| format!("{} {:+.2}", name(codes[i]), corr(&xs[i], &y))).collect();
         let more = if dropped.len() > DROPPED { " …" } else { "" };
         out += &format!("{d}뺀 종목 {}개 (상관계수 큰 순): {}{more}{r}\n", dropped.len(), list.join(", "));
+    }
+    if unsolved > 0 {
+        out += &format!(
+            "거의 똑같이 움직이는 후보가 있어 벌점 {unsolved}곳의 계산을 끝까지 맞추지 못했습니다. 비슷한 후보(같은 지수의 ETF 등)를 빼고 다시 해 보세요\n"
+        );
     }
     if n < days {
         out += &format!("{d}함께 거래한 날이 {n}거래일뿐이라 요청한 {days}거래일보다 짧습니다{r}\n");
@@ -556,7 +680,8 @@ mod tests {
         let y: Vec<f64> = (0..4).map(|t| 5.0 + 3.0 * xs[0][t] - 0.5 * xs[1][t]).collect();
         let m = Moments::new(&xs, &y, &[0, 1, 2, 3]);
         close(m.alpha_max(), 3.0, 1e-12);
-        let path = m.path(&[3.0, 1.0, 0.2]);
+        let (path, unsolved) = m.path(&[3.0, 1.0, 0.2]);
+        assert_eq!(unsolved, 0);
         assert_eq!(path[0].b, [0.0, 0.0]);
         close(path[1].b[0], 2.0, 1e-9);
         assert_eq!(path[1].b[1], 0.0);
@@ -575,7 +700,7 @@ mod tests {
             let y: Vec<f64> = (0..days).map(|t| xs[0][t] - 0.5 * xs[3][t] + common[t]).collect();
             let m = Moments::new(&xs, &y, &(0..days).collect::<Vec<_>>());
             for alpha in [0.3, 0.05, 0.01].map(|k| k * m.alpha_max()) {
-                let b = m.path(&[alpha]).pop().unwrap().b;
+                let b = m.path(&[alpha]).0.pop().unwrap().b;
                 for j in 0..p {
                     let g = m.xy[j] - dot(&m.gram[j], &b);
                     if b[j] == 0.0 {
@@ -593,19 +718,61 @@ mod tests {
         let z = noise(12, 300);
         let y: Vec<f64> = (0..300).map(|t| 1.2 * z[2][t] - 0.8 * z[7][t] + 0.2 * z[11][t]).collect();
         let xs = &z[..11];
-        let m = fit(xs, &y);
+        let f = fit(xs, &y);
+        let m = &f.model;
+        assert!(f.unsolved == 0 && (f.vif[2] - 1.0).abs() < 0.1, "{f:?}");
         close(m.b[2], 1.2, 0.05);
         close(m.b[7], -0.8, 0.05);
         assert!((0..11).filter(|i| ![2, 7].contains(i)).all(|i| m.b[i].abs() < 0.05), "{:?}", m.b);
         let c = check(xs, &y, Some(&z[0])).unwrap();
         assert!(c.lasso > 0.9 && c.market.unwrap() < 0.1 && c.days == 75, "{c:?}");
+        assert!(c.picked.contains(&2) && c.picked.contains(&7), "{c:?}");
         // 급등락 하루가 섞여 토막 사이 오차가 들쭉날쭉해도 빈손으로 끝나지 않는다
         let mut wild: Vec<f64> = (0..300).map(|t| 0.6 * z[2][t] + z[11][t]).collect();
         wild[150] = 9.0;
-        assert!(fit(xs, &wild).b[2] > 0.3);
+        assert!(fit(xs, &wild).model.b[2] > 0.3);
         // 변하지 않는 후보와 아무 관계 없는 자료에서도 멈추지 않는다
-        assert_eq!(fit(&[vec![0.0; 300]], &y).b, [0.0]);
-        assert!(fit(xs, &z[11]).b.iter().all(|b| b.is_finite()));
+        assert_eq!(fit(&[vec![0.0; 300]], &y).model.b, [0.0]);
+        assert!(fit(xs, &z[11]).model.b.iter().all(|b| b.is_finite()));
+    }
+
+    /// 최소제곱 계수와 표준오차: y = 2x + 잔차(±1), x = ±1이면 표준오차 = √(RSS/(n−2)/n)
+    #[test]
+    fn least_squares_matches_hand_calculation() {
+        let x: Vec<f64> = (0..80).map(|t| if t % 2 == 0 { 1.0 } else { -1.0 }).collect();
+        let y: Vec<f64> = (0..80).map(|t| 2.0 * x[t] + if t % 4 < 2 { 0.5 } else { -0.5 }).collect();
+        let f = fit(&[x], &y);
+        close(f.model.b[0], 2.0, 1e-9);
+        close(f.se[0], (80.0 * 0.25 / 78.0 / 80.0_f64).sqrt(), 1e-9);
+        close(f.vif[0], 1.0, 1e-9);
+    }
+
+    #[test]
+    fn twins_are_solved_and_flagged() {
+        let z = noise(4, 250);
+        // 0과 1은 거의 같은 종목(같은 지수를 따르는 ETF처럼), 2는 0과 완전히 같은 종목
+        let twin: Vec<f64> = (0..250).map(|t| z[0][t] + 0.02 * z[1][t]).collect();
+        let xs = [z[0].clone(), twin, z[0].clone(), z[2].clone()];
+        let y: Vec<f64> = (0..250).map(|t| z[0][t] + 0.5 * z[2][t] + 0.3 * z[3][t]).collect();
+        let f = fit(&xs, &y);
+        assert_eq!(f.unsolved, 0);
+        assert!(f.model.b.iter().chain(&f.se).all(|v| v.is_finite()), "{f:?}");
+        close(f.model.b[..3].iter().sum::<f64>(), 1.0, 0.1);
+        // 완전히 같은 후보는 하나만 남긴다
+        let m = Moments::new(&xs, &y, &(0..250).collect::<Vec<_>>());
+        let mut keep = vec![0, 2];
+        assert_eq!((least_squares(&m, &mut keep).len(), keep), (1, vec![0]));
+        // 둘 다 고르면 계수가 불안정하다고 알린다
+        let mut keep = vec![0, 1, 3];
+        let ls = least_squares(&m, &mut keep);
+        assert!(ls[0].1 * m.gram[0][0] > MAX_VIF && ls[2].1 * m.gram[3][3] < 1.1);
+        let w = alike(&keep, &xs, &[99.0, 99.0, 0.0, 1.0], &|i| format!("종목{i}"));
+        assert!(w.len() == 2 && w[0].contains("종목0·종목1") && w[1].contains("불안정"), "{w:?}");
+        assert!(alike(&[0, 3], &xs, &[1.0; 4], &|i| i.to_string()).is_empty());
+        // 두 종목의 합과 같은 종목: 둘씩의 상관은 0.8보다 낮다
+        let sum: Vec<f64> = (0..250).map(|t| z[1][t] + z[2][t] + 0.05 * z[3][t]).collect();
+        let w = alike(&[0, 1, 2], &[z[1].clone(), z[2].clone(), sum], &[9.0; 3], &|i| i.to_string());
+        assert!(w.len() == 2 && w[0].contains("0, 1, 2"), "{w:?}");
     }
 
     #[test]
@@ -627,9 +794,17 @@ mod tests {
         let s = report(&stocks, false, 250, &names, &[("ZZZ".into(), "없음".into())], false).unwrap();
         let at = |w: &str| s.find(w).unwrap_or_else(|| panic!("{w}\n{s}"));
         assert!(at("삼성전자 005930의 등락") < at("SK하이닉스") && at("SK하이닉스") < at("NVDA"), "{s}");
-        for want in
-            ["(100거래일)", "KODEX 200 하나만", "250거래일보다 짧", "국내·해외", "ZZZ 제외", "NEW 제외: 일봉이 71개"]
-        {
+        for want in [
+            "(100거래일)",
+            "KODEX 200 하나만",
+            "250거래일보다 짧",
+            "전체 100거래일로 계산",
+            "앞 75거래일만으로",
+            "채점한 식이 고른 종목",
+            "국내·해외",
+            "ZZZ 제외",
+            "NEW 제외: 일봉이 71개",
+        ] {
             at(want);
         }
         assert!(!s.contains('\x1b'));
