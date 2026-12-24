@@ -84,7 +84,7 @@ fn sharpe(ret: f64, vol: f64, rf: f64) -> f64 {
 }
 
 /// 연립방정식 a·x = b를 여러 우변에 대해 푼다 (부분 피벗 가우스 소거). 특이행렬이면 None
-fn solve(mut a: Vec<Vec<f64>>, mut b: Vec<[f64; 2]>) -> Option<Vec<[f64; 2]>> {
+pub fn solve(mut a: Vec<Vec<f64>>, mut b: Vec<[f64; 2]>) -> Option<Vec<[f64; 2]>> {
     let n = a.len();
     for k in 0..n {
         let p = (k..n).max_by(|&i, &j| a[i][k].abs().total_cmp(&a[j][k].abs()))?;
