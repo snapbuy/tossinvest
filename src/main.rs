@@ -40,6 +40,8 @@
 //!   (최근 250거래일 일간 수익률의 종목 간 공분산·상관계수 표. 자세한 옵션은 toss-ticker cov --help)
 //! 효율적 투자선: toss-ticker frontier [기간] <종목1> <종목2> [종목...] | [--kr|--us] --top N
 //!   (변동성·수익률 그래프와 최대샤프·최소위험 비중 표. 자세한 옵션은 toss-ticker frontier --help)
+//! 라쏘 회귀: toss-ticker lasso [기간] <종목> [후보...] [--kr|--us] [--top N]
+//!   (그 종목의 하루 등락을 설명하는 종목만 골라 표로. 자세한 옵션은 toss-ticker lasso --help)
 //!
 //! 관심종목: toss-ticker watch [kr|us] [add|rm|list|clear] [종목...] [-s rate] [--once]
 //!   (자세한 옵션은 toss-ticker watch --help)
@@ -52,6 +54,7 @@ mod covcorl;
 mod frontier;
 mod fundamentals;
 mod histo;
+mod lasso;
 mod ma_toss;
 mod marketcap;
 mod prob_toss;
@@ -495,6 +498,19 @@ async fn main() -> Result<()> {
         };
     }
 
+    if args.first().is_some_and(|a| lasso::is_cmd(a)) {
+        let Some(opts) = lasso::parse_args(&args)? else {
+            println!("{}", lasso::USAGE);
+            return Ok(());
+        };
+        let (client_id, client_secret) = load_credentials()?;
+        let auth = TokenCache::new(client_id, client_secret);
+        return tokio::select! {
+            r = lasso::run(opts, auth) => r,
+            _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
+        };
+    }
+
     if let Some(kind) = args.first().and_then(|a| covcorl::Kind::of(a)) {
         let Some(opts) = covcorl::parse_args(&args)? else {
             println!("{}", kind.usage());
@@ -537,7 +553,7 @@ async fn main() -> Result<()> {
     let mut codes: Vec<String> = Vec::new();
     for c in args.iter().flat_map(|a| watch::split_codes(a)) {
         if !watch::valid_code(&c) || c.starts_with('-') {
-            bail!("알 수 없는 종목코드·옵션: {c}\n\n사용법: toss-ticker [종목...]  (chart, histo, prob, rsi, ma, bol, per, eps, sml, alpha, cov, corl, frontier, watch, --rank 는 각 --help 참고)");
+            bail!("알 수 없는 종목코드·옵션: {c}\n\n사용법: toss-ticker [종목...]  (chart, histo, prob, rsi, ma, bol, per, eps, sml, alpha, cov, corl, frontier, lasso, watch, --rank 는 각 --help 참고)");
         }
         if !codes.contains(&c) {
             codes.push(c);

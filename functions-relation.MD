@@ -20,6 +20,7 @@ flowchart TD
         D -->|prob| PR[prob_toss::parse_args → prob_toss::run]
         D -->|sml| SR[sml_toss::parse_args → sml_toss::run]
         D -->|frontier| FR[covcorl::parse_args → covcorl::run → frontier::render]
+        D -->|lasso| LS[lasso::parse_args → lasso::run → lasso::report]
         D -->|bol| BOL[bol_toss::parse_args → bol_toss::run]
         D -->|sd| SDV[sd_toss::parse_args → sd_toss::run]
         D -->|watch| WR[watch::split_market → parse_args]
