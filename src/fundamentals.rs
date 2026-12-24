@@ -127,7 +127,7 @@ pub async fn fetch_many(http: &reqwest::Client, codes: &[String]) -> Vec<(String
 /// PER = 현재가 ÷ EPS. EPS가 0 이하(적자)면 의미가 없어 None
 pub fn per(price: Option<f64>, eps: Option<f64>) -> Option<f64> {
     let (p, e) = (price?, eps?);
-    (e > 0.0).then(|| p / e)
+    (e > 0.0).then_some(p / e)
 }
 
 #[cfg(test)]

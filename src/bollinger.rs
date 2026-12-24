@@ -29,12 +29,12 @@ impl Band {
     /// %B: 가격의 밴드 안 위치 (하단 0, 상단 100). 밴드 폭이 0이면 None
     pub fn percent_b(&self, price: f64) -> Option<f64> {
         let w = self.upper - self.lower;
-        (w > 0.0).then(|| (price - self.lower) / w * 100.0)
+        (w > 0.0).then_some((price - self.lower) / w * 100.0)
     }
 
     /// 밴드폭(%): (상단 - 하단) / 중심
     pub fn width_pct(&self) -> Option<f64> {
-        (self.mid > 0.0).then(|| (self.upper - self.lower) / self.mid * 100.0)
+        (self.mid > 0.0).then_some((self.upper - self.lower) / self.mid * 100.0)
     }
 }
 
