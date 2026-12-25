@@ -1,4 +1,4 @@
-//! `toss-ticker capex <종목...>`: 기업의 설비투자(CAPEX) 추이를 표·막대·요약으로 출력
+//! `toss-ticker cpx <종목...>`: 기업의 설비투자(CAPEX) 추이를 표·막대·요약으로 출력
 //!
 //! 자료는 `cash`와 같은 야후 파이낸스 현금흐름표다 (cashflow.rs에서 받음). 토스 자격증명은 필요 없다.
 //! 설비투자는 나간 돈이라 야후에는 음수로 오지만, 여기서는 쓴 금액을 양수로 보여 준다.
@@ -9,7 +9,7 @@ use crate::cashflow::{self, month, months_apart, Flow, Info, Statement, Unit, BL
 use crate::watch::{left, right};
 
 pub const USAGE: &str = "\
-사용법: toss-ticker capex <종목...>
+사용법: toss-ticker cpx <종목...>
 
   기업의 설비투자(CAPEX) 추이를 종목마다 출력합니다.
     표      연간 최근 4년 + 최근 4분기 합, 그리고 최근 5분기
@@ -26,14 +26,14 @@ pub const USAGE: &str = "\
 
   종목: 국내 6자리 코드(005930) 또는 해외 티커(AAPL). 쉼표나 공백으로 여러 개. ETF는 없음.
 
-  예: toss-ticker capex 005930
-      toss-ticker capex MSFT GOOGL AMZN META";
+  예: toss-ticker cpx 005930
+      toss-ticker cpx MSFT GOOGL AMZN META";
 
 /// 막대 최대 칸 수
 const BAR: usize = 40;
 
 pub fn is_cmd(a: &str) -> bool {
-    a.strip_prefix("--").unwrap_or(a).eq_ignore_ascii_case("capex")
+    a.strip_prefix("--").unwrap_or(a).eq_ignore_ascii_case("cpx")
 }
 
 /// 쓴 금액(양수)
@@ -242,7 +242,7 @@ mod tests {
 
     #[test]
     fn command_and_change() {
-        assert!(is_cmd("capex") && is_cmd("--CAPEX") && !is_cmd("cash"));
+        assert!(is_cmd("cpx") && is_cmd("--CPX") && !is_cmd("cash"));
         let q = rows(&samsung().quarterly, 3);
         assert_eq!((q[0].change, q[1].change), (None, None)); // 빠진 분기 너머로는 비교하지 않음
         assert!((q[2].change.unwrap() + 0.187).abs() < 1e-3);

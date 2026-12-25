@@ -523,7 +523,7 @@ pub async fn run(o: Opts) -> Result<()> {
     show(&o.symbols, |code, info, s, color| render(code, info, s, o.quarter, color)).await
 }
 
-/// 종목마다 자료를 받아 `render` 결과를 입력 순서대로 출력 (`capex`·`np`도 같이 씀)
+/// 종목마다 자료를 받아 `render` 결과를 입력 순서대로 출력 (`cpx`·`np`도 같이 씀)
 pub async fn show(symbols: &[String], render: impl Fn(&str, &Info, &Statement, bool) -> Result<String>) -> Result<()> {
     let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
     let http = &http;

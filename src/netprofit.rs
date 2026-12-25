@@ -1,6 +1,6 @@
 //! `toss-ticker np <종목...>`: 기업의 순이익(net profit) 추이를 표·막대·요약으로 출력
 //!
-//! 자료는 `cash`·`capex`와 같은 야후 파이낸스 재무제표다 (cashflow.rs에서 받음). 토스 자격증명은 필요 없다.
+//! 자료는 `cash`·`cpx`와 같은 야후 파이낸스 재무제표다 (cashflow.rs에서 받음). 토스 자격증명은 필요 없다.
 //! 야후의 NetIncome은 비지배지분을 뺀 지배주주 순이익이라 네이버의 '당기순이익'과는 조금 다르다.
 
 use anyhow::{bail, Result};
