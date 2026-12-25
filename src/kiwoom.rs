@@ -382,7 +382,12 @@ impl TokenManager {
 
     /// REST 주소를 직접 정한다 (테스트용 가짜 서버)
     pub fn with_base(cfg: Config, base: &str) -> Self {
-        let http = reqwest::Client::builder().timeout(Duration::from_secs(15)).build().unwrap_or_default();
+        Self::with_base_timeout(cfg, base, Duration::from_secs(15))
+    }
+
+    /// [`with_base`](Self::with_base)에 요청 시간 제한까지 정한다 (테스트용)
+    pub fn with_base_timeout(cfg: Config, base: &str, timeout: Duration) -> Self {
+        let http = reqwest::Client::builder().timeout(timeout).build().unwrap_or_default();
         Self { cfg, base: base.to_string(), http, cur: Arc::new(Mutex::new(None)) }
     }
 

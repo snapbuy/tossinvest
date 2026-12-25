@@ -14,6 +14,7 @@ use toss_ticker::{
 pub const COND_PATH: &str = "/api/v1/conditional-orders";
 
 pub struct Api {
+    base: String,
     pub http: reqwest::Client,
     pub auth: TokenCache,
     /// 계좌 목록. `/api/v1/accounts` 한도가 초당 1회뿐이라 한 번 받은 것을 실행이 끝날 때까지 다시 쓴다
@@ -22,9 +23,15 @@ pub struct Api {
 
 impl Api {
     pub fn new(client_id: String, client_secret: String) -> Result<Self> {
+        Self::with_base(API_BASE, TokenCache::new(client_id, client_secret), Duration::from_secs(15))
+    }
+
+    /// REST 주소와 시간 제한을 직접 정한다 (테스트용 모의 서버)
+    pub fn with_base(base: &str, auth: TokenCache, timeout: Duration) -> Result<Self> {
         Ok(Self {
-            http: reqwest::Client::builder().timeout(Duration::from_secs(15)).build()?,
-            auth: TokenCache::new(client_id, client_secret),
+            base: base.to_string(),
+            http: reqwest::Client::builder().timeout(timeout).build()?,
+            auth,
             accounts: None,
         })
     }
@@ -40,7 +47,7 @@ impl Api {
         let (mut retried_401, mut waits_429) = (false, 0);
         loop {
             let tok = self.auth.get().await?;
-            let mut req = self.http.request(method.clone(), format!("{API_BASE}{path}")).query(query).bearer_auth(&tok);
+            let mut req = self.http.request(method.clone(), format!("{}{path}", self.base)).query(query).bearer_auth(&tok);
             if let Some(seq) = account {
                 req = req.header("X-Tossinvest-Account", seq.to_string());
             }
