@@ -40,7 +40,7 @@ use tokio::time::{timeout, Instant};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 use crate::auth::unix_now;
-use crate::http::read_body;
+use crate::http::{read_body, ApiError, ErrorKind, Pacer, Provider};
 
 pub const REST_BASE: &str = "https://api.kiwoom.com";
 pub const MOCK_REST_BASE: &str = "https://mockapi.kiwoom.com";
@@ -350,6 +350,20 @@ pub struct Rejected {
     pub msg: String,
 }
 
+impl Rejected {
+    /// 제공자 공통 실패 종류 ([`crate::http::kind`]가 쓴다)
+    pub fn kind(&self) -> ErrorKind {
+        // 초당 한도는 return_code가 5라, 문구 안쪽 번호로 본다: `[1700:허용된 요청 개수를 초과하였습니다]`
+        let limited = ["[1700:", "[1701:", "[1702:"].iter().any(|c| self.msg.contains(c))
+            || (self.msg.contains("허용된") && self.msg.contains("초과"));
+        match self.code {
+            RC_TOKEN_INVALID => ErrorKind::Unauthorized,
+            _ if limited => ErrorKind::RateLimited,
+            _ => ErrorKind::Other,
+        }
+    }
+}
+
 impl std::fmt::Display for Rejected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "키움 {} 실패 ({}): {}", self.api_id, self.code, self.msg)
@@ -363,7 +377,10 @@ pub fn is_wrong_server(msg: &str) -> bool {
     msg.contains("8030")
 }
 
-/// 토큰 관리자. 복제해서 여러 작업이 같이 쓴다 (발급은 한 번에 하나만).
+/// REST 요청 사이 간격 (키움은 초당 호출 수 제한이 있음)
+const REST_GAP: Duration = Duration::from_millis(250);
+
+/// 토큰 관리자. 복제해서 여러 작업이 같이 쓴다 (발급은 한 번에 하나만, 요청 간격도 함께 지킨다).
 ///
 /// [`get`](Self::get)은 만료 [`TOKEN_REFRESH_MARGIN`] 전까지 캐시된 토큰을 주고, 그 뒤엔 새로 받는다.
 #[derive(Clone)]
@@ -372,6 +389,7 @@ pub struct TokenManager {
     base: String,
     http: reqwest::Client,
     cur: Arc<Mutex<Option<Token>>>,
+    pacer: Arc<Pacer>,
 }
 
 impl TokenManager {
@@ -382,12 +400,18 @@ impl TokenManager {
 
     /// REST 주소를 직접 정한다 (테스트용 가짜 서버)
     pub fn with_base(cfg: Config, base: &str) -> Self {
-        Self::with_base_timeout(cfg, base, Duration::from_secs(15))
+        Self::with_base_timeout(cfg, base, crate::http::LONG_TIMEOUT)
     }
 
     pub fn with_base_timeout(cfg: Config, base: &str, timeout: Duration) -> Self {
-        let http = reqwest::Client::builder().timeout(timeout).build().unwrap_or_default();
-        Self { cfg, base: base.to_string(), http, cur: Arc::new(Mutex::new(None)) }
+        let http = crate::http::client(timeout).expect("reqwest 클라이언트 생성");
+        Self {
+            cfg,
+            base: base.to_string(),
+            http,
+            cur: Arc::new(Mutex::new(None)),
+            pacer: Arc::new(Pacer::new(REST_GAP)),
+        }
     }
 
     /// 토큰을 하나 받아 키를 확인하고 시작한다. `KIWOOM_MOCK`을 정하지 않았으면(`detect_server`)
@@ -457,7 +481,8 @@ impl TokenManager {
     }
 
     /// REST TR 한 번 호출 (`api-id` 헤더 + JSON 본문). `return_code`가 0이 아니면 오류.
-    /// 토큰 무효(8005)면 토큰을 버리고 한 번 더 시도한다
+    /// 토큰 무효(8005)면 토큰을 버리고 한 번 더 시도한다. 그 밖의 재시도는 하지 않으므로 주문에도 쓴다
+    /// (조회는 한도 초과 때 다시 시도하는 [`crate::kiwoom_rest::read`]를 쓸 것)
     pub async fn request(&self, api_id: &str, path: &str, body: &Value) -> Result<Value> {
         Ok(self.request_page(api_id, path, body, None).await?.0)
     }
@@ -482,7 +507,10 @@ impl TokenManager {
             if let Some(k) = next {
                 req = req.header("cont-yn", "Y").header("next-key", k);
             }
-            let resp = req.json(body).send().await.with_context(|| format!("키움 {api_id} 요청 실패"))?;
+            self.pacer.wait().await;
+            let sent = req.json(body).send().await;
+            self.pacer.done();
+            let resp = sent.with_context(|| format!("키움 {api_id} 요청 실패"))?;
             let status = resp.status();
             let header =
                 |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::trim).map(String::from);
@@ -499,7 +527,11 @@ impl TokenManager {
             if rc != 0 && !status.is_server_error() {
                 return Err(Rejected { api_id: api_id.into(), code: rc, msg: return_msg(&v).into() }.into());
             }
-            if !status.is_success() || v.is_null() || rc != 0 {
+            if !status.is_success() {
+                let (provider, status, path) = (Provider::Kiwoom, status.as_u16(), api_id.to_string());
+                return Err(ApiError { provider, status, path, body: text, retry_after: None }.into());
+            }
+            if v.is_null() {
                 bail!("키움 {api_id} 실패: {status} {text}");
             }
             return Ok((v, next_key));

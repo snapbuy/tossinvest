@@ -269,7 +269,7 @@ fn layout(o: &Opts) -> Layout {
 }
 
 pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
+    let http = toss_ticker::http::client(toss_ticker::http::READ_TIMEOUT)?;
     let name = fetch_name(&http, &mut auth, &o.symbol).await;
     let tty = std::io::stdout().is_terminal();
     let color = tty && std::env::var_os("NO_COLOR").is_none();

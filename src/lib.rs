@@ -2,7 +2,7 @@
 //!
 //! - [`auth`]: 자격증명·토큰 발급·프로세스 간 토큰 공유
 //! - [`bollinger`]: 볼린저 밴드 상단·중심·하단 계산과 표 (toss-ticker bol)
-//! - [`http`]: REST 호출, 에러 판별, 재시도
+//! - [`http`]: 모든 제공자의 HTTP 공통 계층 (시간 제한, 오류 분류, 조회 재시도, 요청 간격)
 //! - [`ws`]: 웹소켓 구독 선언·에러 프레임 분류
 //! - [`live`]: 실시간 연결 관리 (재연결·PING·무응답 감지, 모든 실시간 화면 공용)
 //! - [`kiwoom`]: 키움증권 REST 토큰 관리·실시간 웹소켓 클라이언트
@@ -45,7 +45,7 @@ pub mod ws;
 pub use auth::{credentials_path, load_credentials, StoredToken, TokenCache, TokenStore, TOKEN_URL};
 pub use http::{
     api_get, api_get_token, api_get_token_with, decode_body, fetch_all, fetch_names, is_not_found, is_unauthorized,
-    read_body, ApiError, GetOpts, API_BASE,
+    read_body, with_token, ApiError, GetOpts, API_BASE,
 };
 pub use symbol::{is_kr, normalize_code, with_commas};
 pub use ws::{declaration, trade_declaration, ws_error_is_auth, ws_error_is_benign, MAX_SUBS_PER_CONN, WS_URL};

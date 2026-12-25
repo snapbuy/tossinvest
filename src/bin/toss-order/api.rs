@@ -9,7 +9,7 @@ use anyhow::{anyhow, bail, Context, Error, Result};
 use reqwest::Method;
 use serde_json::Value;
 use toss_ticker::{
-    http::{retry_after, MAX_429_RETRIES},
+    http::{client, retry_after, LONG_TIMEOUT, MAX_429_RETRIES},
     order_safety::{from_status, from_transport, submit, Action, Intent, Journal, Outcome},
     read_body, TokenCache, API_BASE,
 };
@@ -59,12 +59,12 @@ impl Fail {
 
 impl Api {
     pub fn new(client_id: String, client_secret: String) -> Result<Self> {
-        Self::with_base(API_BASE, TokenCache::new(client_id, client_secret), journal()?, Duration::from_secs(15))
+        Self::with_base(API_BASE, TokenCache::new(client_id, client_secret), journal()?, LONG_TIMEOUT)
     }
 
     /// 주소·기록 위치·시간 제한을 직접 정한다 (테스트용 가짜 서버)
     pub fn with_base(base: &str, auth: TokenCache, journal: Journal, timeout: Duration) -> Result<Self> {
-        let http = reqwest::Client::builder().timeout(timeout).build()?;
+        let http = client(timeout)?;
         Ok(Self { http, auth, base: base.to_string(), journal, accounts: None })
     }
 

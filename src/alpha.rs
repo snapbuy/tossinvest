@@ -3,7 +3,7 @@
 //! `toss-ticker sml`과 같은 계산(같은 기간·rf·시장 ETF·β)으로 알파 = 실현수익률 − SML 기대수익률을 구해
 //! 그래프 없이 알파가 큰 순서로 한 번 출력한다.
 
-use std::{collections::HashMap, io::IsTerminal, time::Duration};
+use std::{collections::HashMap, io::IsTerminal};
 
 use anyhow::Result;
 use toss_ticker::{is_kr, ma::sma, TokenCache};
@@ -97,7 +97,7 @@ fn days_positional(args: &[String]) -> Result<Vec<String>> {
 
 pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
     let symbols = pick_symbols(&o, |m| watch::load_market(m).unwrap_or_default())?;
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(15)).build()?;
+    let http = toss_ticker::http::client(toss_ticker::http::LONG_TIMEOUT)?;
     let tty = std::io::stdout().is_terminal();
     let color = tty && std::env::var_os("NO_COLOR").is_none();
     let specs = specs(&o, &symbols);

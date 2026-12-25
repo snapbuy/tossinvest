@@ -9,7 +9,7 @@
 //! 토막마다의 오차 '차이'로 잰 표준오차로 다시 고른다. 라쏘 계수는 0 쪽으로 줄어 있으므로 고른 종목만으로 일반
 //! 회귀(최소제곱)를 다시 해서 계수를 구한다.
 
-use std::{collections::HashMap, io::IsTerminal, time::Duration};
+use std::{collections::HashMap, io::IsTerminal};
 
 use anyhow::{anyhow, bail, Context, Result};
 use toss_ticker::candles::{fetch_daily_many, Candle};
@@ -401,7 +401,7 @@ fn market_of(code: &str) -> &'static str {
 }
 
 pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
+    let http = toss_ticker::http::client(toss_ticker::http::READ_TIMEOUT)?;
     // 대상, 시장 ETF, 직접 적은 후보, 시가총액 상위 순서
     let etf = market_of(&o.target);
     let use_etf = o.symbols.iter().any(|c| c == etf);
