@@ -15,9 +15,11 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use futures_util::future::join_all;
 use serde_json::Value;
+
+use crate::http::{self, get_public, Provider, Retry};
 
 pub const POLL_SECS: u64 = 10; // 네이버가 권하는 폴링 간격이 선물 7초
 const MIN_INNER: usize = 32; // 상자 안쪽 최소 폭(칸). 값이 길면 넓힘
@@ -386,7 +388,7 @@ fn unix_now() -> i64 {
 }
 
 pub fn client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder().timeout(Duration::from_secs(5)).user_agent("toss-ticker").build()?)
+    http::client(http::QUOTE_TIMEOUT)
 }
 
 /// 유닉스 초 + UTC 오프셋(초) → "2026-12-17T06:05:00-06:00"
@@ -461,18 +463,7 @@ pub fn parse_yahoo(v: &Value, now: i64) -> Option<Quote> {
 
 async fn fetch_yahoo(http: &reqwest::Client, sym: &str) -> Result<Quote> {
     let url = format!("https://query1.finance.yahoo.com/v8/finance/chart/{sym}");
-    // 야후는 낯선 User-Agent에 429를 주곤 해서 브라우저 UA를 씀
-    let resp = http
-        .get(url)
-        .query(&[("range", "1d"), ("interval", "1m")])
-        .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
-        .send()
-        .await?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(anyhow!("야후 HTTP {status}"));
-    }
-    let v: Value = resp.json().await?;
+    let v = get_public(http, Provider::Yahoo, &url, &[("range", "1d"), ("interval", "1m")], Retry::NONE).await?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     parse_yahoo(&v, now).ok_or_else(|| anyhow!("야후 응답 형식이 바뀜"))
 }
@@ -487,24 +478,15 @@ pub async fn fetch(http: &reqwest::Client, it: &Item) -> Result<Quote> {
 }
 
 async fn fetch_naver(http: &reqwest::Client, it: &Item) -> Result<Quote> {
-    let resp = http.get(it.url).send().await?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(anyhow!("네이버 시세 HTTP {status}"));
-    }
-    let v: Value = resp.json().await?;
+    // 실패하면 다른 출처로 대신하거나 POLL_SECS 뒤 다시 받으므로 여기서 재시도하지 않는다
+    let v = get_public(http, Provider::Naver, it.url, &[], Retry::NONE).await?;
     if let Some(q) = parse(&v) {
         return Ok(q);
     }
     let empty = v["datas"].as_array().is_some_and(|a| a.is_empty());
     match it.fallback {
         Some(url) if empty => {
-            let resp = http.get(url).send().await?;
-            let status = resp.status();
-            if !status.is_success() {
-                return Err(anyhow!("네이버 기본 정보 HTTP {status}"));
-            }
-            let v: Value = resp.json().await?;
+            let v = get_public(http, Provider::Naver, url, &[], Retry::NONE).await.context("네이버 기본 정보")?;
             parse_basic(&v).ok_or_else(|| anyhow!("네이버 기본 정보 응답 형식이 바뀜"))
         }
         _ if empty => Err(anyhow!("네이버 시세가 비어 있음 (로그인 전용?)")),
