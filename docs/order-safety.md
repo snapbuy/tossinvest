@@ -1,5 +1,7 @@
 # 실계좌 주문 안전 규칙
 
+[← README](../README.md)
+
 `toss-order`와 `kiwoom-order`는 증권사 API가 달라도 아래 규칙을 똑같이 지킵니다. 규칙은
 [`src/order_safety.rs`](../src/order_safety.rs) 한 곳에 있고, 두 CLI의 주문·취소는 모두 `submit()`을 거칩니다.
 
@@ -33,16 +35,7 @@
 토스는 `clientOrderId`가 같으면 10분 동안 중복 주문을 막아 주지만 키움에는 그런 키가 없습니다. 두 CLI의 동작을
 같게 하려고 토스에서도 자동으로 다시 보내지 않습니다.
 
-## 불명 주문을 푸는 방법
-
-```bash
-toss-order log              # 최근 기록과 접수 여부를 모르는 주문 (kiwoom-order도 같음)
-toss-order list             # 접수됐는지 확인. --closed(체결·종료), --cond(조건주문)
-toss-order resolve 12       # 확인했으면 풀기 (y 입력)
-```
-
-키움은 `kiwoom-order status`에 이미 체결된 주문이 나오지 않으므로, 보유수량이나 키움 앱의 주문내역까지 확인하세요.
-접수된 것을 확인했다면 다시 주문하지 말고 기록만 풀면 됩니다.
+불명 주문을 확인하고 푸는 절차는 [주문 확인과 복구](order-recovery.md)에 있습니다.
 
 ## 주문 기록
 
