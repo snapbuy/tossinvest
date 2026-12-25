@@ -1,0 +1,123 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  # 배포 설정을 고치는 PR에서는 패키징까지만 해 보고 배포는 하지 않는다
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/scripts/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: main에 머지된 커밋인지 확인
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
+            || { echo "::error::태그가 main에 없는 커밋을 가리킵니다"; exit 1; }
+      - name: 버전과 변경 기록 확인
+        run: .github/scripts/release-notes.sh "$GITHUB_REF_NAME"
+
+  ci:
+    if: github.event_name == 'push'
+    needs: verify
+    uses: ./.github/workflows/ci.yml
+
+  package:
+    # PR에서는 verify를 건너뛰므로 실패했을 때만 멈춘다
+    if: ${{ !cancelled() && needs.verify.result != 'failure' }}
+    needs: verify
+    strategy:
+      matrix:
+        include:
+          # 오래된 배포판에서도 돌도록 glibc가 낮은 이미지에서 빌드한다
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-apple-darwin, os: macos-latest }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo build --release --bins --locked --target ${{ matrix.target }}
+      - name: 실행 확인
+        if: matrix.target != 'x86_64-apple-darwin' # Apple Silicon 러너에서 교차 빌드한 것이라 실행하지 않는다
+        run: .github/scripts/smoke.sh target/${{ matrix.target }}/release
+      - name: 압축
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -1)
+          name="tossinvest-v$version-$TARGET"
+          mkdir -p "dist/$name"
+          for bin in toss-ticker toss-order kiwoom-ticker kiwoom-order toss-mcp; do
+            cp "target/$TARGET/release/$bin" "dist/$name/"
+          done
+          cp README.md CHANGELOG.md "dist/$name/"
+          tar -C dist -czf "$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: tossinvest-*.tar.gz
+          if-no-files-found: error
+
+  checksums:
+    if: ${{ !cancelled() && needs.package.result == 'success' }}
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: 체크섬
+        working-directory: dist
+        run: |
+          sha256sum tossinvest-*.tar.gz | tee SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 3
+      - uses: actions/upload-artifact@v7
+        with:
+          name: SHA256SUMS
+          path: dist/SHA256SUMS
+
+  publish:
+    if: github.event_name == 'push'
+    needs: [verify, ci, package, checksums]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: 체크섬 재확인
+        working-directory: dist
+        run: sha256sum -c SHA256SUMS
+      - name: GitHub 릴리스 만들기
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          .github/scripts/release-notes.sh "$GITHUB_REF_NAME" > notes.md
+          prerelease=()
+          if [[ $GITHUB_REF_NAME == *-* ]]; then prerelease=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" dist/tossinvest-*.tar.gz dist/SHA256SUMS \
+            --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md "${prerelease[@]}"
