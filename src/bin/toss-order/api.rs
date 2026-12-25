@@ -11,7 +11,7 @@ use serde_json::Value;
 use toss_ticker::{
     http::{client, retry_after, LONG_TIMEOUT, MAX_429_RETRIES},
     order_safety::{from_status, from_transport, submit, Action, Intent, Journal, Outcome},
-    read_body, TokenCache, API_BASE,
+    read_body, redact, TokenCache, API_BASE,
 };
 
 pub const COND_PATH: &str = "/api/v1/conditional-orders";
@@ -100,7 +100,7 @@ impl Api {
                 waits_429 += 1;
                 continue;
             }
-            let text = read_body(resp).await;
+            let text = redact(&read_body(resp).await, &[&tok]);
             let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
             if !status.is_success() {
                 let code = v["error"]["code"].as_str().unwrap_or("").to_string();
