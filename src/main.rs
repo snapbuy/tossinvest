@@ -42,8 +42,8 @@
 //!   (변동성·수익률 그래프와 최대샤프·최소위험 비중 표. 자세한 옵션은 toss-ticker frontier --help)
 //! 라쏘 회귀: toss-ticker lasso [기간] <종목> [후보...] [--kr|--us] [--top N]
 //!   (그 종목의 하루 등락을 설명하는 종목만 골라 표로. 자세한 옵션은 toss-ticker lasso --help)
-//! 현금흐름: toss-ticker cashflow <종목...> [-q]
-//!   (기업의 영업·투자·재무 현금흐름과 FCF 표·막대·요약. 토스 자격증명 없이 됨. 자세한 옵션은 toss-ticker cashflow --help)
+//! 현금흐름: toss-ticker cash <종목...> [-q]
+//!   (기업의 영업·투자·재무 현금흐름과 FCF 표·막대·요약. 토스 자격증명 없이 됨. 자세한 옵션은 toss-ticker cash --help)
 //!
 //! 관심종목: toss-ticker watch [kr|us] [add|rm|list|clear] [종목...] [-s rate] [--once]
 //!   (자세한 옵션은 toss-ticker watch --help)
@@ -567,7 +567,7 @@ async fn main() -> Result<()> {
     let mut codes: Vec<String> = Vec::new();
     for c in args.iter().flat_map(|a| watch::split_codes(a)) {
         if !watch::valid_code(&c) || c.starts_with('-') {
-            bail!("알 수 없는 종목코드·옵션: {c}\n\n사용법: toss-ticker [종목...]  (chart, histo, prob, rsi, ma, bol, per, eps, cashflow, sml, alpha, cov, corl, frontier, lasso, watch, --rank 는 각 --help 참고)");
+            bail!("알 수 없는 종목코드·옵션: {c}\n\n사용법: toss-ticker [종목...]  (chart, histo, prob, rsi, ma, bol, per, eps, cash, sml, alpha, cov, corl, frontier, lasso, watch, --rank 는 각 --help 참고)");
         }
         if !codes.contains(&c) {
             codes.push(c);

@@ -1,4 +1,4 @@
-//! `toss-ticker cashflow <종목...>` (줄여서 `cf`): 기업의 현금흐름표를 표·막대·요약으로 출력
+//! `toss-ticker cash <종목...>`: 기업의 현금흐름표를 표·막대·요약으로 출력
 //!
 //! 토스 Open API와 네이버 증권에는 현금흐름표가 없어서 야후 파이낸스에서 받는다.
 //!   GET https://query1.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/{심볼}
@@ -18,7 +18,7 @@ use crate::fundamentals::{find_info_str, get_json, us_candidates};
 use crate::watch::{self, left, right};
 
 pub const USAGE: &str = "\
-사용법: toss-ticker cashflow <종목...> [-q]      (cashflow 대신 cf도 됨)
+사용법: toss-ticker cash <종목...> [-q]
 
   기업의 현금흐름표를 종목마다 출력합니다.
     표      연간 최근 4년 + 최근 4분기 합, 그리고 최근 5분기
@@ -36,8 +36,8 @@ pub const USAGE: &str = "\
 
   종목: 국내 6자리 코드(005930) 또는 해외 티커(AAPL). 쉼표나 공백으로 여러 개. ETF는 없음.
 
-  예: toss-ticker cashflow 005930
-      toss-ticker cf NVDA AAPL -q";
+  예: toss-ticker cash 005930
+      toss-ticker cash NVDA AAPL -q";
 
 const CONCURRENCY: usize = 4;
 /// 막대 한쪽(+ 또는 -)의 최대 칸 수
@@ -49,7 +49,7 @@ const DIM: &str = "\x1b[2m";
 const RST: &str = "\x1b[0m";
 
 pub fn is_cmd(a: &str) -> bool {
-    matches!(a.strip_prefix("--").unwrap_or(a).to_ascii_lowercase().as_str(), "cashflow" | "cf")
+    a.strip_prefix("--").unwrap_or(a).eq_ignore_ascii_case("cash")
 }
 
 #[derive(Debug, PartialEq)]
@@ -59,7 +59,7 @@ pub struct Opts {
     pub quarter: bool,
 }
 
-/// args[0]은 "cashflow"/"cf". 도움말이거나 종목이 없으면 Ok(None)
+/// args[0]은 "cash". 도움말이거나 종목이 없으면 Ok(None)
 pub fn parse_args(args: &[String]) -> Result<Option<Opts>> {
     let mut o = Opts { symbols: Vec::new(), quarter: false };
     for a in args.iter().skip(1) {
@@ -561,12 +561,12 @@ mod tests {
 
     #[test]
     fn args_and_symbols() {
-        assert!(is_cmd("cashflow") && is_cmd("cf") && is_cmd("--cashflow") && !is_cmd("cov"));
-        let o = parse_args(&a(&["cf", "005930,nvda", "-q", "NVDA"])).unwrap().unwrap();
+        assert!(is_cmd("cash") && is_cmd("--cash") && !is_cmd("cov"));
+        let o = parse_args(&a(&["cash", "005930,nvda", "-q", "NVDA"])).unwrap().unwrap();
         assert_eq!(o, Opts { symbols: a(&["005930", "NVDA"]), quarter: true });
-        assert!(parse_args(&a(&["cf"])).unwrap().is_none());
-        assert!(parse_args(&a(&["cf", "NVDA", "--help"])).unwrap().is_none());
-        assert!(parse_args(&a(&["cf", "NVDA", "-x"])).is_err());
+        assert!(parse_args(&a(&["cash"])).unwrap().is_none());
+        assert!(parse_args(&a(&["cash", "NVDA", "--help"])).unwrap().is_none());
+        assert!(parse_args(&a(&["cash", "NVDA", "-x"])).is_err());
         assert_eq!(yahoo_symbols("196170", true), ["196170.KQ", "196170.KS"]);
         assert_eq!(yahoo_symbols("005930", false)[0], "005930.KS");
         assert_eq!(yahoo_symbols("BRK.B", false), ["BRK-B"]);
