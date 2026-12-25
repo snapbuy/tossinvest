@@ -22,9 +22,14 @@ pub fn parse_value(s: &str) -> Option<f64> {
     t.parse().ok()
 }
 
-/// 지표 목록([{code, key, value}, ...])에서 code가 같은 항목의 값
+/// 지표 목록([{code, key, value}, ...])에서 code가 같은 항목의 값 문자열
+pub fn find_info_str<'a>(list: &'a Value, code: &str) -> Option<&'a str> {
+    list.as_array()?.iter().find(|x| x["code"].as_str() == Some(code))?["value"].as_str()
+}
+
+/// 위와 같은데 숫자로
 pub fn find_info(list: &Value, code: &str) -> Option<f64> {
-    list.as_array()?.iter().find(|x| x["code"].as_str() == Some(code)).and_then(|x| parse_value(x["value"].as_str()?))
+    parse_value(find_info_str(list, code)?)
 }
 
 /// 응답에서 EPS (국내는 totalInfos, 해외는 stockItemTotalInfos)
