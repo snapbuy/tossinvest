@@ -29,7 +29,7 @@ alias ttw='프로젝트 루트 폴더 기준 ./target/release/toss-ticker watch'
 
 | 바이너리 | 하는 일 |
 |---|---|
-| `toss-ticker` | 터미널 시세 화면: 실시간 시세·호가, `watch`(관심종목), `chart`, `histo`(수익률 분포), `prob`(목표 수익 확률), `sml`(증권시장선), `alpha`(젠센 알파), `cov`·`corl`(종목 간 공분산·상관계수), `frontier`(효율적 투자선), `lasso`(종목의 등락을 설명하는 종목 고르기), `cash`(기업 현금흐름), `--rank`(순위) |
+| `toss-ticker` | 터미널 시세 화면: 실시간 시세·호가, `watch`(관심종목), `chart`, `histo`(수익률 분포), `prob`(목표 수익 확률), `sml`(증권시장선), `alpha`(젠센 알파), `cov`·`corl`(종목 간 공분산·상관계수), `frontier`(효율적 투자선), `lasso`(종목의 등락을 설명하는 종목 고르기), `cash`(기업 현금흐름), `capex`(기업 설비투자), `--rank`(순위) |
 | `toss-order` | 주문 CLI: 매수·매도, 익절 조건주문, 미체결 조회·취소, 이동평균 교차·볼린저 하단 매수 전략과 백테스트 |
 | `kiwoom-ticker` | 키움 실시간 호가·수익 확률·σ 익절 목표·이동평균·`sml`(증권시장선) |
 | `kiwoom-order` | 키움 **실계좌** 조회·주문 CLI: `status`, `balance`, 매수·매도, `sdma`(시장가 매수 + σ 익절), 취소 |
@@ -82,6 +82,7 @@ toss-ticker sd 005930 NVDA             # 250일 표준편차(σ)와 비용 뺀 �
 toss-ticker per 005930 NVDA            # 현재가·EPS·PER·추정PER 한 줄씩 (EPS 네이버 증권 기준, PER = 현재가 ÷ EPS)
 toss-ticker eps 005930 NVDA            # 현재가·EPS·추정EPS 한 줄씩 (추정치는 국내 종목만)
 toss-ticker cash 005930                # 기업 현금흐름: 영업·투자·재무·FCF 연간·분기 표와 막대, 유형·FCF 수익률 요약 (-q 막대를 분기로, 야후 파이낸스 기준, 토스 키 없이 됨)
+toss-ticker capex 005930               # 기업 설비투자 추이: 연간·분기 금액과 증감, 매출·영업현금·감가상각 대비 비율, 막대 (야후 파이낸스 기준, 토스 키 없이 됨)
 toss-ticker sml 005930 AAPL            # 증권시장선(베타 vs 수익률)
 toss-ticker alpha                      # 젠센 알파 표, 알파 큰 순 (sml과 같은 계산, alpha kr|us, alpha 100 NVDA = 100거래일)
 toss-ticker cov 005930, 000660         # 종목 간 일간 수익률 공분산 표 (단위 %², 대각선은 분산, 기본 250거래일)
