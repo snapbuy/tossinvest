@@ -1,7 +1,9 @@
 //! 일반 주문: 본문 만들기·검증, 확인 화면, 전송, 미체결/종료 주문 조회, 취소
 
 use anyhow::{anyhow, bail, Result};
+use reqwest::Method;
 use serde_json::{json, Value};
+use toss_ticker::order_safety::{warnings, Action, Intent, PreCheck};
 use toss_ticker::{is_kr, normalize_code};
 
 use crate::{
@@ -89,46 +91,9 @@ pub fn held_quantity(holdings: &Value, symbol: &str) -> Option<String> {
         .and_then(|i| i["quantity"].as_str().map(String::from))
 }
 
-/// 확인 화면 경고: 가격 오입력(현재가 대비 ±10% 초과), 매수가능 금액 초과, 보유수량 초과 매도
-pub fn order_warnings(
-    side: &str,
-    limit: Option<f64>,
-    last: Option<f64>,
-    est: Option<f64>,
-    cash: Option<f64>,
-    qty: Option<f64>,
-    held: f64,
-) -> Vec<String> {
-    const MAX_GAP: f64 = 0.10;
-    let mut w = Vec::new();
-    if let (Some(p), Some(l)) = (limit, last.filter(|l| *l > 0.0)) {
-        let gap = p / l - 1.0;
-        if gap.abs() > MAX_GAP {
-            let pct = gap * 100.0;
-            w.push(match (side, gap > 0.0) {
-                ("BUY", true) => format!("지정가가 현재가보다 {pct:+.1}% 높습니다. 현재가 근처에서 바로 체결됩니다 (가격 오입력 아닌지 확인)"),
-                ("SELL", false) => format!("지정가가 현재가보다 {pct:+.1}% 낮습니다. 현재가 근처에서 바로 체결됩니다 (가격 오입력 아닌지 확인)"),
-                _ => format!("지정가가 현재가와 {pct:+.1}% 차이납니다. 체결되지 않을 수 있습니다 (가격 오입력 아닌지 확인)"),
-            });
-        }
-    }
-    if side == "BUY" {
-        if let (Some(e), Some(c)) = (est, cash) {
-            if e > c {
-                w.push("예상금액이 매수가능 금액보다 큽니다".to_string());
-            }
-        }
-    } else if let Some(q) = qty {
-        if q > held {
-            w.push(format!("보유수량({held})보다 많이 팔려고 합니다"));
-        }
-    }
-    w
-}
-
 /// --amount all 주문 본문에 실제 금액(매수: 매수가능 달러, 센트 단위 내림) 또는
 /// 수량(매도: 보유수량 전부)을 채운다. 확인 화면용 설명을 반환.
-pub fn fill_all(side: &str, body: &mut Value, cash: Option<&str>, held: &str) -> Result<String> {
+pub fn fill_all(side: &str, body: &mut Value, cash: Option<&str>, held: Option<&str>) -> Result<String> {
     if side == "BUY" {
         let cash = cash
             .map(|c| c.replace(',', ""))
@@ -149,6 +114,7 @@ pub fn fill_all(side: &str, body: &mut Value, cash: Option<&str>, held: &str) ->
         body["orderAmount"] = json!(amount);
         Ok(format!("${amount}어치"))
     } else {
+        let held = held.ok_or_else(|| anyhow!("보유수량을 조회하지 못해 --amount all을 쓸 수 없습니다"))?;
         let qty = decimal(&held.replace(',', ""), "보유수량")
             .map_err(|_| anyhow!("보유수량이 없어 매도할 수 없습니다 (보유 {held})"))?;
         body["quantity"] = json!(qty);
@@ -166,6 +132,10 @@ pub async fn place(api: &mut Api, side: &str, a: &Args, mut body: Value, mut sum
     let currency = if is_kr(&symbol) { "KRW" } else { "USD" };
 
     let account = api.account(a.account).await?;
+    let action = if side == "BUY" { Action::Buy } else { Action::Sell };
+    if !a.dry_run {
+        api.journal.check(Some(account), &symbol, &[action])?;
+    }
 
     // 확인 화면용 참고 정보 (실패해도 주문 흐름은 계속)
     let name = api
@@ -188,11 +158,11 @@ pub async fn place(api: &mut Api, side: &str, a: &Args, mut body: Value, mut sum
         .get("/api/v1/holdings", &[("symbol", &symbol)], Some(account))
         .await
         .ok()
-        .and_then(|v| held_quantity(&v, &symbol))
-        .unwrap_or_else(|| "0".into());
+        // 조회 실패(None)를 '보유 0'으로 보여 주지 않는다
+        .map(|v| held_quantity(&v, &symbol).unwrap_or_else(|| "0".into()));
 
     if a.amount.as_deref().is_some_and(is_all) {
-        let what = fill_all(side, &mut body, cash.as_deref(), &held)?;
+        let what = fill_all(side, &mut body, cash.as_deref(), held.as_deref())?;
         summary = format!("{summary} ({what})");
     }
 
@@ -217,19 +187,19 @@ pub async fn place(api: &mut Api, side: &str, a: &Args, mut body: Value, mut sum
         );
     }
     println!("  매수가능  {} {currency}", cash.as_deref().unwrap_or("-"));
-    println!("  보유수량  {held}");
+    println!("  보유수량  {}", held.as_deref().unwrap_or("-"));
     println!("  계좌      accountSeq {account}");
     let num = |s: Option<&str>| s.and_then(|v| v.replace(',', "").parse::<f64>().ok());
-    let warnings = order_warnings(
-        side,
-        num(a.price.as_deref()),
-        num(last.as_deref()),
+    let check = PreCheck {
+        action,
+        limit: num(a.price.as_deref()),
+        last: num(last.as_deref()),
         est,
-        num(cash.as_deref()),
-        num(body["quantity"].as_str()),
-        num(Some(&held)).unwrap_or(0.0),
-    );
-    for w in &warnings {
+        cash: num(cash.as_deref()),
+        qty: num(body["quantity"].as_str()),
+        sellable: num(held.as_deref()),
+    };
+    for w in warnings(&check) {
         println!("  \x1b[33m주의: {w}\x1b[0m");
     }
     println!("{color}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\x1b[0m");
@@ -242,10 +212,11 @@ pub async fn place(api: &mut Api, side: &str, a: &Args, mut body: Value, mut sum
         return Ok(());
     }
 
-    let r = api.post("/api/v1/orders", account, &body).await?;
+    let intent = Intent { action, symbol, account: Some(account), summary, body };
+    let id = api.order(Method::POST, "/api/v1/orders", &intent).await?;
     println!("\n주문 접수됨");
-    println!("  orderId        {}", r["orderId"].as_str().unwrap_or("-"));
-    println!("  clientOrderId  {}", r["clientOrderId"].as_str().unwrap_or("-"));
+    println!("  orderId        {id}");
+    println!("  clientOrderId  {}", intent.body["clientOrderId"].as_str().unwrap_or("-"));
     println!("체결 여부는 `toss-order list` (미체결) / `toss-order list --closed` 로 확인하세요.");
     Ok(())
 }
@@ -308,9 +279,21 @@ pub async fn cancel(api: &mut Api, a: &Args) -> Result<()> {
         println!("그대로 두었습니다.");
         return Ok(());
     }
-    let r = api.post(&format!("{path}/cancel"), account, &json!({})).await?;
-    println!("취소 요청 접수됨 (새 orderId {})", r["orderId"].as_str().unwrap_or("-"));
+    let new = send_cancel(api, account, &o, id).await?;
+    println!("취소 요청 접수됨 (새 orderId {})", if new.is_empty() { "-" } else { &new });
     Ok(())
+}
+
+/// 취소 요청 한 번. `o`는 조회한 주문
+pub async fn send_cancel(api: &mut Api, account: i64, o: &Value, id: &str) -> Result<String> {
+    let intent = Intent {
+        action: Action::Cancel,
+        symbol: normalize_code(o["symbol"].as_str().unwrap_or_default()),
+        account: Some(account),
+        summary: format!("주문 {id}"),
+        body: json!({}),
+    };
+    api.order(Method::POST, &format!("/api/v1/orders/{id}/cancel"), &intent).await
 }
 
 #[cfg(test)]
@@ -403,7 +386,7 @@ mod tests {
 
     fn fill(side: &str, cash: Option<&str>, held: &str) -> Result<(Value, String)> {
         let (mut b, _) = build(side, "aapl --amount all").unwrap();
-        let what = fill_all(side, &mut b, cash, held)?;
+        let what = fill_all(side, &mut b, cash, Some(held))?;
         Ok((b, what))
     }
 
@@ -456,30 +439,5 @@ mod tests {
             held_quantity(&json!({"items": [{"symbol": "aapl", "quantity": "1"}]}), "AAPL").as_deref(),
             Some("1")
         );
-    }
-
-    #[test]
-    fn warnings_for_far_limit_price() {
-        let w = order_warnings("BUY", Some(115.0), Some(100.0), None, None, None, 0.0);
-        assert_eq!(w.len(), 1);
-        assert!(w[0].contains("+15.0%") && w[0].contains("바로 체결"), "{w:?}");
-        let w = order_warnings("SELL", Some(80.0), Some(100.0), None, None, Some(1.0), 5.0);
-        assert!(w[0].contains("-20.0%") && w[0].contains("바로 체결"), "{w:?}");
-        let w = order_warnings("BUY", Some(50.0), Some(100.0), None, None, None, 0.0);
-        assert!(w[0].contains("체결되지 않을 수"), "{w:?}");
-        // 10% 이내, 시장가, 현재가 모름 → 경고 없음
-        assert!(order_warnings("BUY", Some(109.0), Some(100.0), None, None, None, 0.0).is_empty());
-        assert!(order_warnings("BUY", None, Some(100.0), None, None, None, 0.0).is_empty());
-        assert!(order_warnings("BUY", Some(500.0), None, None, None, None, 0.0).is_empty());
-    }
-
-    #[test]
-    fn warnings_for_cash_and_holdings() {
-        let w = order_warnings("BUY", None, None, Some(1_000.0), Some(999.0), Some(1.0), 0.0);
-        assert!(w.iter().any(|x| x.contains("매수가능")), "{w:?}");
-        assert!(order_warnings("BUY", None, None, Some(999.0), Some(999.0), None, 0.0).is_empty());
-        let w = order_warnings("SELL", None, None, None, None, Some(10.0), 3.0);
-        assert!(w.iter().any(|x| x.contains("보유수량(3)")), "{w:?}");
-        assert!(order_warnings("SELL", None, None, None, None, Some(3.0), 3.0).is_empty());
     }
 }

@@ -8,6 +8,7 @@
 //!   toss-order sell <종목> --amount all                          보유수량 전부 시장가 매도 (국내·미국)
 //!   toss-order list [--closed] [종목] [-n N]                      미체결(기본) / 종료된 주문
 //!   toss-order cancel <주문ID>                                    주문 취소
+//!   toss-order log [-n N] / resolve <기록번호>                     주문 기록 보기 / 확인한 불명 주문 풀기
 //!   toss-order status [종목] [--once] [--interval 30]             주문 상태 실시간 모니터(웹소켓 personal:order) + 계좌 잔고·보유종목,
 //!                                                                 화면에서 미체결 번호 입력 → y로 취소
 //!
@@ -36,8 +37,9 @@
 //! 안전장치:
 //!   - 주문·취소는 내용을 보여준 뒤 터미널에서 직접 `y`를 입력해야 전송된다.
 //!     표준입력이 터미널이 아니면(파이프, 스크립트, AI 에이전트 등) 거부한다. 확인 생략 옵션은 일부러 두지 않음.
-//!   - clientOrderId(멱등성 키)를 붙인다. 401 재시도는 같은 키로 보낸다. 응답을 못 받은 주문(타임아웃 등)은
-//!     자동으로 다시 보내지 않고, 접수됐을 수 있으니 `list`로 확인하라고 clientOrderId와 함께 안내한다.
+//!   - clientOrderId(멱등성 키)를 붙인다. 401 재시도는 같은 키로 보낸다.
+//!   - 모든 주문·취소는 보내기 전에 기록한다(`log`). 결과가 불명확한 주문(타임아웃, 5xx 등)은 다시 보내지 않고,
+//!     `resolve`로 풀 때까지 같은 종목·방향의 새 주문도 막는다. kiwoom-order와 같은 규칙 (docs/order-safety.md)
 //!   - 지정가가 현재가와 10% 넘게 다르거나 예상금액이 매수가능 금액을 넘으면 확인 화면에 경고를 띄운다.
 //!   - 이 기능은 MCP 서버(toss-mcp)에는 노출하지 않는다.
 //!
@@ -59,12 +61,19 @@ mod sigma;
 mod status;
 mod strategy;
 
+#[cfg(test)]
+#[path = "../../../tests/support/mock_http.rs"]
+mod mock_http;
+#[cfg(test)]
+#[path = "../../../tests/support/order_rules.rs"]
+mod order_rules;
+
 use anyhow::{bail, Result};
-use toss_ticker::{load_credentials, price};
+use toss_ticker::{load_credentials, order_safety::require_terminal, price};
 
 use crate::{
     api::{client_order_id, Api},
-    cli::{expire_date, is_all, parse, today_kst, USAGE},
+    cli::{confirm, expire_date, is_all, parse, today_kst, USAGE},
     cond::{build_oto, cancel_cond, list_cond, place_oto, print_cond_dry_run, resolve_oto, take_profit},
     order::{build_order, cancel, list, place, print_dry_run},
     strategy::{backtest, fee_rate, signal, strategy, strategy_args},
@@ -78,6 +87,12 @@ async fn main() -> Result<()> {
         println!("{USAGE}");
         return Ok(());
     };
+    // 주문 기록 명령은 인증도 네트워크도 필요 없다
+    match cmd.as_str() {
+        "log" => return api::journal()?.print_log(&argv[1..]),
+        "resolve" => return api::journal()?.resolve(&argv[1..], confirm),
+        _ => {}
+    }
     let mut args = parse(&argv[1..])?;
     if !matches!(
         cmd.as_str(),
@@ -147,6 +162,13 @@ async fn main() -> Result<()> {
         }
         _ => None,
     };
+
+    // 확인을 받을 수 없으면 조회도 하기 전에 멈춘다
+    if !args.dry_run
+        && matches!(cmd.as_str(), "buy" | "sell" | "cancel" | "take-profit" | "tp" | "sd" | "sdma" | "strategy")
+    {
+        require_terminal()?;
+    }
 
     let (id, secret) = match load_credentials() {
         Ok(c) => c,

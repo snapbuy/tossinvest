@@ -10,6 +10,8 @@
 //! σ는 주문을 등록하는 순간 한 번 계산해 고정한다 (이후 변동성이 바뀌어도 감시가는 그대로).
 
 use anyhow::{anyhow, bail, Result};
+use reqwest::Method;
+use toss_ticker::order_safety::{Action, Intent};
 use toss_ticker::{is_kr, normalize_code};
 
 use std::time::Duration;
@@ -19,7 +21,7 @@ use serde_json::{json, Value};
 use crate::{
     api::{client_order_id, Api, COND_PATH},
     cli::{confirm, expire_date, is_all, percent, today_kst, Args, USAGE},
-    cond::{build_oto, build_take_profit, place_oto, print_cond_dry_run},
+    cond::{build_oto, build_take_profit, place_oto, print_cond_dry_run, send_cond},
     order::{held_quantity, print_dry_run},
     price::{fmt_price, take_profit_price, tick},
 };
@@ -189,6 +191,10 @@ pub async fn sdma(api: &mut Api, a: &Args) -> Result<()> {
     println!("{}", s.detail(&symbol));
 
     let account = api.account(a.account).await?;
+    if !a.dry_run {
+        // 매수 뒤 익절 매도까지 이어서 내므로 두 방향 모두 확인한다
+        api.journal.check(Some(account), &symbol, &[Action::Buy, Action::Sell])?;
+    }
     let last = api
         .get("/api/v1/prices", &[("symbols", &symbol)], None)
         .await
@@ -205,8 +211,9 @@ pub async fn sdma(api: &mut Api, a: &Args) -> Result<()> {
     let held_before: f64 = api
         .get("/api/v1/holdings", &[("symbol", &symbol)], Some(account))
         .await
-        .ok()
-        .and_then(|v| held_quantity(&v, &symbol))
+        // 체결 뒤 보유수량이 늘었는지로 확인하므로, 지금 수량을 모르면 주문하지 않는다
+        .map_err(|e| e.context("보유수량 조회 실패"))
+        .map(|v| held_quantity(&v, &symbol))?
         .and_then(|q| q.replace(',', "").parse().ok())
         .unwrap_or(0.0);
 
@@ -287,8 +294,9 @@ pub async fn sdma(api: &mut Api, a: &Args) -> Result<()> {
         return Ok(());
     }
 
-    let r = api.post("/api/v1/orders", account, &buy).await?;
-    let order_id = r["orderId"].as_str().unwrap_or_default().to_string();
+    let intent =
+        Intent { action: Action::Buy, symbol: symbol.clone(), account: Some(account), summary: what, body: buy };
+    let order_id = api.order(Method::POST, "/api/v1/orders", &intent).await?;
     println!("\n매수 주문 접수됨  orderId {order_id}");
 
     // 체결 대기: 주문 조회로 끝났는지 보고, 마지막엔 보유수량이 늘었는지로 확인
@@ -334,28 +342,24 @@ pub async fn sdma(api: &mut Api, a: &Args) -> Result<()> {
     let mut failed = None;
     if let Some(q) = &whole {
         let body = build_take_profit(&symbol, q, avg, s.rate(), false, &expire, &client_order_id());
-        match api.post(COND_PATH, account, &body).await {
-            Ok(r) => println!(
-                "익절 조건주문 등록됨: {q}주 {tp} {currency} 지정가 매도, ~{expire}  ({})",
-                r["conditionalOrderId"].as_str().unwrap_or("-")
-            ),
+        match send_cond(api, account, Action::Sell, &body, format!("{tp} {currency} × {q}주")).await {
+            Ok(id) => println!("익절 조건주문 등록됨: {q}주 {tp} {currency} 지정가 매도, ~{expire}  ({id})"),
             Err(e) => {
                 let _ = print_cond_dry_run(&body);
                 failed = Some(e.context(format!(
-                    "매수는 체결됐지만 익절 조건주문 등록에 실패했습니다. 직접 등록하세요: {manual}"
+                    "매수는 체결됐지만 익절 조건주문은 접수를 확인하지 못했습니다. 등록되지 않았으면 직접 등록하세요: {manual}"
                 )));
             }
         }
     }
     if let Some(q) = &frac {
         let body = build_take_profit(&symbol, q, avg, s.rate(), true, &expire, &client_order_id());
-        match api.post(COND_PATH, account, &body).await {
-            Ok(r) => println!(
-                "익절 조건주문 등록됨: 소수점 {q}주 {tp} {currency} 도달 시 시장가 매도, ~{expire}  ({})",
-                r["conditionalOrderId"].as_str().unwrap_or("-")
+        match send_cond(api, account, Action::Sell, &body, format!("{tp} {currency} × {q}주")).await {
+            Ok(id) => println!(
+                "익절 조건주문 등록됨: 소수점 {q}주 {tp} {currency} 도달 시 시장가 매도, ~{expire}  ({id})"
             ),
             Err(e) => println!(
-                "\x1b[33m소수점 {q}주는 조건주문이 거절됐습니다 ({e:#}).\n  {tp} {currency} 이상이 되면 정규장(종료 1시간 전까지)에 직접 파세요: toss-order sell {symbol} {q}\x1b[0m"
+                "\x1b[33m소수점 {q}주는 조건주문이 등록되지 않았거나 확인되지 않았습니다 ({e:#}).\n  등록되지 않았으면 {tp} {currency} 이상이 되면 정규장(종료 1시간 전까지)에 직접 파세요: toss-order sell {symbol} {q}\x1b[0m"
             ),
         }
     }
