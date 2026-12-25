@@ -507,3 +507,210 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool, sel: Opti
     }
     (graph, out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::testdata::{pt, sml_with};
+    use super::*;
+
+    #[test]
+    fn renders_line_points_and_table() {
+        let s = Sml {
+            title: "증권시장선 · 국내".into(),
+            market: "KODEX 200 069500".into(),
+            rf: 0.036,
+            rm: 0.12,
+            rm_given: false,
+            period: ("2025-12-10".into(), "2026-12-10".into()),
+            days: 250,
+            points: vec![
+                Point {
+                    code: "005930".into(),
+                    name: "삼성전자".into(),
+                    beta: 1.2,
+                    r2: 0.6,
+                    ret: 0.30,
+                    mret: 0.12,
+                    days: 250,
+                    short: false,
+                    periodic: false,
+                    trail: vec![],
+                    price: 55300.0,
+                    chg: Some(0.0123),
+                },
+                Point {
+                    code: "035420".into(),
+                    name: "NAVER".into(),
+                    beta: 0.8,
+                    r2: 0.4,
+                    ret: -0.05,
+                    mret: 0.12,
+                    days: 250,
+                    short: false,
+                    periodic: false,
+                    trail: vec![],
+                    price: 0.0,
+                    chg: None,
+                },
+            ],
+            skipped: vec![("123456".into(), "겹치는 거래일 부족".into())],
+        };
+        let out = render(&s, 80, 14, false);
+        assert!(out.contains("SML: E(R) = 3.60% + β × (12.00% − 3.60%)"));
+        assert!(out.contains('M') && out.contains('◆') && out.contains("─ SML"));
+        assert!(out.contains('1') && out.contains('2'));
+        // 삼성: 기대 3.6 + 1.2×8.4 = 13.68% → 알파 +16.3%
+        assert!(out.contains("+13.7%") && out.contains("+16.3%"));
+        // NAVER: 기대 10.32% → 알파 −15.3%
+        assert!(out.contains("-15.3%"));
+        // 현재가·등락률은 SML기대와 알파 사이
+        let row = out.lines().find(|l| l.contains("005930")).unwrap();
+        let (e, pr, ch, al) = (
+            row.find("+13.7%").unwrap(),
+            row.find("55,300").unwrap(),
+            row.find("+1.23%").unwrap(),
+            row.find("+16.3%").unwrap(),
+        );
+        assert!(e < pr && pr < ch && ch < al);
+        let head = out.lines().find(|l| l.contains("SML기대")).unwrap();
+        assert!(head.find("SML기대") < head.find("현재가") && head.find("등락률") < head.find("알파"));
+        // 제목과 값의 오른쪽 끝이 맞음 (숫자 열)
+        let end = |l: &str, k: &str| disp_w(&l[..l.find(k).unwrap() + k.len()]);
+        for (h, v) in [
+            ("β", "1.20"),
+            ("R²", "0.60"),
+            ("실현(연)", "+30.0%"),
+            ("SML기대", "+13.7%"),
+            ("현재가", "55,300"),
+            ("등락률", "+1.23%"),
+            ("알파", "+16.3%"),
+        ] {
+            assert_eq!(end(head, h), end(row, v), "{h} 열 어긋남\n{head}\n{row}");
+        }
+        // 종목·종목코드는 따로 열 (제목과 값의 왼쪽 끝이 맞음)
+        let start = |l: &str, k: &str| disp_w(&l[..l.find(k).unwrap()]);
+        assert_eq!(start(head, "종목"), start(row, "삼성전자"));
+        assert_eq!(start(head, "종목코드"), start(row, "005930"));
+        assert!(start(head, "종목") < start(head, "종목코드"));
+        assert!(!out.contains("(005930)") && !out.contains("(035420)"));
+        assert!(out.contains("제외: 겹치는 거래일 부족"));
+        assert!(!out.contains('\x1b'));
+        assert_eq!(marker(0), '1');
+        assert_eq!(marker(9), 'A');
+    }
+
+    #[test]
+    fn short_listing_uses_period_alpha_not_annualized() {
+        // 16거래일 +30%, 같은 기간 시장 +2% (연율화했다면 +6,000%대)
+        let ant = pt("ANT", 1.4, 0.30, 0.02, 16);
+        let s = sml_with(vec![pt("NVDA", 1.9, 0.55, 0.14, 250), ant.clone()]);
+        let rf_p = 1.043f64.powf(16.0 / 252.0) - 1.0;
+        let exp = rf_p + 1.4 * (0.02 - rf_p);
+        assert!((s.expected_for(&ant) - exp).abs() < 1e-12);
+        assert!((s.alpha(&ant) - (0.30 - exp)).abs() < 1e-12); // ≈ +27.3%
+                                                               // 전체 기간 종목은 기존 연율 SML 그대로
+        let nv = &s.points[0];
+        assert!((s.alpha(nv) - (0.55 - s.expected(1.9))).abs() < 1e-12);
+        assert!((s.plot_y(nv) - 0.55).abs() < 1e-12);
+
+        let out = render(&s, 80, 14, false);
+        assert!(out.contains("+30.0%") && out.contains("+27.3%"));
+        assert!(!out.contains("6000") && !out.contains("6,0"));
+        assert!(!out.contains("16거래일") && !out.contains("기간(연율화 안 함)"));
+        let row = out.lines().find(|l| l.contains("+30.0%")).unwrap();
+        assert!(!row.trim_end().ends_with('*'), "{row}");
+        assert!(!out.contains("시장보다 짧은 기간"));
+        assert!(!out.contains("연율화하지 않고"));
+    }
+
+    #[test]
+    fn alpha_over_100_hidden_from_graph_but_kept_in_table_without_note() {
+        // 알파 +100% 넘는 종목은 그래프에 점을 그리지 않고 축 범위에서도 빠진다
+        let s = sml_with(vec![pt("NVDA", 1.9, 0.55, 0.14, 250), pt("MOON", 1.2, 5.0, 0.14, 250)]);
+        assert!(s.alpha(&s.points[1]) > 1.0);
+        let (graph, table) = render_parts(&s, 80, 16, false, None);
+        let plot: String = graph
+            .lines()
+            .filter(|l| l.contains('┤'))
+            .map(|l| l.split('┤').nth(1).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(plot.contains('1') && !plot.contains('2'), "{plot}");
+        assert!(!graph.contains("500%") && !graph.contains("400%"), "{graph}");
+        let row = table.lines().find(|l| l.contains("MOON")).unwrap();
+        assert!(row.contains("+500.0%") && !row.contains("숨김") && !row.contains("밖"), "{row}");
+    }
+
+    #[test]
+    fn draws_dim_trail_with_arrow_into_point() {
+        let mut p = pt("NVDA", 1.9, 0.55, 0.14, 250);
+        p.trail = vec![(1.0, -0.10), (1.3, 0.0), (1.6, 0.15)];
+        let s = sml_with(vec![p]);
+        let out = render(&s, 80, 16, false);
+        assert!(out.contains('∘') && out.contains('⋅'));
+        assert!(out.contains('↗'), "{out}");
+        assert!(out.contains("궤적 (과거 위치 → 지금)"));
+        // 궤적이 없으면 범례도 없음
+        let out = render(&sml_with(vec![pt("NVDA", 1.9, 0.55, 0.14, 250)]), 80, 16, false);
+        assert!(!out.contains('∘') && !out.contains("궤적"));
+    }
+
+    #[test]
+    fn security_market_line_is_unbroken_red() {
+        // 점·궤적이 없는 열에는 모두 빨간 실선이 한 칸 이상 있다
+        let s = sml_with(vec![pt("NVDA", 1.9, 0.55, 0.14, 250)]);
+        let (graph, _) = render_parts(&s, 80, 16, true, None);
+        // 머리의 식은 빨간 볼드, 뒤의 설명은 흐리게
+        assert!(graph.contains("\x1b[1;31mSML: E(R) = 4.30% + β × (14.00% − 4.30%)\x1b[0m   \x1b[2mrf"), "{graph}");
+        let mut cols = std::collections::BTreeSet::new();
+        for row in graph.lines().filter_map(|l| l.split_once('┤').map(|x| x.1)) {
+            let (mut x, mut red) = (0, false);
+            let mut it = row.strip_prefix("\x1b[0m").unwrap().chars();
+            while let Some(ch) = it.next() {
+                if ch == '\x1b' {
+                    let code: String = it.by_ref().take_while(|c| *c != 'm').collect();
+                    red = code == "[0;31";
+                    continue;
+                }
+                if red {
+                    assert!("─│╭╮╰╯".contains(ch), "{graph}");
+                    cols.insert(x);
+                }
+                x += 1;
+            }
+        }
+        // 폭 전체에서 ◆(rf)와 M(시장) 두 칸만 빠진다
+        let (first, last) = (*cols.first().unwrap(), *cols.last().unwrap());
+        assert!(first <= 1 && last - first >= 70, "{graph}");
+        assert!((first..=last).filter(|x| !cols.contains(x)).count() <= 1, "{graph}");
+    }
+
+    #[test]
+    fn selected_stock_has_ring_and_bold_yellow_trail() {
+        let mut a = pt("NVDA", 1.9, 0.55, 0.14, 250);
+        a.trail = vec![(1.0, -0.10), (1.3, 0.0), (1.6, 0.15)];
+        let mut b = pt("AAPL", 0.8, 0.05, 0.14, 250);
+        b.trail = vec![(0.5, 0.05), (0.6, 0.0)];
+        let s = sml_with(vec![a, b]);
+        let (graph, table) = render_parts(&s, 80, 16, true, Some(0));
+        // 기호는 원문자가 아닌 원래 글자(굵게), 둘레에 둥근 테두리
+        assert!(graph.contains("\x1b[1;31m1") || graph.contains("\x1b[1;34m1"), "{graph}");
+        assert!(!graph.contains('①') && graph.contains('2'));
+        let (plain, _) = render_parts(&s, 80, 16, false, Some(0));
+        let rows: Vec<&str> = plain.lines().collect();
+        let r = rows.iter().position(|l| l.contains('╭')).unwrap() + 1;
+        assert!(rows[r - 1].contains("╭───╮"), "{plain}");
+        assert!(rows[r].contains('1') && rows[r].matches('│').count() >= 2, "{plain}");
+        assert!(rows[r + 1].contains("╭─╯──╯"), "{plain}"); // 궤적이 들어오는 모서리는 궤적이 보임
+        let lines = graph.split("β (베타)").next().unwrap(); // 범례 제외
+        assert!(lines.contains("\x1b[1;33m╯") && lines.contains("\x1b[1;33m↗"), "선택한 궤적은 굵은 노란 실선");
+        assert!(!lines.contains("\x1b[1;33m∘") && !lines.contains("\x1b[1;33m⋅"));
+        assert!(lines.contains("\x1b[2m∘") && lines.contains("\x1b[2m⋅"), "다른 종목 궤적은 흐린 점선 그대로");
+        assert!(table
+            .lines()
+            .any(|l| l.contains("NVDA") && (l.starts_with("\x1b[1;31m1") || l.starts_with("\x1b[1;34m1"))));
+        // 선택 없으면 원·굵은 노랑 없음
+        let (graph, _) = render_parts(&s, 80, 16, true, None);
+        assert!(!graph.contains("\x1b[1;33m"));
+    }
+}
