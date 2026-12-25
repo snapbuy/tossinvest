@@ -101,11 +101,12 @@ pub struct Flow {
     pub buyback: Option<f64>,
     pub revenue: Option<f64>,
     pub depreciation: Option<f64>,
+    pub operating_income: Option<f64>,
 }
 
 type Slot = fn(&mut Flow) -> &mut Option<f64>;
 
-const FIELDS: [(&str, Slot); 10] = [
+const FIELDS: [(&str, Slot); 11] = [
     ("OperatingCashFlow", |f| &mut f.operating),
     ("InvestingCashFlow", |f| &mut f.investing),
     ("FinancingCashFlow", |f| &mut f.financing),
@@ -117,10 +118,11 @@ const FIELDS: [(&str, Slot); 10] = [
     // TotalRevenue는 이 주소에서 값이 오지 않는다
     ("OperatingRevenue", |f| &mut f.revenue),
     ("ReconciledDepreciation", |f| &mut f.depreciation),
+    ("OperatingIncome", |f| &mut f.operating_income),
 ];
 
 impl Flow {
-    /// 현금흐름 항목이 하나라도 있는지 (순이익·매출만 있는 기간은 표에 넣지 않음)
+    /// 현금흐름 항목이 하나라도 있는지 (순이익만 있는 기간은 현금흐름 표에 넣지 않음)
     fn has_cash(&self) -> bool {
         self.operating.or(self.investing).or(self.financing).or(self.free).is_some()
     }
@@ -143,7 +145,7 @@ impl Statement {
     }
 }
 
-/// 야후 fundamentals-timeseries 응답 → Statement. 현금흐름 자료가 없으면(ETF·없는 종목) None
+/// 야후 fundamentals-timeseries 응답 → Statement. 재무제표 자료가 없으면(ETF·없는 종목) None
 pub fn parse_statement(v: &Value) -> Option<Statement> {
     let mut by_period: [BTreeMap<String, Flow>; 3] = Default::default();
     let mut currency = String::new();
@@ -168,7 +170,8 @@ pub fn parse_statement(v: &Value) -> Option<Statement> {
             *slot(by_period[i].entry(date.to_string()).or_default()) = Some(raw);
         }
     }
-    let [annual, quarterly, trailing] = by_period.map(|m| m.into_iter().filter(|(_, f)| f.has_cash()).collect());
+    let [annual, quarterly, trailing] =
+        by_period.map(|m| m.into_iter().filter(|(_, f)| f.has_cash() || f.net_income.is_some()).collect());
     let annual: Vec<(String, Flow)> = annual;
     let quarterly: Vec<(String, Flow)> = quarterly;
     // 예전 기준일의 합이 섞여 오기도 해서 가장 최근 것만 쓴다
@@ -290,7 +293,7 @@ async fn fetch_statement(http: &reqwest::Client, code: &str, kosdaq: bool) -> Re
             return Ok(s);
         }
     }
-    Err(anyhow!("야후에 현금흐름표가 없음 (ETF이거나 없는 종목코드)"))
+    Err(anyhow!("야후에 재무제표가 없음 (ETF이거나 없는 종목코드)"))
 }
 
 // ───────────────────────── 표시 ─────────────────────────
@@ -357,6 +360,15 @@ fn paint(s: &str, v: Option<f64>, color: bool) -> String {
         Some(x) if color && x < 0.0 => format!("{BLUE}{s}{RST}"),
         _ => s.to_string(),
     }
+}
+
+/// 두 기간 끝 날짜 사이의 개월 수 ("2026-06-30", "2026-09-30" → 3)
+pub fn months_apart(from: &str, to: &str) -> Option<i32> {
+    let months = |date: &str| {
+        let mut it = date.split('-').map(|x| x.parse::<i32>().ok());
+        Some(it.next()?? * 12 + it.next()??)
+    };
+    Some(months(to)? - months(from)?)
 }
 
 pub fn month(date: &str) -> &str {
@@ -460,14 +472,19 @@ fn summary(period: &str, f: &Flow, info: &Info, currency: &str, u: &Unit) -> Vec
     out
 }
 
-pub fn render(code: &str, info: &Info, s: &Statement, quarter: bool, color: bool) -> String {
+pub fn render(code: &str, info: &Info, s: &Statement, quarter: bool, color: bool) -> Result<String> {
     let (bold, dim, rst) = if color { (BOLD, DIM, RST) } else { ("", "", "") };
-    let mut years: Vec<_> = s.annual.iter().map(|(d, f)| (month(d).to_string(), f.clone())).collect();
-    let ttm = s.newer_trailing();
+    let mut years: Vec<_> =
+        s.annual.iter().filter(|(_, f)| f.has_cash()).map(|(d, f)| (month(d).to_string(), f.clone())).collect();
+    let ttm = s.newer_trailing().filter(|(_, f)| f.has_cash());
     if let Some((_, f)) = ttm {
         years.push(("최근4분기".into(), f.clone()));
     }
-    let quarters: Vec<_> = s.quarterly.iter().map(|(d, f)| (month(d).to_string(), f.clone())).collect();
+    let quarters: Vec<_> =
+        s.quarterly.iter().filter(|(_, f)| f.has_cash()).map(|(d, f)| (month(d).to_string(), f.clone())).collect();
+    if years.is_empty() && quarters.is_empty() {
+        bail!("야후에 현금흐름 항목이 없음");
+    }
 
     let max = years
         .iter()
@@ -499,14 +516,14 @@ pub fn render(code: &str, info: &Info, s: &Statement, quarter: bool, color: bool
         }
     }
     out += &format!("{dim}FCF = 영업 − 설비투자. 자료: 야후 파이낸스, 시가총액은 네이버 증권{rst}\n");
-    out
+    Ok(out)
 }
 
 pub async fn run(o: Opts) -> Result<()> {
-    show(&o.symbols, |code, info, s, color| Ok(render(code, info, s, o.quarter, color))).await
+    show(&o.symbols, |code, info, s, color| render(code, info, s, o.quarter, color)).await
 }
 
-/// 종목마다 자료를 받아 `render` 결과를 입력 순서대로 출력 (`capex`도 같이 씀)
+/// 종목마다 자료를 받아 `render` 결과를 입력 순서대로 출력 (`cpx`·`np`도 같이 씀)
 pub async fn show(symbols: &[String], render: impl Fn(&str, &Info, &Statement, bool) -> Result<String>) -> Result<()> {
     let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
     let http = &http;
@@ -628,7 +645,7 @@ mod tests {
     fn renders_tables_bars_summary() {
         let s = parse_statement(&samsung()).unwrap();
         let info = Info { name: "삼성전자".into(), cap: Some((1075.13e12, "KRW".into())), ..Default::default() };
-        let t = render("005930", &info, &s, false, false);
+        let t = render("005930", &info, &s, false, false).unwrap();
         assert!(!t.contains('\x1b'));
         assert!(t.contains("단위: 조원, 최근4분기 = 2026-09까지 1년"), "{t}");
         assert!(t.contains("272.7") && t.contains("-190.5"), "{t}");
@@ -638,7 +655,7 @@ mod tests {
         // 가장 큰 값이 막대를 꽉 채우고, 음수는 0 왼쪽
         assert!(t.contains(&format!("│{} 272.7", "█".repeat(BAR))), "{t}");
         assert!(t.contains("█│-190.5"), "{t}");
-        let q = render("005930", &info, &s, true, true);
+        let q = render("005930", &info, &s, true, true).unwrap();
         assert!(q.contains(RED) && q.contains(BLUE), "{q}");
         assert!(q.contains(&format!("{RED}{}{RST} 98.6", "█".repeat(BAR))), "{q}");
     }

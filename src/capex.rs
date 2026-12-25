@@ -1,15 +1,15 @@
-//! `toss-ticker capex <종목...>`: 기업의 설비투자(CAPEX) 추이를 표·막대·요약으로 출력
+//! `toss-ticker cpx <종목...>`: 기업의 설비투자(CAPEX) 추이를 표·막대·요약으로 출력
 //!
 //! 자료는 `cash`와 같은 야후 파이낸스 현금흐름표다 (cashflow.rs에서 받음). 토스 자격증명은 필요 없다.
 //! 설비투자는 나간 돈이라 야후에는 음수로 오지만, 여기서는 쓴 금액을 양수로 보여 준다.
 
 use anyhow::{bail, Result};
 
-use crate::cashflow::{self, month, Flow, Info, Statement, Unit, BLUE, BOLD, DIM, RED, RST};
+use crate::cashflow::{self, month, months_apart, Flow, Info, Statement, Unit, BLUE, BOLD, DIM, RED, RST};
 use crate::watch::{left, right};
 
 pub const USAGE: &str = "\
-사용법: toss-ticker capex <종목...>
+사용법: toss-ticker cpx <종목...>
 
   기업의 설비투자(CAPEX) 추이를 종목마다 출력합니다.
     표      연간 최근 4년 + 최근 4분기 합, 그리고 최근 5분기
@@ -26,14 +26,14 @@ pub const USAGE: &str = "\
 
   종목: 국내 6자리 코드(005930) 또는 해외 티커(AAPL). 쉼표나 공백으로 여러 개. ETF는 없음.
 
-  예: toss-ticker capex 005930
-      toss-ticker capex MSFT GOOGL AMZN META";
+  예: toss-ticker cpx 005930
+      toss-ticker cpx MSFT GOOGL AMZN META";
 
 /// 막대 최대 칸 수
 const BAR: usize = 40;
 
 pub fn is_cmd(a: &str) -> bool {
-    a.strip_prefix("--").unwrap_or(a).eq_ignore_ascii_case("capex")
+    a.strip_prefix("--").unwrap_or(a).eq_ignore_ascii_case("cpx")
 }
 
 /// 쓴 금액(양수)
@@ -45,12 +45,6 @@ fn spent(f: &Flow) -> Option<f64> {
 fn ratio(a: Option<f64>, b: Option<f64>) -> Option<f64> {
     let (a, b) = (a?, b?);
     (b > 0.0).then_some(a / b)
-}
-
-/// "2026-09-30" → 2026×12+9
-fn months(date: &str) -> Option<i32> {
-    let mut it = date.split('-').map(|x| x.parse::<i32>().ok());
-    Some(it.next()?? * 12 + it.next()??)
 }
 
 struct Row {
@@ -66,7 +60,7 @@ fn rows(list: &[(String, Flow)], gap: i32) -> Vec<Row> {
     let mut prev: Option<&(String, Flow)> = None;
     for cur in list.iter().filter(|(_, f)| f.capex.is_some()) {
         let change = prev
-            .filter(|p| months(&cur.0).zip(months(&p.0)).is_some_and(|(a, b)| a - b == gap))
+            .filter(|p| months_apart(&p.0, &cur.0) == Some(gap))
             .and_then(|p| ratio(spent(&cur.1), spent(&p.1)))
             .map(|r| r - 1.0);
         out.push(Row { label: month(&cur.0).to_string(), flow: cur.1.clone(), change });
@@ -140,11 +134,7 @@ fn summary(s: &Statement, years: &[Row], info: &Info, u: &Unit) -> Vec<String> {
     out.push(line);
     // 계절을 타는 회사가 많아 최근 분기는 1년 전 같은 분기와 비교
     if let Some((d, f)) = s.quarterly.iter().rev().find(|(_, f)| f.capex.is_some()) {
-        let year_ago = s
-            .quarterly
-            .iter()
-            .find(|(p, _)| months(d).zip(months(p)).is_some_and(|(a, b)| a - b == 12))
-            .map(|(_, f)| f);
+        let year_ago = s.quarterly.iter().find(|(p, _)| months_apart(p, d) == Some(12)).map(|(_, f)| f);
         if let (Some(v), Some(r)) = (spent(f), ratio(spent(f), year_ago.and_then(spent))) {
             out.push(format!("최근 분기({}) {}, 1년 전 같은 분기 대비 {}", month(d), u.with_label(v), pct(r - 1.0)));
         }
@@ -252,7 +242,7 @@ mod tests {
 
     #[test]
     fn command_and_change() {
-        assert!(is_cmd("capex") && is_cmd("--CAPEX") && !is_cmd("cash"));
+        assert!(is_cmd("cpx") && is_cmd("--CPX") && !is_cmd("cash"));
         let q = rows(&samsung().quarterly, 3);
         assert_eq!((q[0].change, q[1].change), (None, None)); // 빠진 분기 너머로는 비교하지 않음
         assert!((q[2].change.unwrap() + 0.187).abs() < 1e-3);
