@@ -3,23 +3,23 @@
 //! TR: 국내 `/api/dostk/ordr` `kt10000` 매수 · `kt10001` 매도 · `kt10003` 취소,
 //!     미국 `/api/us/ordr` `ust20000` 매수 · `ust20001` 매도 · `ust20003` 취소.
 //!
-//! 주문은 한 번만 보낸다. 서버가 거절했다고 답한 경우([`Rejected`])만 실패로 단정하고, 그 밖의 오류
-//! (타임아웃, 끊김, 5xx, 알 수 없는 응답)는 접수됐을 수 있다고 안내한다.
+//! 전송은 [`send`] 하나로 모으고 공통 안전 규칙(`toss_ticker::order_safety`)을 따른다. 서버가 거절했다고 답한
+//! 경우([`Rejected`])만 실패로 단정하고, 그 밖의 오류(타임아웃, 끊김, 5xx, 알 수 없는 응답)는 불명으로 기록한다.
 
-use std::io::{IsTerminal, Write};
-
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use toss_ticker::book_box::fmt_qty;
 use toss_ticker::kiwoom::{is_kr_code, split_us, Rejected, TokenManager};
 use toss_ticker::kiwoom_rest::quote;
+use toss_ticker::order_safety::{
+    confirm, from_status, from_transport, submit, warnings, Action, Intent, Journal, Outcome, PreCheck,
+};
+use toss_ticker::ApiError;
 
 use crate::api::{kr_cash, kr_code, kr_holdings, kr_open, money, num, text, us_cash, us_holdings, us_open};
 
 const KR_ORDR: &str = "/api/dostk/ordr";
 const US_ORDR: &str = "/api/us/ordr";
-/// 지정가가 현재가와 이보다 더 차이나면 확인 화면에 경고
-const MAX_GAP: f64 = 0.10;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Side {
@@ -32,6 +32,13 @@ impl Side {
         match self {
             Side::Buy => "매수",
             Side::Sell => "매도",
+        }
+    }
+
+    pub fn action(self) -> Action {
+        match self {
+            Side::Buy => Action::Buy,
+            Side::Sell => Action::Sell,
         }
     }
 
@@ -221,40 +228,38 @@ fn us_cancel_call(o: &Value, exchange: &str) -> Call {
 
 // ───────────────────────── 전송 ─────────────────────────
 
-/// 주문을 한 번 보내고 새 주문번호를 돌려준다. 다시 보내지 않는다
+/// 주문을 기록하고 한 번 보낸 뒤 새 주문번호를 돌려준다. 다시 보내지 않는다
 /// (토큰 무효 8005만 예외: 인증에서 막혀 주문이 처리되지 않은 경우라 [`TokenManager`]가 한 번 더 보냄)
-pub async fn send(t: &TokenManager, call: &Call) -> Result<String> {
+pub async fn send(
+    t: &TokenManager,
+    j: &Journal,
+    action: Action,
+    symbol: &str,
+    summary: String,
+    call: &Call,
+) -> Result<String> {
+    let intent = Intent { action, symbol: symbol.to_string(), account: None, summary, body: call.body.clone() };
+    submit(j, &intent, deliver(t, call)).await
+}
+
+async fn deliver(t: &TokenManager, call: &Call) -> Outcome {
     // 토큰 갱신이 필요하면 먼저. 여기서 실패하면 주문은 나가지 않은 것
-    t.get().await.context("주문을 보내지 않았습니다")?;
-    let unknown = "주문 결과를 확인하지 못했습니다. 접수됐을 수 있으니 다시 보내기 전에 `kiwoom-order status`와 \
-                   키움 앱에서 먼저 확인하세요";
+    if let Err(e) = t.get().await {
+        return Outcome::NotSent(e);
+    }
     match t.request(call.api_id, call.path, &call.body).await {
         Ok(v) => match text(&v, "ord_no") {
-            "" => bail!("{unknown} (응답에 주문번호 없음: {})", text(&v, "return_msg")),
-            no => Ok(no.to_string()),
+            "" => Outcome::Unknown(anyhow!("응답에 주문번호 없음: {}", text(&v, "return_msg"))),
+            no => Outcome::Accepted(no.to_string()),
         },
-        // 1999: 서버의 예기치 못한 오류라 처리 여부를 알 수 없음
-        Err(e) if e.downcast_ref::<Rejected>().is_some_and(|r| !r.msg.contains("1999")) => {
-            Err(e.context("키움이 주문을 거절했습니다"))
-        }
-        Err(e) => Err(e.context(unknown)),
+        Err(e) => match (e.downcast_ref::<Rejected>().map(|r| r.msg.contains("1999")), e.downcast_ref::<ApiError>()) {
+            // 1999: 서버의 예기치 못한 오류라 처리 여부를 알 수 없음
+            (Some(true), _) => Outcome::Unknown(e),
+            (Some(false), _) => Outcome::Rejected(e),
+            (None, Some(a)) => from_status(a.status, "", e),
+            (None, None) => from_transport(e),
+        },
     }
-}
-
-pub fn require_terminal() -> Result<()> {
-    if !std::io::stdin().is_terminal() {
-        bail!("표준입력이 터미널이 아니라 확인을 받을 수 없어 중단합니다. 터미널에서 직접 실행하세요.");
-    }
-    Ok(())
-}
-
-pub fn confirm(prompt: &str) -> Result<bool> {
-    require_terminal()?;
-    print!("\n{prompt} [y/N] ");
-    std::io::stdout().flush()?;
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    Ok(matches!(line.trim().to_lowercase().as_str(), "y" | "yes"))
 }
 
 pub fn print_dry_run(c: &Call) -> Result<()> {
@@ -290,48 +295,15 @@ fn buying_power(v: &Value, us: bool) -> Option<f64> {
     num(&usd["fc_ord_alowa"])
 }
 
-/// 확인 화면 경고. `limit_of_side`는 매수면 주문가능금액, 매도면 매도가능수량 (조회 실패면 None)
-fn warnings(
-    side: Side,
-    qty: u64,
-    limit: Option<f64>,
-    last: Option<f64>,
-    est: Option<f64>,
-    available: Option<f64>,
-) -> Vec<String> {
-    let mut w = Vec::new();
-    match (limit, last) {
-        (Some(p), Some(l)) => {
-            let gap = p / l - 1.0;
-            if gap.abs() > MAX_GAP {
-                let how = if (side == Side::Buy) == (gap > 0.0) {
-                    "바로 체결될 수 있습니다"
-                } else {
-                    "체결되지 않을 수 있습니다"
-                };
-                w.push(format!("지정가가 현재가와 {:+.1}% 차이납니다. {how} (가격 오입력 아닌지 확인)", gap * 100.0));
-            }
-        }
-        (_, None) => w.push("현재가를 받지 못해 가격과 예상금액을 확인할 수 없습니다".into()),
-        _ => {}
-    }
-    match (side, available) {
-        (Side::Buy, None) => w.push("주문가능금액을 조회하지 못했습니다".into()),
-        (Side::Sell, None) => w.push("매도가능수량을 조회하지 못했습니다".into()),
-        (Side::Buy, Some(c)) if est.is_some_and(|e| e > c) => w.push("예상금액이 주문가능금액보다 큽니다".into()),
-        (Side::Sell, Some(h)) if qty as f64 > h => {
-            w.push(format!("매도가능수량({}주)보다 많이 팔려고 합니다", fmt_qty(h)))
-        }
-        _ => {}
-    }
-    w
-}
-
-pub async fn order(t: &TokenManager, r: &Req) -> Result<()> {
+pub async fn order(t: &TokenManager, j: &Journal, r: &Req) -> Result<()> {
     let q = quote(t, &r.symbol).await?;
     let us = q.us.as_ref().map(|(x, s)| (x.as_str(), s.as_str()));
     let usd = us.is_some();
     let symbol = us.map_or(r.symbol.as_str(), |(_, s)| s);
+    let action = r.side.action();
+    if !r.dry_run {
+        j.check(None, symbol, &[action])?;
+    }
 
     let available = match (r.side, usd) {
         (Side::Buy, false) => kr_cash(t).await.map(|v| buying_power(&v, false)),
@@ -364,7 +336,9 @@ pub async fn order(t: &TokenManager, r: &Req) -> Result<()> {
         Side::Buy => println!("  주문가능  {}", money(available, usd)),
         Side::Sell => println!("  매도가능  {}", available.map_or("-".into(), |h| format!("{}주", fmt_qty(h)))),
     }
-    for w in warnings(r.side, qty, limit, q.last, est, available) {
+    let check =
+        PreCheck { action, limit, last: q.last, est, cash: available, qty: Some(qty as f64), sellable: available };
+    for w in warnings(&check) {
         println!("  \x1b[33m주의: {w}{rst}");
     }
 
@@ -376,7 +350,7 @@ pub async fn order(t: &TokenManager, r: &Req) -> Result<()> {
         println!("취소했습니다. 주문을 보내지 않았습니다.");
         return Ok(());
     }
-    let no = send(t, &call).await?;
+    let no = send(t, j, action, symbol, format!("{how} × {qty}주"), &call).await?;
     println!("\n주문 접수됨: 주문번호 {no}");
     println!("미체결·잔고는 `kiwoom-order status`, 취소는 `kiwoom-order cancel {no}`");
     Ok(())
@@ -409,7 +383,7 @@ fn find_open<'a>(v: &'a Value, us: bool, r: &CancelReq) -> Vec<&'a Value> {
         .collect()
 }
 
-pub async fn cancel(t: &TokenManager, r: &CancelReq) -> Result<()> {
+pub async fn cancel(t: &TokenManager, j: &Journal, r: &CancelReq) -> Result<()> {
     // 종목을 적었으면 그 시장만 조회
     let kr_wanted = r.symbol.as_deref().map(is_kr_code);
     let empty = || Ok(Value::Null);
@@ -456,7 +430,8 @@ pub async fn cancel(t: &TokenManager, r: &CancelReq) -> Result<()> {
         println!("그대로 두었습니다.");
         return Ok(());
     }
-    let no = send(t, &call).await?;
+    let summary = format!("주문 {}", text(o, "ord_no"));
+    let no = send(t, j, Action::Cancel, kr_code(text(o, "stk_cd")), summary, &call).await?;
     println!("\n취소 요청 접수됨 (새 주문번호 {no}). `kiwoom-order status`로 확인하세요.");
     Ok(())
 }
@@ -464,9 +439,12 @@ pub async fn cancel(t: &TokenManager, r: &CancelReq) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use toss_ticker::kiwoom::Config;
+
+    use crate::{
+        mock_http::{MockServer, Reply},
+        order_rules::{check_all, Cli, TempDir, TIMEOUT},
+    };
 
     fn v(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()
@@ -530,17 +508,6 @@ mod tests {
     }
 
     #[test]
-    fn warns_on_price_gap_and_limits() {
-        let w = |side, limit, avail| warnings(side, 10, limit, Some(100.0), limit.map(|p| p * 10.0), avail).join("\n");
-        assert_eq!(w(Side::Buy, Some(105.0), Some(5000.0)), "");
-        assert!(w(Side::Buy, Some(150.0), Some(5000.0)).contains("+50.0% 차이납니다. 바로 체결"));
-        assert!(w(Side::Sell, Some(150.0), Some(10.0)).contains("체결되지 않을"));
-        assert!(w(Side::Buy, Some(100.0), Some(999.0)).contains("주문가능금액보다"));
-        assert!(w(Side::Sell, None, Some(9.0)).contains("매도가능수량(9주)보다"));
-        assert!(w(Side::Buy, Some(100.0), None).contains("조회하지 못했습니다"));
-    }
-
-    #[test]
     fn sellable_only_counts_that_symbol_and_cash_shares() {
         let h = json!({"acnt_evlt_remn_indv_tot": [
             {"stk_cd": "A000660", "trde_able_qty": "000000000000099", "crd_tp": "00"},
@@ -568,86 +535,64 @@ mod tests {
         );
     }
 
-    /// 가짜 키움 서버. 토큰은 내주고, 주문 요청에는 `reply`(상태줄, 본문)를 준다. None이면 답 없이 끊는다
-    async fn fake(reply: Option<(&'static str, &'static str)>) -> (TokenManager, Arc<Mutex<Vec<String>>>) {
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", l.local_addr().unwrap());
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let log = seen.clone();
-        tokio::spawn(async move {
-            while let Ok((mut s, _)) = l.accept().await {
-                let mut buf = Vec::new();
-                loop {
-                    let mut b = [0u8; 4096];
-                    let n = s.read(&mut b).await.unwrap_or(0);
-                    buf.extend_from_slice(&b[..n]);
-                    let t = String::from_utf8_lossy(&buf).to_lowercase();
-                    let done = t.split_once("\r\n\r\n").is_some_and(|(h, body)| {
-                        let len = h.lines().find_map(|l| l.strip_prefix("content-length: ")?.trim().parse().ok());
-                        body.len() >= len.unwrap_or(0)
-                    });
-                    if n == 0 || done {
-                        break;
-                    }
-                }
-                let text = String::from_utf8_lossy(&buf).to_string();
-                let (status, body) = if text.starts_with("POST /oauth2/token") {
-                    ("200 OK", r#"{"return_code":0,"token":"tok","expires_dt":"20991231235959"}"#)
-                } else {
-                    log.lock().unwrap().push(text);
-                    match reply {
-                        Some(r) => r,
-                        None => continue,
-                    }
-                };
-                let out = format!(
-                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = s.write_all(out.as_bytes()).await;
-            }
-        });
-        let cfg = Config { app_key: "k".into(), secret_key: "s".into(), mock: false, detect_server: false };
-        (TokenManager::with_base(cfg, &base), seen)
-    }
+    struct Kiwoom;
 
-    async fn send_to(reply: Option<(&'static str, &'static str)>) -> (Result<String>, Vec<String>) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let (t, seen) = fake(reply).await;
-        let r = send(&t, &order_call(&req(Side::Buy, "005930 1 -p 70000"), None, 1)).await;
-        let seen = seen.lock().unwrap().clone();
-        (r, seen)
-    }
+    impl Cli for Kiwoom {
+        const BUY: &'static str = "kt10000";
+        const SELL: &'static str = "kt10001";
+        const CANCEL: &'static str = "kt10003";
 
-    #[tokio::test]
-    async fn accepted_order_returns_number() {
-        let (r, seen) = send_to(Some(("200 OK", r#"{"ord_no":"0000138","return_code":0}"#))).await;
-        assert_eq!(r.unwrap(), "0000138");
-        assert_eq!(seen.len(), 1);
-        let s = seen[0].to_lowercase();
-        assert!(s.starts_with("post /api/dostk/ordr") && s.contains("api-id: kt10000"), "{s}");
-        assert!(s.contains("authorization: bearer tok") && s.contains(r#""ord_uv":"70000""#), "{s}");
-    }
-
-    #[tokio::test]
-    async fn rejection_and_unknown_result_are_told_apart() {
-        let (r, seen) = send_to(Some(("200 OK", r#"{"return_code":20,"return_msg":"증거금 부족"}"#))).await;
-        let e = format!("{:#}", r.unwrap_err());
-        assert!(e.contains("거절했습니다") && e.contains("증거금 부족") && !e.contains("접수됐을 수"), "{e}");
-        assert_eq!(seen.len(), 1);
-
-        // 응답 없이 끊김, 5xx, 주문번호 없는 응답: 접수됐을 수 있고, 다시 보내지 않는다
-        for reply in [
-            None,
-            Some(("502 Bad Gateway", "oops")),
-            Some(("500 Internal Server Error", r#"{"return_code":1,"return_msg":"x"}"#)),
-            Some(("200 OK", r#"{"return_code":1,"return_msg":"[1999:예기치 못한 에러]"}"#)),
-            Some(("200 OK", "{}")),
-        ] {
-            let (r, seen) = send_to(reply).await;
-            let e = format!("{:#}", r.unwrap_err());
-            assert!(e.contains("접수됐을 수") && !e.contains("거절했습니다"), "{reply:?}: {e}");
-            assert_eq!(seen.len(), 1, "{reply:?}: 한 번만 보내야 함");
+        fn prepare(s: &MockServer) {
+            s.on("POST /oauth2/token", [token()]);
         }
+
+        fn accepted() -> (Reply, &'static str) {
+            (Reply::json(200, json!({"ord_no": "0000138", "return_code": 0})), "0000138")
+        }
+
+        fn rejected() -> Reply {
+            Reply::json(200, json!({"return_code": 20, "return_msg": "증거금 부족"}))
+        }
+
+        fn own_unclear() -> Vec<(&'static str, Reply)> {
+            vec![
+                ("return_code가 있는 500", Reply::json(500, json!({"return_code": 1, "return_msg": "x"}))),
+                ("1999", Reply::json(200, json!({"return_code": 1, "return_msg": "[1999:예기치 못한 에러]"}))),
+            ]
+        }
+
+        async fn send(base: &str, j: &Journal, action: Action, symbol: &str, qty: u64) -> Result<String> {
+            let cfg = Config { app_key: "k".into(), secret_key: "s".into(), mock: false, detect_server: false };
+            let t = TokenManager::with_base_timeout(cfg, base, TIMEOUT);
+            let call = match action {
+                Action::Cancel => kr_cancel_call(&json!({"ord_no": "0000138", "stk_cd": symbol, "stex_tp": "1"})),
+                Action::Buy => order_call(&req(Side::Buy, &format!("{symbol} 1")), None, qty),
+                Action::Sell => order_call(&req(Side::Sell, &format!("{symbol} 1")), None, qty),
+            };
+            send(&t, j, action, symbol, "테스트".into(), &call).await
+        }
+    }
+
+    fn token() -> Reply {
+        Reply::json(200, json!({"return_code": 0, "token": "tok", "expires_dt": "20991231235959"}))
+    }
+
+    #[tokio::test]
+    async fn follows_the_shared_order_rules() {
+        check_all::<Kiwoom>().await;
+    }
+
+    #[tokio::test]
+    async fn invalid_token_is_the_only_automatic_resend() {
+        let s = MockServer::start().await;
+        let d = TempDir::new();
+        let j = Journal::at(&d.0, "kiwoom-order", "status");
+        s.on("POST /oauth2/token", [token()]);
+        s.on("kt10000", [Reply::json(200, json!({"return_code": 8005, "return_msg": "Token"})), Kiwoom::accepted().0]);
+        Kiwoom::send(&s.base, &j, Action::Buy, "005930", 1).await.unwrap();
+        let sent = s.requests("kt10000");
+        assert_eq!((sent.len(), sent[0].json()), (2, sent[1].json()));
+        assert_eq!(sent[0].header("authorization"), "Bearer tok");
+        assert_eq!(j.records().unwrap().len(), 1);
     }
 }

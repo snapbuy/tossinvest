@@ -4,7 +4,9 @@
 //! 감시가는 절대 가격만 받으므로 수익률(%)은 여기서 계산해 호가 단위로 올림한다 ([`crate::price`]).
 
 use anyhow::{anyhow, bail, Result};
+use reqwest::Method;
 use serde_json::{json, Value};
+use toss_ticker::order_safety::{warnings, Action, Intent, PreCheck};
 use toss_ticker::{is_kr, normalize_code};
 
 use crate::{
@@ -144,14 +146,33 @@ pub fn print_cond_dry_run(body: &Value) -> Result<()> {
     Ok(())
 }
 
-pub async fn submit_cond(api: &mut Api, account: i64, body: &Value, prompt: &str) -> Result<()> {
+/// 조건주문 등록 한 번. 접수되면 조건주문ID
+pub async fn send_cond(api: &mut Api, account: i64, action: Action, body: &Value, summary: String) -> Result<String> {
+    let intent = Intent {
+        action,
+        symbol: body["symbol"].as_str().unwrap_or_default().to_string(),
+        account: Some(account),
+        summary: format!("조건주문 {summary}"),
+        body: body.clone(),
+    };
+    api.order(Method::POST, COND_PATH, &intent).await
+}
+
+async fn submit_cond(
+    api: &mut Api,
+    account: i64,
+    action: Action,
+    body: &Value,
+    summary: String,
+    prompt: &str,
+) -> Result<()> {
     if !confirm(prompt)? {
         println!("취소했습니다. 조건주문을 보내지 않았습니다.");
         return Ok(());
     }
-    let r = api.post(COND_PATH, account, body).await?;
+    let id = send_cond(api, account, action, body, summary).await?;
     println!("\n조건주문 등록됨");
-    println!("  conditionalOrderId  {}", r["conditionalOrderId"].as_str().unwrap_or("-"));
+    println!("  conditionalOrderId  {id}");
     println!("확인: `toss-order list --cond` / 취소: `toss-order cancel --cond <ID>`");
     Ok(())
 }
@@ -161,6 +182,9 @@ pub async fn place_oto(api: &mut Api, a: &Args, body: Value, summary: String) ->
     let symbol = body["symbol"].as_str().unwrap_or_default().to_string();
     let currency = if is_kr(&symbol) { "KRW" } else { "USD" };
     let account = api.account(a.account).await?;
+    if !a.dry_run {
+        api.journal.check(Some(account), &symbol, &[Action::Buy])?;
+    }
     let last = api
         .get("/api/v1/prices", &[("symbols", &symbol)], None)
         .await
@@ -180,12 +204,26 @@ pub async fn place_oto(api: &mut Api, a: &Args, body: Value, summary: String) ->
     println!("  만료일    {} (이때까지 미체결이면 자동 만료)", body["expireDate"].as_str().unwrap_or("-"));
     println!("  계좌      accountSeq {account}");
     println!("  토스 서버가 감시합니다. 매수가 체결된 뒤부터 매도 조건을 감시합니다.");
+    let num = |s: Option<&str>| s.and_then(|v| v.replace(',', "").parse::<f64>().ok());
+    let limit = num(body["first"]["orderPrice"].as_str());
+    let check = PreCheck {
+        action: Action::Buy,
+        limit,
+        last: num(last.as_deref()),
+        est: limit.zip(num(body["quantity"].as_str())).map(|(p, q)| p * q),
+        cash: num(cash.as_deref()),
+        qty: None,
+        sellable: None,
+    };
+    for w in warnings(&check) {
+        println!("  \x1b[33m주의: {w}\x1b[0m");
+    }
     println!("\x1b[35m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\x1b[0m");
 
     if a.dry_run {
         return print_cond_dry_run(&body);
     }
-    submit_cond(api, account, &body, "\n위 내용으로 조건주문을 등록할까요?").await
+    submit_cond(api, account, Action::Buy, &body, summary, "위 내용으로 조건주문을 등록할까요?").await
 }
 
 /// take-profit <종목> <R%> [수량|all]: 보유분을 평균단가(또는 --base) 대비 R% 위에서 매도
@@ -207,6 +245,9 @@ pub async fn take_profit(api: &mut Api, a: &Args) -> Result<()> {
     let expire = expire_date(a.expire.as_deref(), today_kst())?;
 
     let account = api.account(a.account).await?;
+    if !a.dry_run {
+        api.journal.check(Some(account), &symbol, &[Action::Sell])?;
+    }
     let h = api.get("/api/v1/holdings", &[("symbol", &symbol)], Some(account)).await?;
     let item = h["items"]
         .as_array()
@@ -274,7 +315,8 @@ pub async fn take_profit(api: &mut Api, a: &Args) -> Result<()> {
     if a.dry_run {
         return print_cond_dry_run(&body);
     }
-    submit_cond(api, account, &body, "\n위 내용으로 익절 조건주문을 등록할까요?")
+    let summary = format!("{tp} {currency} × {qty}주");
+    submit_cond(api, account, Action::Sell, &body, summary, "위 내용으로 익절 조건주문을 등록할까요?")
         .await
         .map_err(|e| explain_tp_error(e, &qty))
 }
@@ -351,7 +393,14 @@ pub async fn cancel_cond(api: &mut Api, a: &Args) -> Result<()> {
         println!("그대로 두었습니다.");
         return Ok(());
     }
-    api.call(reqwest::Method::DELETE, &path, &[], Some(account), None).await?;
+    let intent = Intent {
+        action: Action::Cancel,
+        symbol: normalize_code(o["symbol"].as_str().unwrap_or_default()),
+        account: Some(account),
+        summary: format!("조건주문 {id}"),
+        body: json!({}),
+    };
+    api.order(Method::DELETE, &path, &intent).await?;
     println!("조건주문을 취소했습니다.");
     Ok(())
 }

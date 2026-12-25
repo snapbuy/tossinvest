@@ -400,7 +400,11 @@ impl TokenManager {
 
     /// REST 주소를 직접 정한다 (테스트용 가짜 서버)
     pub fn with_base(cfg: Config, base: &str) -> Self {
-        let http = crate::http::client(crate::http::LONG_TIMEOUT).expect("reqwest 클라이언트 생성");
+        Self::with_base_timeout(cfg, base, crate::http::LONG_TIMEOUT)
+    }
+
+    pub fn with_base_timeout(cfg: Config, base: &str, timeout: Duration) -> Self {
+        let http = crate::http::client(timeout).expect("reqwest 클라이언트 생성");
         Self {
             cfg,
             base: base.to_string(),

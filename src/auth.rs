@@ -211,6 +211,7 @@ pub struct TokenCache {
     http: reqwest::Client,
     client_id: String,
     client_secret: String,
+    token_url: String,
     token: Option<(String, Instant)>,
     store: Option<TokenStore>,
     /// 401·auth-revoked로 무효가 확인된 토큰. 파일에 같은 토큰이 있어도 다시 쓰지 않는다
@@ -228,6 +229,7 @@ impl TokenCache {
             http: crate::http::client(crate::http::LONG_TIMEOUT).expect("reqwest 클라이언트 생성"),
             client_id,
             client_secret,
+            token_url: TOKEN_URL.to_string(),
             token: None,
             store,
             revoked: None,
@@ -235,10 +237,17 @@ impl TokenCache {
         }
     }
 
+    /// 토큰 발급 주소를 직접 정한다 (테스트용 모의 서버)
+    pub fn with_token_url(mut self, url: impl Into<String>) -> Self {
+        self.token_url = url.into();
+        self
+    }
+
     /// 같은 자격증명·같은 공유 파일을 쓰는 새 캐시 (웹소켓 허브 등 다른 작업용).
     /// 지금 가진 유효 토큰과 무효 표시도 넘겨, 새 캐시가 파일을 다시 읽거나 무효 토큰을 다시 쓰지 않게 한다
     pub fn fork(&self) -> Self {
         let mut c = Self::with_store(self.client_id.clone(), self.client_secret.clone(), self.store.clone());
+        c.token_url = self.token_url.clone();
         c.token = self.token.clone();
         c.revoked = self.revoked.clone();
         c
@@ -300,7 +309,7 @@ impl TokenCache {
     async fn issue(&mut self, store: Option<&TokenStore>) -> Result<String> {
         let resp = self
             .http
-            .post(TOKEN_URL)
+            .post(&self.token_url)
             .form(&[
                 ("grant_type", "client_credentials"),
                 ("client_id", self.client_id.as_str()),

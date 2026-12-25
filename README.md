@@ -93,6 +93,7 @@ macOS 기준이며 Rust 1.89 이상이 필요합니다(윈도우도 가능합니
 | `toss-order list [--closed] [--cond]` | 주문 목록 (`--closed` 종료, `--cond` 조건주문) |
 | `toss-order cancel <주문ID>` | 취소 (조건주문은 `--cond <조건주문ID>`) |
 | `toss-order status` | 주문·잔고 실시간 화면 |
+| `toss-order log` / `resolve <기록번호>` | 보낸 주문 기록 / 접수 여부를 확인한 주문 풀기 |
 | `toss-order signal`·`backtest`·`strategy` | [매매 전략](docs/toss-order.md#매매-전략-이동평균-교차) 신호, 백테스트, 주문 |
 
 ### kiwoom-ticker
@@ -113,12 +114,14 @@ macOS 기준이며 Rust 1.89 이상이 필요합니다(윈도우도 가능합니
 | `kiwoom-order sell 005930 all` | 매도가능수량 전부 시장가 매도 |
 | `kiwoom-order sdma 005930` | 살 수 있는 만큼 시장가 매수 + σ 익절 (매도는 당일만 유효) |
 | `kiwoom-order cancel <주문번호>` | 미체결 잔량 취소 |
+| `kiwoom-order log` / `resolve <기록번호>` | 보낸 주문 기록 / 접수 여부를 확인한 주문 풀기 |
 
 ### 주문 전에 알아둘 것
 
 - `toss-order`와 `kiwoom-order`는 **실제 주문**을 냅니다. `--dry-run`을 붙이면 보낼 요청만 보여 줍니다.
 - 주문·취소는 확인 화면을 본 뒤 터미널에서 직접 `y`를 입력해야 전송됩니다. 파이프나 스크립트에서는 거부합니다.
-- 응답이 끊긴 주문은 자동으로 다시 보내지 않습니다. [확인 절차](docs/order-recovery.md)를 먼저 따르세요.
+- 결과를 확인하지 못한 주문은 다시 보내지 않고, `resolve`로 풀 때까지 같은 종목·방향의 새 주문도 막습니다. [확인 절차](docs/order-recovery.md)를 먼저 따르세요.
+- 두 주문 프로그램은 같은 [실계좌 주문 안전 규칙](docs/order-safety.md)을 따릅니다.
 
 ### toss-mcp
 
