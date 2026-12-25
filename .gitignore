@@ -2,3 +2,25 @@
 __pycache__/
 node_modules/
 .env
+.env.*
+!.env.example
+
+# 자격증명·토큰·로컬 허브 파일 (보통 ~/.config에 있지만 TOSS_TOKEN_DIR 등을 저장소 안으로 잡아도 안 들어가게).
+# CI의 scripts/check-secret-files.sh가 같은 목록을 검사하므로 함께 고칠 것
+credentials
+access_token
+token_meta.json
+ws_hub.json
+*.lock
+!Cargo.lock
+*.pem
+*.key
+*.p12
+*.pfx
+
+# 캐시·로컬 데이터
+.cache/
+kiwoom-symbols.json
+watchlist
+.venv/
+.claude/settings.local.json

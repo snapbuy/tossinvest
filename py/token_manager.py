@@ -44,10 +44,13 @@ def issue_token():
             result = json.loads(response.read().decode())
 
     except urllib.error.HTTPError as e:
+        # 서버가 요청 값을 그대로 돌려줘도 비밀값이 화면에 나오지 않게 가린다
         detail = e.read().decode(errors="replace")
+        for secret in (client_id, client_secret):
+            detail = detail.replace(secret, "***")
         raise RuntimeError(
             f"토큰 발급 실패 HTTP {e.code}: {detail}"
-        ) from e
+        ) from None
 
     token = result["access_token"]
     expires_in = int(result["expires_in"])
@@ -58,8 +61,11 @@ def issue_token():
 
     def atomic_write(path, content):
         temp = path.with_name(path.name + ".tmp")
-        temp.write_text(content)
-        temp.chmod(0o600)
+        temp.unlink(missing_ok=True)
+        # 처음부터 0600으로 만든다 (쓴 뒤 chmod하면 그 사이 다른 사용자가 읽을 수 있음)
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(content)
         os.replace(temp, path)
 
     atomic_write(TOKEN_FILE, token)
