@@ -111,7 +111,7 @@ pub(crate) async fn connect_url(url: &str, auth: &mut TokenCache) -> Result<Ws> 
             if status == 401 {
                 auth.invalidate();
             }
-            Err(ApiError { status, path: "웹소켓".into(), body: String::new() }.into())
+            Err(ApiError::toss(status, "웹소켓", "").into())
         }
         Err(e) => Err(anyhow!("웹소켓 연결 실패: {e}")),
     }

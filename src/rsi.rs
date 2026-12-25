@@ -3,7 +3,7 @@
 //! 일봉 종가로 Wilder RSI를 계산하고, 오늘 봉 종가 자리에 현재가(GET /api/v1/prices)를 넣는다.
 //! 현재가가 200일 이동평균보다 위면 빨간색, 아래면 파란색 (watch 표와 같은 규칙).
 
-use std::{io::IsTerminal, time::Duration};
+use std::io::IsTerminal;
 
 use anyhow::{bail, Result};
 use serde_json::Value;
@@ -159,7 +159,7 @@ fn num(v: &Value) -> Option<f64> {
 }
 
 pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
+    let http = toss_ticker::http::client(toss_ticker::http::READ_TIMEOUT)?;
     let joined = o.symbols.join(",");
     let price_q = [("symbols", joined.as_str())];
     // 이름·현재가·일봉은 서로 기다리지 않게 동시에 받는다 (토큰을 먼저 받아 두면 갈래마다 다시 발급하지 않음)

@@ -42,7 +42,7 @@ use toss_ticker::kiwoom::{
     is_kr_code, is_no_symbol, num, split_us, ticker_running, try_index_lock, us_item, us_snapshot_found, Config, Event,
     Realtime, TokenManager, US_EXCHANGES,
 };
-use toss_ticker::kiwoom_rest::{completed_daily, daily, daily_named, is_rate_limited, quote, short_err, REST_GAP};
+use toss_ticker::kiwoom_rest::{completed_daily, daily, daily_named, quote, read, short_err};
 use toss_ticker::{ma, prob, sd};
 
 const FRAME_MS: u64 = 250; // 호가가 몰려도 화면은 초당 4번까지만
@@ -405,16 +405,14 @@ async fn fetch_initial(tokens: TokenManager, codes: Vec<String>, tx: mpsc::Unbou
     for arg in codes {
         if is_kr_code(&arg) {
             let body = json!({ "stk_cd": arg });
-            match tokens.request("ka10001", "/api/dostk/stkinfo", &body).await {
+            match read(&tokens, "ka10001", "/api/dostk/stkinfo", &body).await {
                 Ok(v) => drop(tx.send(Rest::Info(arg.clone(), v))),
                 Err(e) => drop(tx.send(Rest::Error(format!("{arg} 기본정보: {e:#}")))),
             }
-            tokio::time::sleep(REST_GAP).await;
-            match tokens.request("ka10004", "/api/dostk/mrkcond", &body).await {
+            match read(&tokens, "ka10004", "/api/dostk/mrkcond", &body).await {
                 Ok(v) => drop(tx.send(Rest::Snapshot(arg.clone(), v))),
                 Err(e) => drop(tx.send(Rest::Error(format!("{arg} 호가: {e:#}")))),
             }
-            tokio::time::sleep(REST_GAP).await;
             continue;
         }
         let Some((fixed, sym)) = split_us(&arg) else { continue };
@@ -424,19 +422,7 @@ async fn fetch_initial(tokens: TokenManager, codes: Vec<String>, tx: mpsc::Unbou
         let mut found = false;
         for x in tries {
             let body = json!({ "stex_tp": x, "stk_cd": sym });
-            let mut r = tokens.request("usa20101", "/api/us/mrkcond", &body).await;
-            // 초당 호출 한도에 걸리면 조금 쉬었다가 다시
-            for wait in [1, 2, 3] {
-                match &r {
-                    Err(e) if is_rate_limited(&format!("{e:#}")) => {
-                        tokio::time::sleep(Duration::from_secs(wait)).await;
-                        r = tokens.request("usa20101", "/api/us/mrkcond", &body).await;
-                    }
-                    _ => break,
-                }
-            }
-            tokio::time::sleep(REST_GAP).await;
-            match r {
+            match read(&tokens, "usa20101", "/api/us/mrkcond", &body).await {
                 Ok(v) if us_snapshot_found(&v) || fixed.is_some() => {
                     let _ = tx.send(Rest::Us(arg.clone(), x.to_string(), v));
                     found = true;
@@ -1104,9 +1090,8 @@ mod tests {
     #[test]
     fn us_errors_and_high_low() {
         let m = "키움 usa20101 실패 (7): 서비스를 처리하는 중에 오류가 발생했습니다[1903:종목 정보가 없습니다]";
-        assert!(is_no_symbol(m) && !is_rate_limited(m));
+        assert!(is_no_symbol(m));
         assert_eq!(short_err(m), "1903:종목 정보가 없습니다");
-        assert!(is_rate_limited("키움 usa20101 실패 (5): [1700:허용된 요청 개수를 초과하였습니다]"));
 
         let mut b = Book::new("NVDA");
         b.apply_info(

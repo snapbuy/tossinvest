@@ -81,9 +81,7 @@ async fn fork_auth(auth: &SharedAuth) -> Result<TokenCache> {
 
 fn http() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder().timeout(Duration::from_secs(10)).build().expect("reqwest 클라이언트 생성")
-    })
+    CLIENT.get_or_init(|| toss_ticker::http::client(toss_ticker::http::READ_TIMEOUT).expect("reqwest 클라이언트 생성"))
 }
 
 /// REST GET → 성공 envelope의 `result`. 401이면 토큰을 버리고 한 번만 재시도.

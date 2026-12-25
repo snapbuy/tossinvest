@@ -1099,9 +1099,7 @@ mod tests {
             window: Window { days: 29, trail: 0, trail_step: 20 },
         };
         let prev = empty(vec![("AAPL".into(), cs(&m, 0)), ("ANT".into(), cs(&m[20..], 20))]);
-        let not_found = || -> anyhow::Error {
-            crate::ApiError { status: 404, path: "/api/v1/candles".into(), body: "{}".into() }.into()
-        };
+        let not_found = || -> anyhow::Error { crate::ApiError::toss(404, "/api/v1/candles", "{}").into() };
         let results = vec![
             ("AAPL".to_string(), Ok(cs(&m, 0))),
             ("ANT".to_string(), Err(not_found())),

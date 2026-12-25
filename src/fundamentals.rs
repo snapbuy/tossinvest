@@ -9,6 +9,7 @@
 use anyhow::{anyhow, Result};
 use futures_util::{stream, StreamExt};
 use serde_json::Value;
+use toss_ticker::http::{get_public, Provider, Retry};
 use toss_ticker::is_kr;
 
 const CONCURRENCY: usize = 8;
@@ -46,13 +47,9 @@ pub fn us_candidates(code: &str) -> Vec<String> {
     vec![base.clone(), format!("{base}.O"), format!("{base}.K")]
 }
 
+/// 네이버 증권 JSON
 pub async fn get_json(http: &reqwest::Client, url: &str) -> Result<Value> {
-    let resp = http.get(url).send().await?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(anyhow!("HTTP {status}"));
-    }
-    Ok(resp.json().await?)
+    get_public(http, Provider::Naver, url, &[], Retry::READ).await
 }
 
 /// 한 종목의 EPS. Ok(None)이면 네이버에 종목은 있으나 EPS가 없음(ETF·적자 표시 없음 등)

@@ -1,23 +1,15 @@
 //! 키움 계좌 조회 TR 호출(연속조회·호출 한도 재시도)과 응답 값 해석
 
-use std::time::Duration;
-
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use toss_ticker::book_box::fmt_num;
 use toss_ticker::kiwoom::{self, Rejected, TokenManager};
+use toss_ticker::kiwoom_rest::read_page;
 
 pub const KR_ACNT: &str = "/api/dostk/acnt";
 pub const US_ACNT: &str = "/api/us/acnt";
-/// REST 연속 호출 간격 (키움은 초당 호출 수 제한이 있음)
-const REST_GAP: Duration = Duration::from_millis(250);
 /// 연속조회 최대 페이지 (무한 반복 방지)
 const MAX_PAGES: usize = 20;
-
-/// 1700~1702: 허용된 요청 개수 초과
-fn is_rate_limited(msg: &str) -> bool {
-    msg.contains("허용된") && msg.contains("초과")
-}
 
 /// 미국 계좌 TR은 내역이 없으면 빈 목록 대신 코드 20으로 거절한다:
 /// `[2000](571758:조회내역이 없습니다.)`, `[2000](571758:해당 계좌의미체결내역이 없습니다.)`.
@@ -40,18 +32,10 @@ pub async fn query(tokens: &TokenManager, id: &str, path: &str, body: Value, lis
     let mut out: Option<Value> = None;
     let mut next: Option<String> = None;
     for _ in 0..MAX_PAGES {
-        let mut waits = [1, 2, 3].into_iter();
-        let (page, more) = loop {
-            tokio::time::sleep(REST_GAP).await;
-            match tokens.request_page(id, path, &body, next.as_deref()).await {
-                Err(e) if is_rate_limited(&format!("{e:#}")) => match waits.next() {
-                    Some(s) => tokio::time::sleep(Duration::from_secs(s)).await,
-                    None => return Err(e),
-                },
-                // 이어받는 중이면 다음 쪽이 없다는 뜻이므로 앞에서 받은 줄을 돌려준다
-                Err(e) if is_no_rows(&e) && out.is_some() => break (Value::Null, None),
-                r => break r?,
-            }
+        let (page, more) = match read_page(tokens, id, path, &body, next.as_deref()).await {
+            // 이어받는 중이면 다음 쪽이 없다는 뜻이므로 앞에서 받은 줄을 돌려준다
+            Err(e) if is_no_rows(&e) && out.is_some() => (Value::Null, None),
+            r => r?,
         };
         match &mut out {
             None => out = Some(page),
@@ -170,11 +154,5 @@ mod tests {
             assert!(no_rows_as_empty(rejected(20, msg)).is_err(), "{msg}");
         }
         assert!(no_rows_as_empty(Err(anyhow!("시간 초과"))).is_err());
-    }
-
-    #[test]
-    fn rate_limit_message() {
-        assert!(is_rate_limited("키움 kt00018 실패 (5): [1700:허용된 API 요청 개수를 초과하였습니다]"));
-        assert!(!is_rate_limited("키움 kt00018 실패 (3): 주문번호 1700"));
     }
 }

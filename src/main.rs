@@ -87,7 +87,7 @@ use toss_ticker::book_box::{self, BoxView, Level, BOLD, DIM, RST};
 use toss_ticker::live::{Event, Live};
 use toss_ticker::quotes;
 use toss_ticker::{
-    api_get, api_get_token, declaration, fetch_all, is_kr, load_credentials, normalize_code, ApiError, TokenCache,
+    api_get, api_get_token, declaration, fetch_all, is_kr, load_credentials, normalize_code, TokenCache,
     MAX_SUBS_PER_CONN,
 };
 
@@ -618,7 +618,7 @@ async fn main() -> Result<()> {
 
     let mut auth = TokenCache::new(client_id, client_secret);
     let mut quotes: BTreeMap<String, Quote> = BTreeMap::new();
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
+    let http = toss_ticker::http::client(toss_ticker::http::READ_TIMEOUT)?;
     seed_quotes(&http, &mut auth, &codes, &mut quotes).await;
 
     // 로컬 허브를 거쳐 다른 toss 프로그램과 연결 하나를 같이 씀 (계정당 웹소켓 2개 제한)
@@ -629,7 +629,7 @@ async fn main() -> Result<()> {
         let mut dirty = true; // 마지막으로 그린 뒤 바뀐 게 있는지
         loop {
             match live.ensure(&mut auth).await {
-                Some(Err(e)) if e.downcast_ref::<ApiError>().is_some_and(|a| a.status == 403) => {
+                Some(Err(e)) if toss_ticker::http::kind(&e) == toss_ticker::http::ErrorKind::Forbidden => {
                     return Err(e); // 허용 IP 미등록: 재시도해도 소용없음
                 }
                 Some(_) => dirty = true,
