@@ -7,11 +7,12 @@
 //! 종목명·시가총액·업종은 네이버 증권에서 받는다. 토스 자격증명은 필요 없다.
 //! 잉여현금흐름(FCF) = 영업현금흐름 − 설비투자 (야후 계산값)
 
-use std::{collections::BTreeMap, io::IsTerminal, time::Duration};
+use std::{collections::BTreeMap, io::IsTerminal};
 
 use anyhow::{anyhow, bail, Result};
 use futures_util::{stream, StreamExt};
 use serde_json::Value;
+use toss_ticker::http::{get_public, Provider, Retry};
 use toss_ticker::{is_kr, with_commas};
 
 use crate::fundamentals::{find_info_str, get_json, us_candidates};
@@ -273,23 +274,10 @@ async fn fetch_statement(http: &reqwest::Client, code: &str, kosdaq: bool) -> Re
     let until = (now + 86_400).to_string();
     for sym in yahoo_symbols(code, kosdaq) {
         let url = format!("https://query1.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/{sym}");
-        // 야후는 낯선 User-Agent에 429를 주곤 해서 브라우저 UA를 씀 (quotes.rs와 같음)
-        let resp = http
-            .get(url)
-            .query(&[
-                ("symbol", sym.as_str()),
-                ("type", &types),
-                ("period1", "1262304000"),
-                ("period2", until.as_str()),
-            ])
-            .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            bail!("야후 HTTP {status}");
-        }
-        if let Some(s) = parse_statement(&resp.json().await?) {
+        let query =
+            [("symbol", sym.as_str()), ("type", &types), ("period1", "1262304000"), ("period2", until.as_str())];
+        let v = get_public(http, Provider::Yahoo, &url, &query, Retry::READ).await?;
+        if let Some(s) = parse_statement(&v) {
             return Ok(s);
         }
     }
@@ -525,7 +513,7 @@ pub async fn run(o: Opts) -> Result<()> {
 
 /// 종목마다 자료를 받아 `render` 결과를 입력 순서대로 출력 (`cpx`·`np`도 같이 씀)
 pub async fn show(symbols: &[String], render: impl Fn(&str, &Info, &Statement, bool) -> Result<String>) -> Result<()> {
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
+    let http = toss_ticker::http::client(toss_ticker::http::READ_TIMEOUT)?;
     let http = &http;
     let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     let mut results = stream::iter(symbols.iter())

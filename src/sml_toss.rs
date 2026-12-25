@@ -10,7 +10,7 @@ use anyhow::{anyhow, Result};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::time::interval;
-use toss_ticker::candles::{fetch_daily_cached, Candle};
+use toss_ticker::candles::{fetch_daily, fetch_daily_cached, Candle};
 use toss_ticker::kiwoom;
 use toss_ticker::live::{Background, Event, Live};
 use toss_ticker::sml::{
@@ -64,15 +64,7 @@ async fn load_group(
 ) -> Result<(Group, Vec<String>)> {
     let mcode = &spec.mcode;
     let count = w.fetch_count();
-    let token = auth.get().await?;
-    let market = match fetch_daily_cached(http, &token, mcode, count).await {
-        Err(e) if toss_ticker::is_unauthorized(&e) => {
-            auth.invalidate();
-            let token = auth.get().await?;
-            fetch_daily_cached(http, &token, mcode, count).await?
-        }
-        r => r?,
-    };
+    let market = fetch_daily(http, auth, mcode, count).await?;
     let mut g = Group::new(spec, market, w)?;
     let results = fetch_all(auth, spec.stocks.clone(), FETCH_CONCURRENCY, |code, token| async move {
         fetch_daily_cached(http, &token, &code, count).await
@@ -245,7 +237,7 @@ const KIWOOM_RETRY: Duration = Duration::from_secs(60);
 
 pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
     let symbols = pick_symbols(&o, |m| watch::load_market(m).unwrap_or_default())?;
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(15)).build()?;
+    let http = toss_ticker::http::client(toss_ticker::http::LONG_TIMEOUT)?;
     let tty = std::io::stdout().is_terminal();
     let color = tty && std::env::var_os("NO_COLOR").is_none();
     let once = o.once || !tty;

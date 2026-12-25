@@ -444,7 +444,7 @@ pub async fn run(cmd: Cmd, m: Market, auth: TokenCache) -> Result<()> {
     let color = tty && std::env::var_os("NO_COLOR").is_none();
     let once = once || !tty;
     let mut f = Fetcher {
-        http: reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?,
+        http: toss_ticker::http::client(toss_ticker::http::READ_TIMEOUT)?,
         auth,
         names: HashMap::new(),
         bases: HashMap::new(),

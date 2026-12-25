@@ -3,17 +3,16 @@
 //! `kiwoom-ticker`(prob·sd·ma)와 `kiwoom-order`가 함께 쓴다. 조회 전용이라 한도에 걸리면 다시 보내도 된다
 //! (주문은 `kiwoom-order`가 따로 한 번만 보낸다).
 
-use std::time::Duration;
-
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 
 use crate::candles::Candle;
+use crate::http::{with_retry, Retry};
 use crate::kiwoom::{is_kr_code, is_no_symbol, kst_ymd, num, split_us, us_snapshot_found, TokenManager, US_EXCHANGES};
 use crate::{prob, strategy::ymd};
 
-/// REST 연속 호출 간격 (키움은 초당 호출 수 제한이 있음)
-pub const REST_GAP: Duration = Duration::from_millis(250);
+/// 조회가 실패했을 때: 초당 한도면 1·2·4초, 502~504면 0.5초 쉬고 다시. 호출 간격은 [`TokenManager`]가 지킨다
+const RETRY: Retry = Retry { rate_limited: 3, ..Retry::READ };
 /// 일봉 연속조회 최대 페이지 (무한 반복 방지)
 const MAX_PAGES: usize = 20;
 
@@ -23,11 +22,6 @@ pub fn short_err(msg: &str) -> String {
         (Some(a), Some(b)) if a < b => msg[a + 1..b].to_string(),
         _ => msg.chars().take(60).collect(),
     }
-}
-
-/// 1700: 허용된 요청 개수 초과
-pub fn is_rate_limited(msg: &str) -> bool {
-    msg.contains("1700") || msg.contains("초과")
 }
 
 /// 종목 하나의 이름·현재가
@@ -47,8 +41,7 @@ pub async fn quote(t: &TokenManager, symbol: &str) -> Result<Quote> {
     let price = |v: &Value| v.as_str().and_then(num).map(f64::abs).filter(|p| *p > 0.0);
     let name = |v: &Value| v["stk_nm"].as_str().unwrap_or("").trim().to_string();
     if is_kr_code(symbol) {
-        tokio::time::sleep(REST_GAP).await;
-        let (v, _) = request_page_retry(t, "ka10001", "/api/dostk/stkinfo", &json!({ "stk_cd": symbol }), None).await?;
+        let v = read(t, "ka10001", "/api/dostk/stkinfo", &json!({ "stk_cd": symbol })).await?;
         if name(&v).is_empty() {
             bail!("종목을 찾지 못했습니다: {symbol}");
         }
@@ -56,10 +49,9 @@ pub async fn quote(t: &TokenManager, symbol: &str) -> Result<Quote> {
     }
     let (fixed, sym) = split_us(symbol).ok_or_else(|| anyhow!("종목 형식 오류: {symbol}"))?;
     for x in fixed.map_or(US_EXCHANGES.to_vec(), |x| vec![x]) {
-        tokio::time::sleep(REST_GAP).await;
         let body = json!({ "stex_tp": x, "stk_cd": sym });
-        match request_page_retry(t, "usa20101", "/api/us/mrkcond", &body, None).await {
-            Ok((v, _)) if us_snapshot_found(&v) => {
+        match read(t, "usa20101", "/api/us/mrkcond", &body).await {
+            Ok(v) if us_snapshot_found(&v) => {
                 return Ok(Quote {
                     name: name(&v),
                     last: price(&v["cur_prc"]),
@@ -85,7 +77,6 @@ fn completed(mut cs: Vec<Candle>, kr: bool, now: i64) -> Vec<Candle> {
 
 /// 최근 count개 일봉 (오래된 봉이 먼저, 장중이면 오늘 봉 포함). 미국은 `quote`가 찾은 거래소를 쓴다
 pub async fn daily(t: &TokenManager, symbol: &str, q: &Quote, count: usize) -> Result<Vec<Candle>> {
-    tokio::time::sleep(REST_GAP).await;
     match &q.us {
         None => kr_daily(t, symbol, count).await,
         Some((x, sym)) => us_daily(t, x, sym, count).await,
@@ -147,25 +138,20 @@ fn tidy_candles(mut cs: Vec<Candle>, count: usize) -> Vec<Candle> {
     cs
 }
 
-/// 초당 한도(1700)에 걸리면 1·2·3초 쉬며 다시
-async fn request_page_retry(
+/// 조회 TR 한 번. 일시적 실패는 다시 시도하므로 주문에는 쓰지 않는다 (주문은 [`TokenManager::request`])
+pub async fn read(tokens: &TokenManager, api_id: &str, path: &str, body: &Value) -> Result<Value> {
+    Ok(read_page(tokens, api_id, path, body, None).await?.0)
+}
+
+/// [`read`]의 연속조회: [`TokenManager::request_page`]처럼 다음 페이지 키를 함께 돌려준다
+pub async fn read_page(
     tokens: &TokenManager,
     api_id: &str,
     path: &str,
     body: &Value,
     next: Option<&str>,
 ) -> Result<(Value, Option<String>)> {
-    let mut r = tokens.request_page(api_id, path, body, next).await;
-    for wait in [1, 2, 3] {
-        match &r {
-            Err(e) if is_rate_limited(&format!("{e:#}")) => {
-                tokio::time::sleep(Duration::from_secs(wait)).await;
-                r = tokens.request_page(api_id, path, body, next).await;
-            }
-            _ => break,
-        }
-    }
-    r
+    with_retry(RETRY, || tokens.request_page(api_id, path, body, next)).await
 }
 
 /// 연속조회로 일봉을 count개 이상 모을 때까지 받는다
@@ -180,11 +166,10 @@ async fn fetch_pages(
     let mut out = Vec::new();
     let mut next: Option<String> = None;
     for _ in 0..MAX_PAGES {
-        let (v, more) = request_page_retry(tokens, api_id, path, body, next.as_deref()).await?;
+        let (v, more) = read_page(tokens, api_id, path, body, next.as_deref()).await?;
         let page = kiwoom_candles(&v[list]);
         let empty = page.is_empty();
         out.extend(page);
-        tokio::time::sleep(REST_GAP).await;
         if empty || out.len() >= count || more.is_none() {
             break;
         }
@@ -196,11 +181,10 @@ async fn fetch_pages(
 /// 종목 하나의 이름과 일봉. 미국주식은 거래소를 모르면 나스닥 → 뉴욕 → 아멕스 순서로 찾는다
 pub async fn daily_named(tokens: &TokenManager, arg: &str, count: usize) -> Result<(String, Vec<Candle>)> {
     if is_kr_code(arg) {
-        let name = match tokens.request("ka10001", "/api/dostk/stkinfo", &json!({ "stk_cd": arg })).await {
+        let name = match read(tokens, "ka10001", "/api/dostk/stkinfo", &json!({ "stk_cd": arg })).await {
             Ok(v) => v["stk_nm"].as_str().unwrap_or("").trim().to_string(),
             Err(_) => String::new(),
         };
-        tokio::time::sleep(REST_GAP).await;
         return Ok((name, kr_daily(tokens, arg, count).await?));
     }
     let (fixed, sym) = split_us(arg).ok_or_else(|| anyhow!("미국 티커가 아님: {arg}"))?;
@@ -252,5 +236,47 @@ mod tests {
         assert_eq!(ymd(now), "2026-12-22");
         assert_eq!(last(true, now).as_deref(), Some("2026-12-22"));
         assert_eq!(last(false, now).as_deref(), Some("2026-12-21"));
+    }
+
+    /// TR은 늘 초당 한도(1700)로 거절하는 서버. (관리자, TR 요청 수)
+    async fn rate_limited_server() -> (TokenManager, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let mut buf = vec![0; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let body = if buf[..n].starts_with(b"POST /oauth2/token") {
+                    r#"{"token":"t","return_code":0}"#
+                } else {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    r#"{"return_code":5,"return_msg":"[1700:허용된 요청 개수를 초과하였습니다]"}"#
+                };
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = s.write_all(format!("{head}{body}").as_bytes()).await;
+            }
+        });
+        let cfg =
+            crate::kiwoom::Config { app_key: "k".into(), secret_key: "s".into(), mock: true, detect_server: false };
+        (TokenManager::with_base(cfg, &base), hits)
+    }
+
+    #[tokio::test]
+    async fn reads_retry_rate_limit_but_plain_requests_do_not() {
+        use std::sync::atomic::Ordering;
+        // 주문이 쓰는 request는 한도 초과여도 한 번만 보낸다
+        let (t, hits) = rate_limited_server().await;
+        assert!(t.request("kt10000", "/api/dostk/ordr", &json!({})).await.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        // 조회는 1초 쉬고 다시 보낸다
+        let body = json!({});
+        let r = read(&t, "ka10001", "/api/dostk/stkinfo", &body);
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(2000), r).await.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
     }
 }
