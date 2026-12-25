@@ -14,7 +14,7 @@ permissions:
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -70,7 +70,7 @@ jobs:
           for bin in toss-ticker toss-order kiwoom-ticker kiwoom-order toss-mcp; do
             cp "target/$TARGET/release/$bin" "dist/$name/"
           done
-          cp README.md CHANGELOG.md "dist/$name/"
+          cp -R README.md CHANGELOG.md docs "dist/$name/"
           tar -C dist -czf "$name.tar.gz" "$name"
       - uses: actions/upload-artifact@v7
         with:
