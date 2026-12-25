@@ -6,7 +6,7 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::http::read_body;
+use crate::http::{read_body, redact};
 
 pub const TOKEN_URL: &str = "https://openapi.tossinvest.com/oauth2/token";
 
@@ -36,13 +36,8 @@ pub fn load_credentials() -> Result<(String, String)> {
         })?;
 
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Ok(m) = std::fs::metadata(&path) {
-                if m.permissions().mode() & 0o077 != 0 {
-                    eprintln!("경고: {} 권한이 너무 넓습니다. `chmod 600 {}` 권장", path.display(), path.display());
-                }
-            }
+        if let Some(w) = permission_warning(&path) {
+            eprintln!("{w}");
         }
 
         for line in text.lines() {
@@ -67,6 +62,17 @@ pub fn load_credentials() -> Result<(String, String)> {
     }
 }
 
+/// 자격증명 파일을 소유자 말고도 읽거나 쓸 수 있으면 경고문. 파일 내용은 넣지 않는다.
+/// Docker에서 다른 UID로 마운트하면 600으로는 읽을 수 없어, 실행을 막지 않고 경고만 한다
+#[cfg(unix)]
+fn permission_warning(path: &std::path::Path) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path).ok()?.permissions().mode() & 0o777;
+    let p = path.display();
+    (mode & 0o077 != 0)
+        .then(|| format!("경고: {p} 권한이 너무 넓습니다 ({mode:o}). `chmod 600 {p}`로 소유자만 읽게 하세요"))
+}
+
 // ───────────────────────── 인증 ─────────────────────────
 
 #[derive(Deserialize)]
@@ -84,11 +90,17 @@ pub(crate) fn unix_now() -> u64 {
 }
 
 /// 디스크에 저장된 토큰
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct StoredToken {
     pub token: String,
     /// 만료 시각 (유닉스 초)
     pub expires_at: u64,
+}
+
+impl std::fmt::Debug for StoredToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredToken").field("token", &"***").field("expires_at", &self.expires_at).finish()
+    }
 }
 
 /// 여러 프로세스(toss-ticker 여러 개, toss-order, toss-mcp, py/ 스크립트)가 토큰 하나를 같이 쓰게 하는 파일 저장소.
@@ -298,7 +310,9 @@ impl TokenCache {
             .await
             .context("토큰 요청 실패")?;
         if !resp.status().is_success() {
-            bail!("토큰 발급 실패: {} {}", resp.status(), read_body(resp).await);
+            let status = resp.status();
+            let body = redact(&read_body(resp).await, &[&self.client_id, &self.client_secret]);
+            bail!("토큰 발급 실패: {status} {body}");
         }
         let t: TokenResp = resp.json().await.context("토큰 응답 파싱 실패")?;
         let expires_in = t.expires_in.unwrap_or(3600);
@@ -372,6 +386,32 @@ mod token_tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn debug_hides_token() {
+        let s = format!("{:?}", StoredToken { token: "tok-secret".into(), expires_at: 1 });
+        assert!(!s.contains("tok-secret"), "{s}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn warns_only_when_others_can_access_the_credentials_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("toss-cred-test-{}", std::process::id()));
+        std::fs::write(&path, "TOSS_CLIENT_SECRET=hunter2\n").unwrap();
+        let warn = |mode: u32| {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            permission_warning(&path)
+        };
+        assert_eq!(warn(0o600), None);
+        assert_eq!(warn(0o400), None);
+        for mode in [0o644, 0o640, 0o602] {
+            let w = warn(mode).expect("넓은 권한은 경고");
+            assert!(w.contains("chmod 600") && !w.contains("hunter2"), "{w}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(permission_warning(&path), None, "없는 파일은 여기서 경고하지 않음");
     }
 
     #[test]

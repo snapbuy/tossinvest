@@ -47,6 +47,13 @@ pub fn decode_body(bytes: &[u8], content_type: Option<&str>, content_encoding: O
     }
 }
 
+/// 화면·로그에 내보낼 글에서 비밀값(시크릿 키, 토큰)을 `***`로 가린다.
+/// 서버가 요청 내용을 오류 본문에 그대로 돌려줄 수 있어, 본문을 오류 메시지에 넣기 전에 거친다.
+/// 8자 미만은 실제 키일 수 없고 엉뚱한 글자까지 가리므로 건너뛴다
+pub fn redact(text: &str, secrets: &[&str]) -> String {
+    secrets.iter().filter(|s| s.len() >= 8).fold(text.to_string(), |t, s| t.replace(s, "***"))
+}
+
 // ───────────────────────── REST 조회 ─────────────────────────
 
 /// REST 조회가 HTTP 상태 코드로 실패했을 때의 에러. 문자열 비교 대신 [`is_unauthorized`]로 판별한다.
@@ -169,7 +176,7 @@ pub async fn api_get_token_with(
         }
         let body = read_body(resp).await;
         if !(200..300).contains(&status) {
-            return Err(ApiError { status, path: path.to_string(), body }.into());
+            return Err(ApiError { status, path: path.to_string(), body: redact(&body, &[token]) }.into());
         }
         let v: Value = serde_json::from_str(&body).with_context(|| format!("{path} 응답 파싱 실패"))?;
         return Ok(v["result"].clone());
@@ -368,6 +375,20 @@ mod api_tests {
         let got: Vec<String> = out.into_iter().map(|(_, r)| r.unwrap()).collect();
         let want: Vec<String> = keys.iter().map(|k| format!("{k}:tok")).collect();
         assert_eq!(got, want);
+    }
+}
+
+#[cfg(test)]
+mod redact_tests {
+    use super::*;
+
+    #[test]
+    fn hides_every_secret_but_keeps_the_message() {
+        let body = r#"{"msg":"bad key SECRET-456","token":"TOKEN-789","again":"SECRET-456"}"#;
+        let out = redact(body, &["SECRET-456", "TOKEN-789"]);
+        assert_eq!(out, r#"{"msg":"bad key ***","token":"***","again":"***"}"#);
+        // 비었거나 너무 짧은 값으로 본문을 망가뜨리지 않음
+        assert_eq!(redact("status ok", &["", "s"]), "status ok");
     }
 }
 

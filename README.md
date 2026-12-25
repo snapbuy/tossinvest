@@ -36,7 +36,8 @@ alias ttw='프로젝트 루트 폴더 기준 ./target/release/toss-ticker watch'
 | `toss-mcp` | Claude 같은 MCP 클라이언트용 **읽기 전용** 시세·잔고 서버 (주문 기능 없음) |
 
 자격증명은 `TOSS_CLIENT_ID` / `TOSS_CLIENT_SECRET` 환경변수, 없으면 `~/.config/toss/credentials`
-(또는 `$TOSS_CREDENTIALS_FILE`)에서 `KEY=VALUE` 형식으로 읽습니다. 파일은 `chmod 600` 권장.
+(또는 `$TOSS_CREDENTIALS_FILE`)에서 `KEY=VALUE` 형식으로 읽습니다. 파일은 `chmod 600`으로 두세요
+(다른 사용자도 접근할 수 있으면 실행할 때 경고합니다).
 
 토큰은 새로 발급하면 이전 토큰이 끊기므로, 모든 프로그램(여러 `toss-ticker` 창, `toss-order`, `toss-mcp`,
 `py/` 스크립트)이 `~/.config/tossinvest/access_token`을 함께 씁니다. 유효한 토큰은 재사용하고 만료됐을 때만
@@ -56,6 +57,19 @@ alias ttw='프로젝트 루트 폴더 기준 ./target/release/toss-ticker watch'
 cargo build --release          # target/release/{toss-ticker,toss-order,toss-mcp}
 cargo test                     # 네트워크 없이 도는 단위 테스트
 ```
+
+### 보안 점검
+
+CI의 `Security` 워크플로가 PR과 main 푸시, 매주 월요일마다 의존성 취약점·라이선스·출처(`deny.toml`, `npm audit`,
+`scripts/check-npm-lock.mjs`)와 Git에 들어간 비밀정보(`scripts/check-secret-files.sh`, `.gitleaks.toml`)를 검사합니다.
+CI는 푸시한 뒤에 돌기 때문에, 커밋 전에 막으려면 복제한 저장소마다 한 번 훅을 켜세요:
+
+```bash
+git config core.hooksPath .githooks
+brew install gitleaks              # 선택: 파일 이름뿐 아니라 내용까지 검사
+```
+
+키나 토큰을 실수로 푸시했다면 커밋을 지우기 전에 먼저 키를 재발급하세요.
 
 저장소 루트의 `package.json`은 Rust 애플리케이션 런타임과 무관한 로컬 개발 도구(Claude Code CLI)용입니다.
 필요한 경우 npm으로 설치합니다:

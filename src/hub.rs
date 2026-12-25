@@ -59,10 +59,16 @@ const MAX_BACKOFF_SECS: u64 = 30;
 /// 한 클라이언트 때문에 허브 메모리가 끝없이 늘지 않게. 끊긴 클라이언트는 다시 연결해 구독을 선언한다
 const CLIENT_QUEUE: usize = 4096;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 struct HubInfo {
     port: u16,
     secret: String,
+}
+
+impl std::fmt::Debug for HubInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HubInfo").field("port", &self.port).field("secret", &"***").finish()
+    }
 }
 
 /// 허브 파일이 놓일 곳 (토큰 공유 디렉터리와 같음). 허브를 끄면 None

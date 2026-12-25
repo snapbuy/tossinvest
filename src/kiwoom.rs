@@ -40,7 +40,7 @@ use tokio::time::{timeout, Instant};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 use crate::auth::unix_now;
-use crate::http::read_body;
+use crate::http::{read_body, redact};
 
 pub const REST_BASE: &str = "https://api.kiwoom.com";
 pub const MOCK_REST_BASE: &str = "https://mockapi.kiwoom.com";
@@ -444,11 +444,14 @@ impl TokenManager {
             .await
             .context("키움 토큰 요청 실패")?;
         let status = resp.status();
-        let body = read_body(resp).await;
+        let body = redact(&read_body(resp).await, &[&self.cfg.app_key, &self.cfg.secret_key]);
         if !status.is_success() {
             bail!("키움 토큰 발급 실패: {status} {body}");
         }
-        let v: Value = serde_json::from_str(&body).with_context(|| format!("키움 토큰 응답 파싱 실패: {body}"))?;
+        // 성공 응답에는 새 토큰이 들어 있을 수 있으므로 본문을 오류에 넣지 않는다
+        let v: Value = serde_json::from_str(&body).with_context(|| {
+            format!("키움 토큰 응답 파싱 실패 ({}바이트, 토큰이 있을 수 있어 본문 생략)", body.len())
+        })?;
         parse_token_response(&v, unix_now())
     }
 
@@ -484,7 +487,7 @@ impl TokenManager {
                 |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::trim).map(String::from);
             let more = header("cont-yn").is_some_and(|v| v.eq_ignore_ascii_case("Y"));
             let next_key = header("next-key").filter(|k| more && !k.is_empty());
-            let text = read_body(resp).await;
+            let text = redact(&read_body(resp).await, &[&self.cfg.app_key, &self.cfg.secret_key, &t.token]);
             let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
             let rc = return_code(&v);
             if rc == RC_TOKEN_INVALID && attempt == 0 {
@@ -515,7 +518,7 @@ impl TokenManager {
             .await
             .context("키움 토큰 폐기 요청 실패")?;
         let status = resp.status();
-        let body = read_body(resp).await;
+        let body = redact(&read_body(resp).await, &[&self.cfg.app_key, &self.cfg.secret_key, &t.token]);
         if !status.is_success() {
             bail!("키움 토큰 폐기 실패: {status} {body}");
         }
@@ -1177,6 +1180,51 @@ mod tests {
         rt.shutdown();
         assert!(replaced_reason("Bye", None).is_some());
         assert!(replaced_reason("", None).is_none());
+    }
+
+    /// 서버가 키·토큰을 응답에 그대로 돌려줘도 오류 메시지에는 나오지 않는다
+    #[tokio::test]
+    async fn errors_never_show_keys_or_tokens() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let rejected = json!({"return_code": 3, "return_msg": "APPKEY-123 SECRET-456"}).to_string();
+        let cases = [
+            // 발급이 거절된 응답에는 아직 토큰이 없으므로 키만 돌려준다
+            ("400 Bad Request", "APPKEY-123 SECRET-456".to_string()),
+            ("200 OK", "APPKEY-123 SECRET-456 TOKEN-789".to_string()), // JSON이 아닌 성공 응답
+            ("200 OK", rejected),
+        ];
+        for (status, body) in cases {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let reply =
+                format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            tokio::spawn(async move {
+                while let Ok((mut s, _)) = listener.accept().await {
+                    let _ = s.read(&mut [0u8; 8192]).await;
+                    let _ = s.write_all(reply.as_bytes()).await;
+                }
+            });
+            let cfg = Config {
+                app_key: "APPKEY-123".into(),
+                secret_key: "SECRET-456".into(),
+                mock: false,
+                detect_server: false,
+            };
+            let m = TokenManager::with_base(cfg, &base);
+            let mut errs = vec![m.get().await.unwrap_err()];
+            let tok = Token { token: "TOKEN-789".into(), expires_at: unix_now() + 3600 };
+            *m.cur.lock().await = Some(tok);
+            errs.push(m.request("ka10001", "/x", &json!({})).await.unwrap_err());
+            // 폐기는 해석 못 한 200 응답을 성공으로 볼 수 있어 오류일 때만 확인
+            errs.extend(m.revoke().await.err());
+            for e in errs {
+                let s = format!("{e:#} {e:?}");
+                for secret in ["APPKEY-123", "SECRET-456", "TOKEN-789"] {
+                    assert!(!s.contains(secret), "{status}: {s}");
+                }
+            }
+        }
     }
 
     #[test]
