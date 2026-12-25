@@ -47,7 +47,8 @@ impl Api {
         let (mut retried_401, mut waits_429) = (false, 0);
         loop {
             let tok = self.auth.get().await?;
-            let mut req = self.http.request(method.clone(), format!("{}{path}", self.base)).query(query).bearer_auth(&tok);
+            let mut req =
+                self.http.request(method.clone(), format!("{}{path}", self.base)).query(query).bearer_auth(&tok);
             if let Some(seq) = account {
                 req = req.header("X-Tossinvest-Account", seq.to_string());
             }

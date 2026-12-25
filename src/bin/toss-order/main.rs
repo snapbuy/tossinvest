@@ -54,6 +54,11 @@
 mod api;
 mod cli;
 mod cond;
+#[cfg(test)]
+mod http_tests;
+#[cfg(test)]
+#[path = "../../../tests/support/mock_http.rs"]
+mod mock_http;
 mod order;
 mod sigma;
 mod status;

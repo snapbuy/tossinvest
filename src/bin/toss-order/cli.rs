@@ -170,7 +170,22 @@ pub fn is_all(s: &str) -> bool {
     s.eq_ignore_ascii_case("all")
 }
 
+/// 테스트에서 터미널 대신 줄 확인 답과 물어본 횟수
+#[cfg(test)]
+pub mod test_confirm {
+    use std::cell::Cell;
+    thread_local! {
+        pub static ANSWER: Cell<Option<bool>> = const { Cell::new(None) };
+        pub static ASKED: Cell<usize> = const { Cell::new(0) };
+    }
+}
+
 pub fn confirm(prompt: &str) -> Result<bool> {
+    #[cfg(test)]
+    if let Some(yes) = test_confirm::ANSWER.get() {
+        test_confirm::ASKED.set(test_confirm::ASKED.get() + 1);
+        return Ok(yes);
+    }
     if !std::io::stdin().is_terminal() {
         bail!("표준입력이 터미널이 아니라 확인을 받을 수 없어 중단합니다. 터미널에서 직접 실행하세요.");
     }

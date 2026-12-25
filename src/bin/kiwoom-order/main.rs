@@ -20,6 +20,11 @@
 //! sdma.rs 시장가 매수 후 σ 익절 매도.
 
 mod api;
+#[cfg(test)]
+mod http_tests;
+#[cfg(test)]
+#[path = "../../../tests/support/mock_http.rs"]
+mod mock_http;
 mod order;
 mod sdma;
 mod status;

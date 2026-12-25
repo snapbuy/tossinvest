@@ -54,7 +54,7 @@ alias ttw='프로젝트 루트 폴더 기준 ./target/release/toss-ticker watch'
 
 ```bash
 cargo build --release          # target/release/{toss-ticker,toss-order,toss-mcp}
-cargo test                     # 네트워크 없이 도는 단위 테스트
+cargo test                     # 단위 테스트 + 로컬 모의 서버 통합 테스트 (외부 네트워크·실주문 없음)
 ```
 
 저장소 루트의 `package.json`은 Rust 애플리케이션 런타임과 무관한 로컬 개발 도구(Claude Code CLI)용입니다.

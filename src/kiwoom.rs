@@ -275,6 +275,13 @@ fn return_code(v: &Value) -> i64 {
     }
 }
 
+/// 토큰 무효 응답인지. 실제 서버는 `return_code: 3`과 함께 진짜 코드를 메시지에 넣어 준다:
+/// REST는 `인증에 실패했습니다[8005:Token이 유효하지 않습니다]`, 웹소켓은 `[CODE=8005, MESSAGE=...]`
+fn token_invalid(v: &Value) -> bool {
+    let (rc, msg) = (return_code(v), return_msg(v));
+    rc == RC_TOKEN_INVALID || (rc != 0 && (msg.contains("[8005:") || msg.contains("CODE=8005")))
+}
+
 fn return_msg(v: &Value) -> &str {
     v["return_msg"].as_str().unwrap_or("").trim()
 }
@@ -492,7 +499,7 @@ impl TokenManager {
             let text = read_body(resp).await;
             let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
             let rc = return_code(&v);
-            if rc == RC_TOKEN_INVALID && attempt == 0 {
+            if token_invalid(&v) && attempt == 0 {
                 self.invalidate(&t.token).await;
                 continue;
             }
@@ -816,7 +823,7 @@ async fn session(
                 if rc == 0 {
                     break;
                 }
-                if rc == RC_TOKEN_INVALID {
+                if token_invalid(&v) {
                     tokens.invalidate(&token.token).await;
                 }
                 bail!("로그인 실패 ({rc}): {}", return_msg(&v));
@@ -879,7 +886,7 @@ async fn session(
                     }
                     trnm => {
                         let rc = return_code(&v);
-                        if rc == RC_TOKEN_INVALID {
+                        if token_invalid(&v) {
                             tokens.invalidate(&token.token).await;
                             return Ok(End::Dropped(format!("토큰 무효 ({trnm}): {}", return_msg(&v))));
                         }
@@ -943,6 +950,17 @@ mod tests {
         let v = json!({"return_code": 2, "return_msg": "입력 값 오류입니다[8030:투자구분(실전/모의)이 달라서 Appkey를 사용할수가 없습니다]"});
         let e = format!("{:#}", parse_token_response(&v, 0).unwrap_err());
         assert!(is_wrong_server(&e) && e.contains("KIWOOM_MOCK=1"), "{e}");
+    }
+
+    #[test]
+    fn invalid_token_is_found_in_code_or_message() {
+        let v = |rc: i64, m: &str| json!({"return_code": rc, "return_msg": m});
+        assert!(token_invalid(&v(8005, "")));
+        assert!(token_invalid(&v(3, "인증에 실패했습니다[8005:Token이 유효하지 않습니다]")));
+        assert!(token_invalid(&v(3, "인증에 실패했습니다. [CODE=8005, MESSAGE=Token이 유효하지 않습니다]")));
+        assert!(!token_invalid(&v(3, "인증에 실패했습니다[8030:투자구분이 달라서]")));
+        assert!(!token_invalid(&v(20, "[2000](주문번호 8005: 증거금 부족)")));
+        assert!(!token_invalid(&v(0, "[8005:]")));
     }
 
     #[test]
