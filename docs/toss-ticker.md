@@ -1,0 +1,42 @@
+# toss-ticker 명령 상세
+
+[← README](../README.md)
+
+토스증권 시세 화면과 분석 명령입니다. 각 모드의 옵션은 `--help`로 볼 수 있습니다.
+연결이 끊기거나 허브 안내가 뜨면 [웹소켓 허브와 장애 대응](websocket.md)을 보세요.
+
+## 명령
+
+```bash
+toss-ticker 005930 AAPL                # 실시간 호가 상자, kiwoom-ticker와 같은 양식 (생략하면 관심종목)
+toss-ticker watch add 005930 TSLA      # 관심종목 추가 / watch rm, list, clear
+toss-ticker watch                      # 관심종목 실시간 표 (EPS·PER 네이버 증권 기준, MA(5)·MA(30)·RSI(14)·RSI(30)·현재가·등락률 열, RSI는 200일선 위 빨강·아래 파랑)
+toss-ticker watch kr                   # 위와 같음 (기본 국내 시가총액 상위 30, watch kr add/rm으로 수정, reset으로 되돌림)
+toss-ticker watch us                   # 미국 시가총액 상위 30종목 (watch us add/rm으로 수정, reset으로 되돌림)
+toss-ticker chart 005930               # 가격 차트 (-m 분봉)
+toss-ticker histo 005930               # 최근 250거래일 전일 대비 종가 수익률 분포 (histo 150 NVDA = 150거래일, -w 구간폭)
+toss-ticker prob 005930               # 지금 사면 1거래일 안에 비용 빼고 +N% 수익·-N% 손절에 닿을 과거 확률 (가격 사다리 표 + 막대, -t 1,2 -s 1,2 -d 거래일)
+toss-ticker rsi 14 005930 NVDA         # RSI(14) 한 줄씩 (rsi 2면 RSI(2), 숫자 생략 시 14), 200일선 위 빨강·아래 파랑
+toss-ticker ma 30 005930 NVDA          # 30일 종가 이동평균·괴리 한 줄씩 (ma 60, ma 5 20 60도 가능, 종목 생략 시 관심종목)
+toss-ticker bol 005930 NVDA            # 20일 볼린저 밴드 상단·중심·하단 한 줄씩 (bol 60 …이면 60일, -k 표준편차 배수, -d 30이면 최근 30거래일 날짜별, 종목 생략 시 관심종목)
+toss-ticker sd 005930 NVDA             # 250일 표준편차(σ)와 비용 뺀 σ 익절 수익률·목표가 (sd 30 …이면 30거래일, 주문 없음)
+toss-ticker per 005930 NVDA            # 현재가·EPS·PER·추정PER 한 줄씩 (EPS 네이버 증권 기준, PER = 현재가 ÷ EPS)
+toss-ticker eps 005930 NVDA            # 현재가·EPS·추정EPS 한 줄씩 (추정치는 국내 종목만)
+toss-ticker cash 005930                # 기업 현금흐름: 영업·투자·재무·FCF 연간·분기 표와 막대, 유형·FCF 수익률 요약 (-q 막대를 분기로, 야후 파이낸스 기준, 토스 키 없이 됨)
+toss-ticker cpx 005930                 # 기업 설비투자 추이: 연간·분기 금액과 증감, 매출·영업현금·감가상각 대비 비율, 막대 (야후 파이낸스 기준, 토스 키 없이 됨)
+toss-ticker np 005930                  # 기업 순이익 추이: 연간·분기 매출·영업이익·순이익과 증감·이익률, 막대 (야후 파이낸스 기준, 토스 키 없이 됨)
+toss-ticker sml 005930 AAPL            # 증권시장선(베타 vs 수익률)
+toss-ticker alpha                      # 젠센 알파 표, 알파 큰 순 (sml과 같은 계산, alpha kr|us, alpha 100 NVDA = 100거래일)
+toss-ticker cov 005930, 000660         # 종목 간 일간 수익률 공분산 표 (단위 %², 대각선은 분산, 기본 250거래일)
+toss-ticker corl 005930, 000660, NVDA  # 종목 간 상관계수 표 (corl 20 …이면 20거래일, corl 10 20 60 …이면 기간마다 표 하나씩, 함께 거래한 날짜만 사용)
+toss-ticker corl --kr --top 20         # 국내 시가총액 상위 20종목 상관계수 (--us --top 30이면 미국 상위 30, 최대 100, 네이버 증권 순위, cov도 같음)
+toss-ticker frontier --us --top 20     # 효율적 투자선 그래프와 최대샤프·최소위험 비중 (종목 나열·기간·--kr/--us --top은 corl과 같음, --rf 무위험수익률)
+toss-ticker lasso 005930                # 라쏘 회귀로 삼성전자의 하루 등락을 설명하는 종목 고르기 (후보: 시가총액 상위 30, lasso NVDA AMD MU …이면 적은 후보, --top 50, lasso 120 …이면 120거래일)
+toss-ticker --rank KR gainers          # 시장 순위
+```
+
+## 일봉 캐시
+
+`sml`·`alpha`·`prob`·`histo`·`sd`·`rsi`·`ma`·`bol`·`cov`·`corl`·`frontier`·`lasso`와 `toss-order` 신호·백테스트는 받은 일봉을 `~/.cache/tossinvest/daily`에 두고, 다음 실행부터는 종목마다 최근 10개 봉만 받아 붙입니다
+(수정주가가 바뀌어 겹치는 봉 종가가 다르면 전부 다시 받음). 다른 폴더는 `TOSS_CANDLE_CACHE=경로`, 끄려면 `TOSS_CANDLE_CACHE=off`.
+일봉 요청은 토스 한도(초당 20회) 아래인 초당 18회로 간격을 맞춰 보내 429 대기가 생기지 않게 합니다.
