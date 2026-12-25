@@ -164,9 +164,7 @@ async fn main() -> Result<()> {
     };
 
     // 확인을 받을 수 없으면 조회도 하기 전에 멈춘다
-    if !args.dry_run
-        && matches!(cmd.as_str(), "buy" | "sell" | "cancel" | "take-profit" | "tp" | "sd" | "sdma" | "strategy")
-    {
+    if !args.dry_run && matches!(cmd.as_str(), "buy" | "sell" | "cancel" | "take-profit" | "tp" | "sd" | "sdma") {
         require_terminal()?;
     }
 
