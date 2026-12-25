@@ -5,11 +5,13 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use toss_ticker::kiwoom::{Config, TokenManager};
+use toss_ticker::order_safety::{Action, Journal};
 
 use crate::{
     api::{kr_holdings, us_holdings},
     mock_http::{MockServer, Reply, Request},
     order::{order_call, parse, send, Side},
+    order_rules::TempDir,
 };
 
 const TOKEN: &str = "POST /oauth2/token";
@@ -49,7 +51,9 @@ async fn server() -> (MockServer, TokenManager) {
 async fn buy(t: &TokenManager) -> Result<String, String> {
     let args: Vec<String> = ["005930", "3", "-p", "70000"].map(String::from).into();
     let call = order_call(&parse(Side::Buy, &args).unwrap(), None, 3);
-    send(t, &call).await.map_err(|e| format!("{e:#}"))
+    let dir = TempDir::new();
+    let j = Journal::at(&dir.0, "kiwoom-order", "status");
+    send(t, &j, Action::Buy, "005930", "테스트".into(), &call).await.map_err(|e| format!("{e:#}"))
 }
 
 fn bearers(reqs: &[Request]) -> Vec<&str> {

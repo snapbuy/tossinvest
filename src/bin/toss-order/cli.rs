@@ -1,11 +1,10 @@
 //! CLI 입력: 인자 파싱, 숫자·ID·날짜 검증, 터미널 확인(`y`). 네트워크를 쓰지 않는다.
 
-use std::{
-    io::{IsTerminal, Write},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Result};
+
+pub use toss_ticker::order_safety::confirm;
 
 pub const USAGE: &str = "\
 사용법:
@@ -17,6 +16,8 @@ pub const USAGE: &str = "\
   toss-order sell <종목> --amount all             (국내·미국, 보유수량 전부 시장가 매도)
   toss-order list [--closed] [종목] [-n 개수]
   toss-order cancel <주문ID>
+  toss-order log [-n 개수]                        이 컴퓨터에서 보낸 주문 기록과 결과
+  toss-order resolve <기록번호>                   접수 여부를 모르는 주문을 직접 확인한 뒤 풀기
   toss-order status [종목] [--once] [--interval 30]
                                                 주문 상태 실시간 모니터 + 계좌 잔고·보유종목.
                                                 화면에서 미체결 번호 입력 후 Enter → y로 취소 (a는 전부)
@@ -68,7 +69,8 @@ pub const USAGE: &str = "\
   --interval N      status: REST 재동기화 주기 초 (기본 30, 5~3600)
   --include-today   오늘(장중일 수 있는) 봉도 신호 계산에 포함 (기본은 끝난 봉만)
 
-  주문·취소는 실행 전 터미널에서 y를 직접 입력해야 전송됩니다.";
+  주문·취소는 실행 전 터미널에서 y를 직접 입력해야 전송됩니다.
+  결과를 확인하지 못한 주문이 있으면 resolve로 풀 때까지 같은 종목·방향의 주문을 보내지 않습니다.";
 
 #[derive(Clone, Default)]
 pub struct Args {
@@ -168,32 +170,6 @@ pub fn check_id(id: &str) -> Result<&str> {
 /// --amount all 인지
 pub fn is_all(s: &str) -> bool {
     s.eq_ignore_ascii_case("all")
-}
-
-/// 테스트에서 터미널 대신 줄 확인 답과 물어본 횟수
-#[cfg(test)]
-pub mod test_confirm {
-    use std::cell::Cell;
-    thread_local! {
-        pub static ANSWER: Cell<Option<bool>> = const { Cell::new(None) };
-        pub static ASKED: Cell<usize> = const { Cell::new(0) };
-    }
-}
-
-pub fn confirm(prompt: &str) -> Result<bool> {
-    #[cfg(test)]
-    if let Some(yes) = test_confirm::ANSWER.get() {
-        test_confirm::ASKED.set(test_confirm::ASKED.get() + 1);
-        return Ok(yes);
-    }
-    if !std::io::stdin().is_terminal() {
-        bail!("표준입력이 터미널이 아니라 확인을 받을 수 없어 중단합니다. 터미널에서 직접 실행하세요.");
-    }
-    print!("{prompt} [y/N] ");
-    std::io::stdout().flush()?;
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    Ok(matches!(line.trim().to_lowercase().as_str(), "y" | "yes"))
 }
 
 /// 일수(1970-01-01 기준) → (년, 월, 일)

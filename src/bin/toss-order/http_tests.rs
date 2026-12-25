@@ -1,17 +1,25 @@
 //! 모의 HTTP 서버로 주문 흐름 전체를 돌리는 통합 테스트.
 //! 화면 출력이 아니라 서버가 받은 요청(본문·헤더·횟수)을 확인한다.
 
-use std::time::{Duration, Instant};
+use std::{
+    cell::Cell,
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
 use serde_json::{json, Value};
-use toss_ticker::{sigma::SigmaTp, TokenCache, TokenStore};
+use toss_ticker::{
+    order_safety::{Action, Intent, Journal, State},
+    sigma::SigmaTp,
+    TokenCache, TokenStore,
+};
 
 use crate::{
     api::{Api, COND_PATH},
-    cli::{test_confirm, tests::args},
+    cli::tests::args,
     mock_http::{MockServer, Reply, Request},
-    order::{build_order, cancel, place},
+    order::{build_order, cancel_with, place_with},
+    order_rules::TempDir,
     sigma::sdma_with,
 };
 
@@ -46,27 +54,33 @@ async fn server() -> MockServer {
     s
 }
 
-fn api_with(s: &MockServer, store: Option<TokenStore>) -> Api {
+/// 테스트 하나가 쓰는 Api. 주문 기록은 테스트마다 빈 폴더에 남긴다
+struct Client {
+    api: Api,
+    _dir: TempDir,
+}
+
+fn client_with(s: &MockServer, store: Option<TokenStore>) -> Client {
     let auth =
         TokenCache::with_store("id".into(), "secret".into(), store).with_token_url(format!("{}/oauth2/token", s.base));
-    Api::with_base(&s.base, auth, TIMEOUT).unwrap()
+    let dir = TempDir::new();
+    let journal = Journal::at(&dir.0, "toss-order", "list");
+    Client { api: Api::with_base(&s.base, auth, journal, TIMEOUT).unwrap(), _dir: dir }
 }
 
-fn api(s: &MockServer) -> Api {
-    api_with(s, None)
+fn client(s: &MockServer) -> Client {
+    client_with(s, None)
 }
 
-fn answer(yes: bool) {
-    test_confirm::ANSWER.set(Some(yes));
-    test_confirm::ASKED.set(0);
+fn yes(_: &str) -> Result<bool> {
+    Ok(true)
 }
 
 /// 지정가 매수 `005930 3 -p 70000`을 확인까지 거쳐 보낸다
 async fn buy(s: &MockServer) -> Result<()> {
-    answer(true);
     let a = args("005930 3 -p 70000");
     let (body, summary) = build_order("BUY", &a, "cid-1")?;
-    place(&mut api(s), "BUY", &a, body, summary).await
+    place_with(&mut client(s).api, "BUY", &a, body, summary, yes).await
 }
 
 fn buy_body() -> Value {
@@ -95,11 +109,17 @@ async fn order_is_sent_once_with_exact_body_and_headers() {
 #[tokio::test]
 async fn nothing_is_sent_when_the_user_declines() {
     let s = server().await;
-    answer(false);
+    let asked = Cell::new(0);
+    let no = |_: &str| {
+        asked.set(asked.get() + 1);
+        Ok(false)
+    };
     let a = args("005930 3 -p 70000");
     let (body, summary) = build_order("BUY", &a, "cid-1").unwrap();
-    place(&mut api(&s), "BUY", &a, body, summary).await.unwrap();
-    assert_eq!((test_confirm::ASKED.get(), s.count(ORDERS)), (1, 0));
+    let mut c = client(&s);
+    place_with(&mut c.api, "BUY", &a, body, summary, no).await.unwrap();
+    assert_eq!((asked.get(), s.count(ORDERS)), (1, 0));
+    assert!(c.api.journal.records().unwrap().is_empty());
 }
 
 // ───────────────────────── 인증 만료 ─────────────────────────
@@ -137,18 +157,23 @@ async fn failed_token_refresh_does_not_resend_the_order() {
 #[tokio::test]
 async fn token_refreshed_by_another_program_is_used_instead_of_issuing() {
     let s = server().await;
-    let dir = std::env::temp_dir().join(format!("toss-http-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let store = TokenStore::new(&dir);
+    let dir = TempDir::new();
+    let store = TokenStore::new(&dir.0);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     store.write("id", "old", 3600, now).unwrap();
-    let mut api = api_with(&s, Some(store.clone()));
-    api.account(None).await.unwrap();
+    let mut c = client_with(&s, Some(store.clone()));
+    c.api.account(None).await.unwrap();
     // 다른 프로그램이 새로 발급해 이전 토큰이 끊긴 상황
     store.write("id", "new", 3600, now).unwrap();
     s.on(ORDERS, [Reply::error(401, "auth-revoked"), accepted()]);
-    api.post("/api/v1/orders", 7, &buy_body()).await.unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
+    let intent = Intent {
+        action: Action::Buy,
+        symbol: "005930".into(),
+        account: Some(7),
+        summary: "테스트".into(),
+        body: buy_body(),
+    };
+    c.api.order(reqwest::Method::POST, "/api/v1/orders", &intent).await.unwrap();
     assert_eq!(s.requests(ORDERS).iter().map(bearer).collect::<Vec<_>>(), ["Bearer old", "Bearer new"]);
     assert_eq!(s.count(TOKEN), 0, "새로 발급하면 다른 프로그램의 토큰이 끊긴다");
 }
@@ -169,7 +194,7 @@ async fn query_waits_for_retry_after_then_succeeds() {
     let s = server().await;
     s.on(HOLDINGS, [Reply::error(429, "rate-limited").header("retry-after", "1"), holdings("2", "70100")]);
     let t = Instant::now();
-    let v = api(&s).get("/api/v1/holdings", &[("symbol", "005930")], Some(7)).await.unwrap();
+    let v = client(&s).api.get("/api/v1/holdings", &[("symbol", "005930")], Some(7)).await.unwrap();
     assert_eq!(v["items"][0]["quantity"], "2");
     assert!(t.elapsed() >= Duration::from_secs(1), "{:?}", t.elapsed());
     let seen = s.requests(HOLDINGS);
@@ -181,7 +206,7 @@ async fn query_waits_for_retry_after_then_succeeds() {
 async fn query_gives_up_after_two_429_retries() {
     let s = server().await;
     s.on(HOLDINGS, [Reply::error(429, "rate-limited").header("retry-after", "1")]);
-    assert!(api(&s).get("/api/v1/holdings", &[], Some(7)).await.is_err());
+    assert!(client(&s).api.get("/api/v1/holdings", &[], Some(7)).await.is_err());
     assert_eq!(s.count(HOLDINGS), 3);
 }
 
@@ -216,8 +241,7 @@ async fn cancel_is_not_resent_after_a_disconnect() {
     let path = "POST /api/v1/orders/ord-1/cancel";
     s.on(ORDER_1, [Reply::result(json!({"orderId": "ord-1", "symbol": "005930", "status": "PENDING"}))])
         .on(path, [Reply::disconnect(), accepted()]);
-    answer(true);
-    assert!(cancel(&mut api(&s), &args("ord-1")).await.is_err());
+    assert!(cancel_with(&mut client(&s).api, &args("ord-1"), yes).await.is_err());
     assert_eq!(s.count(path), 1);
 }
 
@@ -238,10 +262,9 @@ async fn sell_all_uses_only_the_matching_symbol_once_even_if_rows_repeat() {
     let s = server().await;
     let row = |sym: &str, q: &str| json!({"symbol": sym, "quantity": q});
     s.on(HOLDINGS, [Reply::result(json!({"items": [row("000660", "99"), row("005930", "2"), row("005930", "2")]}))]);
-    answer(true);
     let a = args("005930 --amount all");
     let (body, summary) = build_order("SELL", &a, "cid-1").unwrap();
-    place(&mut api(&s), "SELL", &a, body, summary).await.unwrap();
+    place_with(&mut client(&s).api, "SELL", &a, body, summary, yes).await.unwrap();
     let sent = s.requests(ORDERS);
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].json()["quantity"], "2");
@@ -255,10 +278,12 @@ fn order_state(status: &str, filled: &str) -> Reply {
 }
 
 /// `sdma 005930 3`: 매수 → 체결 확인 → 익절 조건주문
-async fn sdma(s: &MockServer) -> Result<()> {
-    answer(true);
+async fn sdma(s: &MockServer) -> (Result<()>, Vec<State>) {
     let sigma = SigmaTp { k: 1.0, std: 2.0, n: 250, from: "2025-01-01".into(), to: "2026-01-01".into(), fee: 0.23 };
-    sdma_with(&mut api(s), &args("005930 3"), Some(sigma), Duration::from_millis(300), Duration::from_millis(5)).await
+    let ms = Duration::from_millis;
+    let mut c = client(s);
+    let r = sdma_with(&mut c.api, &args("005930 3"), Some(sigma), ms(300), ms(5), yes).await;
+    (r, c.api.journal.records().unwrap().iter().map(|r| r.state).collect())
 }
 
 fn cond_ok() -> Reply {
@@ -275,7 +300,7 @@ async fn full_fill_after_partial_registers_one_take_profit_for_everything_held()
     s.on(ORDER_1, [order_state("PARTIALLY_FILLED", "1"), order_state("FILLED", "3")])
         .on(HOLDINGS, [holdings("2", "70100"), holdings("5", "70040")])
         .on(&cond_key(), [cond_ok()]);
-    sdma(&s).await.unwrap();
+    sdma(&s).await.0.unwrap();
     let buy = s.requests(ORDERS);
     assert_eq!(buy.len(), 1);
     let b = buy[0].json();
@@ -297,7 +322,7 @@ async fn partial_fill_at_the_deadline_covers_only_what_is_held() {
     s.on(ORDER_1, [order_state("PARTIALLY_FILLED", "1")])
         .on(HOLDINGS, [holdings("2", "70100"), holdings("3", "70067")])
         .on(&cond_key(), [cond_ok()]);
-    sdma(&s).await.unwrap();
+    sdma(&s).await.0.unwrap();
     assert_eq!(s.count(ORDERS), 1, "남은 수량을 다시 주문하지 않음");
     let sell = s.requests(&cond_key());
     assert_eq!(sell.len(), 1);
@@ -308,7 +333,7 @@ async fn partial_fill_at_the_deadline_covers_only_what_is_held() {
 async fn unfilled_buy_does_not_register_a_sell_for_old_shares() {
     let s = server().await;
     s.on(ORDER_1, [order_state("PENDING", "0")]).on(&cond_key(), [cond_ok()]);
-    sdma(&s).await.unwrap();
+    sdma(&s).await.0.unwrap();
     assert_eq!((s.count(ORDERS), s.count(&cond_key())), (1, 0));
 }
 
@@ -319,7 +344,7 @@ async fn sdma_does_not_buy_when_current_holdings_are_unknown() {
     s.on(HOLDINGS, [Reply::text(500, "오류"), holdings("2", "70100")])
         .on(ORDER_1, [order_state("PENDING", "0")])
         .on(&cond_key(), [cond_ok()]);
-    let r = sdma(&s).await;
+    let (r, _) = sdma(&s).await;
     assert_eq!((s.count(ORDERS), s.count(&cond_key())), (0, 0));
     assert!(format!("{:#}", r.unwrap_err()).contains("보유수량"));
 }
@@ -328,8 +353,10 @@ async fn sdma_does_not_buy_when_current_holdings_are_unknown() {
 async fn sdma_sends_no_sell_when_the_buy_result_is_unknown() {
     let s = server().await;
     s.on(ORDERS, [Reply::disconnect()]).on(&cond_key(), [cond_ok()]);
-    assert!(sdma(&s).await.is_err());
+    let (r, states) = sdma(&s).await;
+    assert!(r.is_err());
     assert_eq!((s.count(ORDERS), s.count(&cond_key())), (1, 0));
+    assert_eq!(states, [State::Unknown]);
 }
 
 #[tokio::test]
@@ -338,6 +365,9 @@ async fn take_profit_registration_is_not_resent_on_timeout() {
     s.on(ORDER_1, [order_state("FILLED", "3")])
         .on(HOLDINGS, [holdings("2", "70100"), holdings("5", "70040")])
         .on(&cond_key(), [cond_ok().delayed(TIMEOUT * 3), cond_ok()]);
-    assert!(sdma(&s).await.is_err());
+    let (r, states) = sdma(&s).await;
+    assert!(r.is_err());
     assert_eq!((s.count(ORDERS), s.count(&cond_key())), (1, 1));
+    // 매도는 불명으로 남아 확인 전에는 같은 매도를 또 걸 수 없다
+    assert_eq!(states, [State::Accepted, State::Unknown]);
 }

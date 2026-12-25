@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use toss_ticker::book_box::fmt_qty;
 use toss_ticker::kiwoom::{is_kr_code, Rejected, TokenManager};
 use toss_ticker::kiwoom_rest::{completed_daily, quote, Quote};
+use toss_ticker::order_safety::{confirm, Action, Journal};
 use toss_ticker::price::{fmt_price, take_profit_price};
 use toss_ticker::sigma::{
     all_in_qty, fee_pct, sigma_from_candles, sigma_mult, SigmaTp, MIN_RETURNS, SDMA_BUFFER_PCT, SDMA_FILL_WAIT,
@@ -21,7 +22,7 @@ use toss_ticker::sigma::{
 };
 
 use crate::api::{kr_code, kr_holdings, money, num, query, text, us_holdings, KR_ACNT, US_ACNT};
-use crate::order::{check_exchange, check_symbol, confirm, order_call, print_dry_run, same_no, send, Qty, Req, Side};
+use crate::order::{check_exchange, check_symbol, order_call, print_dry_run, same_no, send, Qty, Req, Side};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SdmaReq {
@@ -180,15 +181,25 @@ struct Wait {
 
 const WAIT: Wait = Wait { fill: SDMA_FILL_WAIT, balance: Duration::from_secs(15), gap: Duration::from_secs(1) };
 
-pub async fn sdma(t: &TokenManager, r: &SdmaReq) -> Result<()> {
-    run(t, r, &WAIT, confirm).await
+pub async fn sdma(t: &TokenManager, j: &Journal, r: &SdmaReq) -> Result<()> {
+    run(t, j, r, &WAIT, confirm).await
 }
 
-async fn run(t: &TokenManager, r: &SdmaReq, wait: &Wait, ask: impl Fn(&str) -> Result<bool>) -> Result<()> {
+async fn run(
+    t: &TokenManager,
+    j: &Journal,
+    r: &SdmaReq,
+    wait: &Wait,
+    ask: impl Fn(&str) -> Result<bool>,
+) -> Result<()> {
     let q = quote(t, &r.symbol).await?;
     let us = q.us.as_ref().map(|(x, s)| (x.as_str(), s.as_str()));
     let (usd, kr) = (us.is_some(), us.is_none());
     let symbol = us.map_or(r.symbol.as_str(), |(_, s)| s);
+    if !r.dry_run {
+        // 매수 뒤 익절 매도까지 이어서 내므로 두 방향 모두 확인한다
+        j.check(None, symbol, &[Action::Buy, Action::Sell])?;
+    }
     let last = q.last.ok_or_else(|| anyhow!("{symbol} 현재가를 받지 못했습니다"))?;
 
     let cs = completed_daily(t, &r.symbol, &q, r.days + 1).await?;
@@ -270,7 +281,7 @@ async fn run(t: &TokenManager, r: &SdmaReq, wait: &Wait, ask: impl Fn(&str) -> R
         return Ok(());
     }
 
-    let (no, qty) = match send(t, &buy(qty)).await {
+    let (no, qty) = match send(t, j, Action::Buy, symbol, format!("시장가 × {qty}주"), &buy(qty)).await {
         Ok(no) => (no, qty),
         Err(e) => {
             // 증권사가 시장가 증거금을 상한가로 잡으면 전액 수량이 거절된다. 거절은 주문이 안 들어간 것이
@@ -291,7 +302,7 @@ async fn run(t: &TokenManager, r: &SdmaReq, wait: &Wait, ask: impl Fn(&str) -> R
                 println!("취소했습니다. 접수된 주문은 없습니다.");
                 return Ok(());
             }
-            (send(t, &buy(fewer)).await?, fewer)
+            (send(t, j, Action::Buy, symbol, format!("시장가 × {fewer}주"), &buy(fewer)).await?, fewer)
         }
     };
     println!("\n매수 주문 접수됨: 주문번호 {no}");
@@ -364,7 +375,8 @@ async fn run(t: &TokenManager, r: &SdmaReq, wait: &Wait, ask: impl Fn(&str) -> R
     println!("  평균단가 {} → 매도가 {} ({})", unit(&fmt_price(avg, kr)), unit(&tp), s.label());
     let n = now.sellable.floor() as u64;
     let sell = order_call(&req(Side::Sell, Some(tp.clone())), us, n);
-    let sell_no = send(t, &sell).await.map_err(|e| {
+    let summary = format!("지정가 {} × {n}주", unit(&tp));
+    let sell_no = send(t, j, Action::Sell, symbol, summary, &sell).await.map_err(|e| {
         e.context(format!("매수는 체결됐지만 익절 매도는 접수를 확인하지 못했습니다. 직접 매도: {}", manual(&tp)))
     })?;
     println!("익절 매도 접수됨: {}주 {} 지정가, 주문번호 {sell_no}", fmt_qty(n as f64), unit(&tp));
@@ -378,6 +390,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use toss_ticker::kiwoom::Config;
+
+    use crate::order_rules::TempDir;
 
     fn p(s: &str) -> Result<SdmaReq> {
         parse(&s.split_whitespace().map(String::from).collect::<Vec<_>>())
@@ -548,7 +562,9 @@ mod tests {
             asked.set(asked.get() + 1);
             Ok(yes)
         };
-        let r = run(&t, &p(args).unwrap(), &wait, ask).await;
+        let dir = TempDir::new();
+        let j = Journal::at(&dir.0, "kiwoom-order", "status");
+        let r = run(&t, &j, &p(args).unwrap(), &wait, ask).await;
         let orders = broker.lock().unwrap().orders.clone();
         (r, orders, asked.get())
     }
