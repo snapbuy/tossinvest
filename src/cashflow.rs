@@ -42,11 +42,11 @@ pub const USAGE: &str = "\
 const CONCURRENCY: usize = 4;
 /// 막대 한쪽(+ 또는 -)의 최대 칸 수
 const BAR: usize = 24;
-const RED: &str = "\x1b[31m";
-const BLUE: &str = "\x1b[34m";
-const BOLD: &str = "\x1b[1m";
-const DIM: &str = "\x1b[2m";
-const RST: &str = "\x1b[0m";
+pub const RED: &str = "\x1b[31m";
+pub const BLUE: &str = "\x1b[34m";
+pub const BOLD: &str = "\x1b[1m";
+pub const DIM: &str = "\x1b[2m";
+pub const RST: &str = "\x1b[0m";
 
 pub fn is_cmd(a: &str) -> bool {
     a.strip_prefix("--").unwrap_or(a).eq_ignore_ascii_case("cash")
@@ -59,26 +59,30 @@ pub struct Opts {
     pub quarter: bool,
 }
 
-/// args[0]은 "cash". 도움말이거나 종목이 없으면 Ok(None)
-pub fn parse_args(args: &[String]) -> Result<Option<Opts>> {
-    let mut o = Opts { symbols: Vec::new(), quarter: false };
-    for a in args.iter().skip(1) {
-        match a.as_str() {
-            "-h" | "--help" => return Ok(None),
-            "-q" | "--quarter" => o.quarter = true,
-            _ => {
-                for c in watch::split_codes(a) {
-                    if c.starts_with('-') || !watch::valid_code(&c) {
-                        bail!("알 수 없는 종목코드·옵션: {c}\n\n{USAGE}");
-                    }
-                    if !o.symbols.contains(&c) {
-                        o.symbols.push(c);
-                    }
-                }
+/// 종목 인자만 골라 중복 없이. 도움말이거나 종목이 없으면 Ok(None)
+pub fn parse_symbols(args: &[String], usage: &str) -> Result<Option<Vec<String>>> {
+    let mut symbols = Vec::new();
+    for a in args {
+        if a == "-h" || a == "--help" {
+            return Ok(None);
+        }
+        for c in watch::split_codes(a) {
+            if c.starts_with('-') || !watch::valid_code(&c) {
+                bail!("알 수 없는 종목코드·옵션: {c}\n\n{usage}");
+            }
+            if !symbols.contains(&c) {
+                symbols.push(c);
             }
         }
     }
-    Ok((!o.symbols.is_empty()).then_some(o))
+    Ok((!symbols.is_empty()).then_some(symbols))
+}
+
+/// args[0]은 "cash". 도움말이거나 종목이 없으면 Ok(None)
+pub fn parse_args(args: &[String]) -> Result<Option<Opts>> {
+    let (flags, rest): (Vec<String>, Vec<String>) =
+        args.iter().skip(1).cloned().partition(|a| a == "-q" || a == "--quarter");
+    Ok(parse_symbols(&rest, USAGE)?.map(|symbols| Opts { symbols, quarter: !flags.is_empty() }))
 }
 
 // ───────────────────────── 자료 ─────────────────────────
@@ -95,11 +99,13 @@ pub struct Flow {
     pub net_income: Option<f64>,
     pub dividends: Option<f64>,
     pub buyback: Option<f64>,
+    pub revenue: Option<f64>,
+    pub depreciation: Option<f64>,
 }
 
 type Slot = fn(&mut Flow) -> &mut Option<f64>;
 
-const FIELDS: [(&str, Slot); 8] = [
+const FIELDS: [(&str, Slot); 10] = [
     ("OperatingCashFlow", |f| &mut f.operating),
     ("InvestingCashFlow", |f| &mut f.investing),
     ("FinancingCashFlow", |f| &mut f.financing),
@@ -108,10 +114,13 @@ const FIELDS: [(&str, Slot); 8] = [
     ("NetIncome", |f| &mut f.net_income),
     ("CashDividendsPaid", |f| &mut f.dividends),
     ("RepurchaseOfCapitalStock", |f| &mut f.buyback),
+    // TotalRevenue는 이 주소에서 값이 오지 않는다
+    ("OperatingRevenue", |f| &mut f.revenue),
+    ("ReconciledDepreciation", |f| &mut f.depreciation),
 ];
 
 impl Flow {
-    /// 현금흐름 항목이 하나라도 있는지 (순이익·배당만 있는 기간은 표에 넣지 않음)
+    /// 현금흐름 항목이 하나라도 있는지 (순이익·매출만 있는 기간은 표에 넣지 않음)
     fn has_cash(&self) -> bool {
         self.operating.or(self.investing).or(self.financing).or(self.free).is_some()
     }
@@ -125,6 +134,13 @@ pub struct Statement {
     pub quarterly: Vec<(String, Flow)>,
     /// 최근 4분기 합
     pub trailing: Option<(String, Flow)>,
+}
+
+impl Statement {
+    /// 최근 4분기 합. 막 결산한 회사는 마지막 연도와 같아서 None
+    pub fn newer_trailing(&self) -> Option<&(String, Flow)> {
+        self.trailing.as_ref().filter(|(d, _)| self.annual.last().is_none_or(|(last, _)| d > last))
+    }
 }
 
 /// 야후 fundamentals-timeseries 응답 → Statement. 현금흐름 자료가 없으면(ETF·없는 종목) None
@@ -284,11 +300,11 @@ async fn fetch_statement(http: &reqwest::Client, code: &str, kosdaq: bool) -> Re
 pub struct Unit {
     div: f64,
     decimals: usize,
-    label: String,
+    pub label: String,
 }
 
 impl Unit {
-    fn of(currency: &str, max: f64) -> Unit {
+    pub fn of(currency: &str, max: f64) -> Unit {
         let cur = match currency {
             "KRW" => "원".to_string(),
             "USD" => " 달러".to_string(),
@@ -304,7 +320,7 @@ impl Unit {
         Unit { div, decimals, label: format!("{name}{cur}") }
     }
 
-    fn num(&self, v: f64) -> String {
+    pub fn num(&self, v: f64) -> String {
         let s = format!("{:.*}", self.decimals, (v / self.div).abs());
         let s = with_commas(&s).unwrap_or(s);
         let zero = !s.chars().any(|c| ('1'..='9').contains(&c));
@@ -315,7 +331,7 @@ impl Unit {
         }
     }
 
-    fn with_label(&self, v: f64) -> String {
+    pub fn with_label(&self, v: f64) -> String {
         format!("{}{}", self.num(v), self.label)
     }
 }
@@ -343,7 +359,7 @@ fn paint(s: &str, v: Option<f64>, color: bool) -> String {
     }
 }
 
-fn month(date: &str) -> &str {
+pub fn month(date: &str) -> &str {
     date.get(..7).unwrap_or(date)
 }
 
@@ -447,8 +463,7 @@ fn summary(period: &str, f: &Flow, info: &Info, currency: &str, u: &Unit) -> Vec
 pub fn render(code: &str, info: &Info, s: &Statement, quarter: bool, color: bool) -> String {
     let (bold, dim, rst) = if color { (BOLD, DIM, RST) } else { ("", "", "") };
     let mut years: Vec<_> = s.annual.iter().map(|(d, f)| (month(d).to_string(), f.clone())).collect();
-    // 막 결산한 회사는 최근 4분기 합이 마지막 연도와 같다
-    let ttm = s.trailing.as_ref().filter(|(d, _)| s.annual.last().is_none_or(|(last, _)| d > last));
+    let ttm = s.newer_trailing();
     if let Some((_, f)) = ttm {
         years.push(("최근4분기".into(), f.clone()));
     }
@@ -488,10 +503,15 @@ pub fn render(code: &str, info: &Info, s: &Statement, quarter: bool, color: bool
 }
 
 pub async fn run(o: Opts) -> Result<()> {
+    show(&o.symbols, |code, info, s, color| Ok(render(code, info, s, o.quarter, color))).await
+}
+
+/// 종목마다 자료를 받아 `render` 결과를 입력 순서대로 출력 (`capex`도 같이 씀)
+pub async fn show(symbols: &[String], render: impl Fn(&str, &Info, &Statement, bool) -> Result<String>) -> Result<()> {
     let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
     let http = &http;
     let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
-    let mut results = stream::iter(o.symbols.iter())
+    let mut results = stream::iter(symbols.iter())
         .map(|c| async move {
             let info = fetch_info(http, c).await;
             let s = fetch_statement(http, c, info.kosdaq).await;
@@ -500,13 +520,13 @@ pub async fn run(o: Opts) -> Result<()> {
         .buffered(CONCURRENCY);
     let (mut shown, mut failed) = (0, Vec::new());
     while let Some((code, info, s)) = results.next().await {
-        match s {
-            Ok(s) => {
+        match s.and_then(|s| render(code, &info, &s, color)) {
+            Ok(text) => {
                 if shown > 0 {
                     println!("\n{}\n", "═".repeat(77));
                 }
                 shown += 1;
-                print!("{}", render(code, &info, &s, o.quarter, color));
+                print!("{text}");
             }
             Err(e) => failed.push(format!("{code}: {e:#}")),
         }
