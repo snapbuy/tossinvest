@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# 커밋 전에 비밀정보를 막는다. 켜기: git config core.hooksPath .githooks
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+scripts/check-secret-files.sh --staged
+if command -v gitleaks >/dev/null; then
+  gitleaks git --staged --redact --no-banner -v .
+else
+  echo "gitleaks가 없어 파일 내용 검사는 건너뜁니다 (brew install gitleaks). CI에서는 검사합니다." >&2
+fi

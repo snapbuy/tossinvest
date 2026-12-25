@@ -8,7 +8,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
 use toss_ticker::{
     http::{retry_after, MAX_429_RETRIES},
-    read_body, TokenCache, API_BASE,
+    read_body, redact, TokenCache, API_BASE,
 };
 
 pub const COND_PATH: &str = "/api/v1/conditional-orders";
@@ -73,7 +73,7 @@ impl Api {
                 waits_429 += 1;
                 continue;
             }
-            let text = read_body(resp).await;
+            let text = redact(&read_body(resp).await, &[&tok]);
             let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
             // 성공인데 본문을 해석하지 못하면 결과(주문ID 등)를 모르므로 조용히 넘어가지 않는다
             if status.is_success() && v.is_null() && !text.trim().is_empty() {

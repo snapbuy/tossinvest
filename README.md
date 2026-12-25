@@ -136,5 +136,6 @@ Claude Desktop 등 MCP 클라이언트 설정에 stdio 서버로 등록합니다
 cargo test                     # 단위 테스트 + 로컬 모의 서버 통합 테스트 (외부 네트워크·실주문 없음)
 ```
 
+- 의존성·비밀정보 점검과 커밋 전 훅: [보안 점검](docs/security.md)
 - 모듈별 호출 흐름: [함수 호출 관계](functions-relation.MD)
 - 루트의 `package.json`은 Rust 프로그램과 무관한 로컬 개발 도구(Claude Code CLI)용입니다. 필요하면 `npm ci`로 설치합니다.
