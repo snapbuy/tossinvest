@@ -1,0 +1,28 @@
+# 커밋 내용에서 키·토큰을 찾는 규칙 (https://github.com/gitleaks/gitleaks).
+# 오탐이면 그 줄 끝에 `gitleaks:allow` 주석을 단다.
+[extend]
+useDefault = true
+
+# 기본 규칙은 이름만으로는 이 저장소의 키를 놓칠 수 있어, 환경변수에 실제 값처럼 보이는 것이 적히면 잡는다.
+# 8자 이상 영문·숫자만 보므로 `...`, 빈 값, 한글 설명은 걸리지 않는다
+[[rules]]
+id = "toss-kiwoom-credential"
+description = "토스·키움·Daytona 자격증명 값"
+regex = '''(?:TOSS_CLIENT_(?:ID|SECRET)|KIWOOM_(?:REAL_)?(?:APP_?KEY|SECRET_?KEY)|DAYTONA_API_KEY)["']?[ \t]*[=:][ \t]*["']?([A-Za-z0-9_\-+/=.]*[A-Za-z0-9][A-Za-z0-9_\-+/=]{7,})'''
+secretGroup = 1
+keywords = ["toss_client_", "kiwoom_", "daytona_api_key"]
+
+# 테스트가 쓰는 가짜 값
+[[rules.allowlists]]
+paths = ['''^py/test_secrets\.py$''']
+regexTarget = "match"
+regexes = ['''test-client-(id|secret)''']
+condition = "AND"
+
+[[rules]]
+id = "issued-access-token"
+description = "발급된 액세스 토큰이 담긴 JSON"
+regex = '''["'](?:access_token|secretkey|appkey)["']\s*:\s*["']([A-Za-z0-9_\-+/=.]{24,})["']'''
+secretGroup = 1
+entropy = 3
+keywords = ["access_token", "secretkey", "appkey"]

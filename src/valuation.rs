@@ -5,7 +5,7 @@
 //! 조회에 실패하면 네이버 현재가를 쓴다. EPS가 0 이하(적자)면 PER은 "-".
 //! 추정PER·추정EPS는 네이버 컨센서스 기준이라 국내 종목만 나온다.
 
-use std::{collections::HashMap, io::IsTerminal, time::Duration};
+use std::{collections::HashMap, io::IsTerminal};
 
 use anyhow::{bail, Result};
 use futures_util::{stream, StreamExt};
@@ -181,7 +181,7 @@ async fn toss_names_prices(
 }
 
 pub async fn run(o: Opts) -> Result<()> {
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
+    let http = toss_ticker::http::client(toss_ticker::http::READ_TIMEOUT)?;
     let http_ref = &http;
     let naver = stream::iter(o.symbols.iter().cloned())
         .map(|c| async move {

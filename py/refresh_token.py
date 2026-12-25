@@ -104,7 +104,10 @@ def request_new_token() -> dict[str, Any]:
         with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
+        # 서버가 요청 값을 그대로 돌려줘도 비밀값이 화면에 나오지 않게 가린다
         raw = exc.read().decode("utf-8", errors="replace")
+        for secret in (client_id, client_secret):
+            raw = raw.replace(secret, "***")
         try:
             detail = json.loads(raw)
         except json.JSONDecodeError:
@@ -138,7 +141,9 @@ def request_new_token() -> dict[str, Any]:
     token = payload.get("access_token")
     expires_in = payload.get("expires_in")
     if not isinstance(token, str) or not token:
-        raise TokenError("응답에 access_token이 없습니다: " + json.dumps(payload, ensure_ascii=False))
+        raise TokenError(
+            "응답에 access_token이 없습니다. 받은 항목: " + ", ".join(sorted(map(str, payload)))
+        )
     try:
         expires_in = int(expires_in)
     except (TypeError, ValueError):

@@ -4,7 +4,7 @@
 //! 수정주가 일봉에서 모든 종목이 함께 거래한 날짜만 골라 종가 수익률을 만들고, 모든 칸을 같은 기간으로 계산한다.
 //! 표본 공분산(n−1)이라 대각선(분산)의 제곱근은 `toss-ticker sd`·`histo`의 표준편차와 같은 정의다.
 
-use std::{collections::HashMap, io::IsTerminal, time::Duration};
+use std::{collections::HashMap, io::IsTerminal};
 
 use anyhow::{anyhow, bail, Result};
 use toss_ticker::candles::{fetch_daily_many, Candle};
@@ -233,7 +233,7 @@ fn correlation(cov: &[Vec<f64>]) -> Vec<Vec<Option<f64>>> {
 // ───────────────────────── 실행·출력 ─────────────────────────
 
 pub async fn run(mut o: Opts, mut auth: TokenCache) -> Result<()> {
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
+    let http = toss_ticker::http::client(toss_ticker::http::READ_TIMEOUT)?;
     if let Some((market, n)) = o.top {
         let mut list = marketcap::top(&http, market, n).await?;
         list.extend(o.symbols.into_iter().filter(|s| !list.contains(s)).collect::<Vec<_>>());

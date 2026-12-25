@@ -1,0 +1,30 @@
+# cargo-deny 설정: 취약점·라이선스·출처 검사. 로컬 실행: cargo deny --all-features check
+[graph]
+all-features = true
+
+[advisories]
+# RustSec 취약점은 모두 실패. 고칠 버전이 없어 당장 못 고치면 이유와 함께 ignore에 적는다
+yanked = "deny"
+ignore = []
+
+[licenses]
+# 지금 의존성에 실제로 쓰인 것만 허용한다. 새 라이선스가 들어오면 CI가 멈추므로 확인하고 추가할 것
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0", # webpki-roots (루트 인증서 목록)
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+]
+private = { ignore = true } # 이 저장소 자신 (publish = false)
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

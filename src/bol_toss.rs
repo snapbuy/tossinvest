@@ -3,7 +3,7 @@
 //! 토스 일봉과 현재가(GET /api/v1/prices)를 쓴다. 종목을 생략하면 관심종목(toss-ticker watch kr 목록).
 //! 옵션·계산·표 출력은 [`toss_ticker::bollinger`].
 
-use std::{collections::HashMap, io::IsTerminal, time::Duration};
+use std::{collections::HashMap, io::IsTerminal};
 
 use anyhow::{bail, Result};
 use toss_ticker::bollinger::{self, render, Line, Opts};
@@ -26,7 +26,7 @@ pub async fn run(mut o: Opts, mut auth: TokenCache) -> Result<()> {
             bail!("관심종목이 비어 있습니다. 종목을 적어 주세요\n\n{}", bollinger::usage());
         }
     }
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
+    let http = toss_ticker::http::client(toss_ticker::http::READ_TIMEOUT)?;
     let joined = o.symbols.join(",");
     let price_q = [("symbols", joined.as_str())];
     // 이름·현재가·일봉은 서로 기다리지 않게 동시에 받는다 (토큰을 먼저 받아 두면 갈래마다 다시 발급하지 않음)
