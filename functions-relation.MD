@@ -117,6 +117,16 @@ flowchart LR
 | 증권시장선 | `main → sml_toss::parse_args → sml_toss::run` | `pick_symbols → fetch_names → load_all → load_group → fetch_all`로 종목·시장 자료를 준비하고 `build / build_at → render`한다. 실시간 체결은 `parse_trade`와 `apply_live`를 거쳐 화면을 갱신한다. |
 | 관심종목 | `main → split_market → parse_args → run_local` | 목록 편집·조회는 로컬 경로에서 완료할 수 있다. 화면 조회는 `watch::run → Fetcher::rows`로 자료를 모으고 `build_row → sort_rows → render_table`한다. 실시간 체결은 `apply_trade`, REST 보충은 `merge_rest`가 반영한다. |
 
+### 화면 모듈의 파일 구성
+
+큰 화면 모듈은 책임별 하위 파일로 나눈다. 계산·그리기 파일은 통신이나 터미널 상태를 쓰지 않으므로 단위 테스트로 바로 검증할 수 있다. 바깥에서는 이전처럼 `sml::build`, `watch::Tech`, `chart::render`로 쓴다.
+
+| 모듈 | 본체에 남는 것 | 하위 파일 |
+| --- | --- | --- |
+| `src/sml.rs` | 옵션, 조회 결과 모으기, 화면 조립 | `calc` β·알파·궤적 계산, `render` 그래프·표, `keys` 키 입력 |
+| `src/watch.rs` | 목록 파일, 옵션, 시세 조회(`Fetcher`), 실행 루프 | `tech` RSI·이동평균 계산, `row` 응답 → 행·체결 반영, `table` 표 그리기 |
+| `src/chart.rs` | 옵션, 봉 조회, 체결 반영, 실행 루프 | `render` 캔들·선·거래량·시간 축 그리기 |
+
 ## toss-order 주문 흐름
 
 ```mermaid
