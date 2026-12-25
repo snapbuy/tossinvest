@@ -62,6 +62,8 @@ mod status;
 mod strategy;
 
 #[cfg(test)]
+mod http_tests;
+#[cfg(test)]
 #[path = "../../../tests/support/mock_http.rs"]
 mod mock_http;
 #[cfg(test)]

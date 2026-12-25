@@ -162,6 +162,19 @@ fn num(v: &Value) -> Option<f64> {
 /// `sdma <종목> [수량|all]`: 시장가로 (기본 매수가능 금액 전부) 사고, 체결되면 보유수량 전부를
 /// 평균단가 × (1+비용) × (1+σ) 지정가 매도 조건주문으로 자동 등록한다. 확인(`y`)은 한 번에 받는다.
 pub async fn sdma(api: &mut Api, a: &Args) -> Result<()> {
+    sdma_with(api, a, None, SDMA_FILL_WAIT, Duration::from_secs(1), confirm).await
+}
+
+/// `sigma`를 주면 일봉을 받지 않고 그 값을 쓴다. `fill_wait`는 체결을 기다리는 시간, `gap`은 조회 간격.
+/// 실제 명령은 항상 [`sdma`]를 거치고 테스트만 값을 바꾼다
+pub async fn sdma_with(
+    api: &mut Api,
+    a: &Args,
+    sigma: Option<SigmaTp>,
+    fill_wait: Duration,
+    gap: Duration,
+    ask: impl Fn(&str) -> Result<bool>,
+) -> Result<()> {
     let symbol = normalize_code(a.positional.first().ok_or_else(|| anyhow!("종목이 필요합니다\n\n{USAGE}"))?);
     if a.positional.len() > 2 {
         bail!("인자가 너무 많습니다: {:?} (sdma <종목> [수량|all] [--amount 금액])", &a.positional[2..]);
@@ -187,7 +200,10 @@ pub async fn sdma(api: &mut Api, a: &Args) -> Result<()> {
     let fee = fee_pct(a.fee.as_deref(), kr)?;
     let expire = expire_date(a.expire.as_deref(), today_kst())?;
 
-    let s = fetch_sigma(api, &symbol, k, fee, sigma_days(a)?).await?;
+    let s = match sigma {
+        Some(s) => s,
+        None => fetch_sigma(api, &symbol, k, fee, sigma_days(a)?).await?,
+    };
     println!("{}", s.detail(&symbol));
 
     let account = api.account(a.account).await?;
@@ -289,7 +305,7 @@ pub async fn sdma(api: &mut Api, a: &Args) -> Result<()> {
         println!("(체결 후) POST {COND_PATH}: 보유수량 전부, 평균단가 +{:.2}%에 매도", s.rate());
         return Ok(());
     }
-    if !confirm("\n시장가 매수 후 익절 매도 조건주문까지 자동으로 등록할까요?")? {
+    if !ask("\n시장가 매수 후 익절 매도 조건주문까지 자동으로 등록할까요?")? {
         println!("취소했습니다. 주문을 보내지 않았습니다.");
         return Ok(());
     }
@@ -304,8 +320,8 @@ pub async fn sdma(api: &mut Api, a: &Args) -> Result<()> {
     if let Ok(id) = crate::cli::check_id(&order_id) {
         let path = format!("/api/v1/orders/{id}");
         let started = std::time::Instant::now();
-        while started.elapsed() < SDMA_FILL_WAIT {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+        while started.elapsed() < fill_wait {
+            tokio::time::sleep(gap).await;
             if let Ok(o) = api.get(&path, &[], Some(account)).await {
                 if fill_state(&o).1 {
                     break;
@@ -324,7 +340,7 @@ pub async fn sdma(api: &mut Api, a: &Args) -> Result<()> {
     if held <= held_before + 1e-9 {
         println!(
             "\x1b[33m{}초 안에 체결이 확인되지 않아 익절 조건주문은 등록하지 않았습니다 (장 시작 전이면 장 시작 후 체결됩니다).\x1b[0m\n  체결 확인 후 직접 등록하세요: {manual}",
-            SDMA_FILL_WAIT.as_secs()
+            fill_wait.as_secs()
         );
         return Ok(());
     }

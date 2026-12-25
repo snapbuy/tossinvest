@@ -127,7 +127,19 @@ pub fn print_dry_run(body: &Value) -> Result<()> {
     Ok(())
 }
 
-pub async fn place(api: &mut Api, side: &str, a: &Args, mut body: Value, mut summary: String) -> Result<()> {
+pub async fn place(api: &mut Api, side: &str, a: &Args, body: Value, summary: String) -> Result<()> {
+    place_with(api, side, a, body, summary, confirm).await
+}
+
+/// `ask`는 확인을 받는 방법. 실제 명령은 항상 터미널 [`confirm`]이고 테스트만 바꾼다
+pub async fn place_with(
+    api: &mut Api,
+    side: &str,
+    a: &Args,
+    mut body: Value,
+    mut summary: String,
+    ask: impl Fn(&str) -> Result<bool>,
+) -> Result<()> {
     let symbol = body["symbol"].as_str().unwrap_or_default().to_string();
     let currency = if is_kr(&symbol) { "KRW" } else { "USD" };
 
@@ -207,7 +219,7 @@ pub async fn place(api: &mut Api, side: &str, a: &Args, mut body: Value, mut sum
     if a.dry_run {
         return print_dry_run(&body);
     }
-    if !confirm(&format!("\n위 내용으로 {side_ko} 주문을 전송할까요?"))? {
+    if !ask(&format!("\n위 내용으로 {side_ko} 주문을 전송할까요?"))? {
         println!("취소했습니다. 주문을 보내지 않았습니다.");
         return Ok(());
     }
@@ -265,6 +277,10 @@ pub async fn list(api: &mut Api, a: &Args) -> Result<()> {
 }
 
 pub async fn cancel(api: &mut Api, a: &Args) -> Result<()> {
+    cancel_with(api, a, confirm).await
+}
+
+pub async fn cancel_with(api: &mut Api, a: &Args, ask: impl Fn(&str) -> Result<bool>) -> Result<()> {
     let id =
         check_id(a.positional.first().ok_or_else(|| anyhow!("취소할 주문ID가 필요합니다 (toss-order list로 확인)"))?)?;
     let account = api.account(a.account).await?;
@@ -275,7 +291,7 @@ pub async fn cancel(api: &mut Api, a: &Args) -> Result<()> {
         println!("\n[dry-run] 전송하지 않음: POST {path}/cancel");
         return Ok(());
     }
-    if !confirm("이 주문을 취소할까요?")? {
+    if !ask("이 주문을 취소할까요?")? {
         println!("그대로 두었습니다.");
         return Ok(());
     }

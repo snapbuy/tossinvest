@@ -29,5 +29,5 @@ jobs:
       - name: clippy
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: test
-        # 네트워크·자격증명 없이 도는 단위 테스트만 있다 (실주문·토스 API 호출 없음)
+        # 단위 테스트와 127.0.0.1 모의 서버 통합 테스트 (자격증명·실주문·외부 API 호출 없음)
         run: cargo test --locked
