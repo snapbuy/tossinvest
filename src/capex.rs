@@ -5,7 +5,7 @@
 
 use anyhow::{bail, Result};
 
-use crate::cashflow::{self, month, Flow, Info, Statement, Unit, BLUE, BOLD, DIM, RED, RST};
+use crate::cashflow::{self, month, months_apart, Flow, Info, Statement, Unit, BLUE, BOLD, DIM, RED, RST};
 use crate::watch::{left, right};
 
 pub const USAGE: &str = "\
@@ -47,12 +47,6 @@ fn ratio(a: Option<f64>, b: Option<f64>) -> Option<f64> {
     (b > 0.0).then_some(a / b)
 }
 
-/// "2026-09-30" → 2026×12+9
-fn months(date: &str) -> Option<i32> {
-    let mut it = date.split('-').map(|x| x.parse::<i32>().ok());
-    Some(it.next()?? * 12 + it.next()??)
-}
-
 struct Row {
     label: String,
     flow: Flow,
@@ -66,7 +60,7 @@ fn rows(list: &[(String, Flow)], gap: i32) -> Vec<Row> {
     let mut prev: Option<&(String, Flow)> = None;
     for cur in list.iter().filter(|(_, f)| f.capex.is_some()) {
         let change = prev
-            .filter(|p| months(&cur.0).zip(months(&p.0)).is_some_and(|(a, b)| a - b == gap))
+            .filter(|p| months_apart(&p.0, &cur.0) == Some(gap))
             .and_then(|p| ratio(spent(&cur.1), spent(&p.1)))
             .map(|r| r - 1.0);
         out.push(Row { label: month(&cur.0).to_string(), flow: cur.1.clone(), change });
@@ -140,11 +134,7 @@ fn summary(s: &Statement, years: &[Row], info: &Info, u: &Unit) -> Vec<String> {
     out.push(line);
     // 계절을 타는 회사가 많아 최근 분기는 1년 전 같은 분기와 비교
     if let Some((d, f)) = s.quarterly.iter().rev().find(|(_, f)| f.capex.is_some()) {
-        let year_ago = s
-            .quarterly
-            .iter()
-            .find(|(p, _)| months(d).zip(months(p)).is_some_and(|(a, b)| a - b == 12))
-            .map(|(_, f)| f);
+        let year_ago = s.quarterly.iter().find(|(p, _)| months_apart(p, d) == Some(12)).map(|(_, f)| f);
         if let (Some(v), Some(r)) = (spent(f), ratio(spent(f), year_ago.and_then(spent))) {
             out.push(format!("최근 분기({}) {}, 1년 전 같은 분기 대비 {}", month(d), u.with_label(v), pct(r - 1.0)));
         }
