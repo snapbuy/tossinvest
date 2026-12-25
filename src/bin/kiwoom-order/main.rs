@@ -6,6 +6,7 @@
 //!   kiwoom-order sell <종목> <수량|all> [-p 가격]        매도 (all은 매도가능수량 전부)
 //!   kiwoom-order sdma [기간] <종목> [수량|all]           시장가 매수 → 체결되면 보유 전량을 σ 익절 지정가로 매도
 //!   kiwoom-order cancel <주문번호> [종목]                미체결 잔량 전부 취소
+//!   kiwoom-order log [-n N] / resolve <기록번호>         주문 기록 보기 / 확인한 불명 주문 풀기
 //!
 //! 항상 실전 서버(`api.kiwoom.com`)만 쓴다. `KIWOOM_MOCK`은 보지 않고, 모의투자 키면 오류로 끝낸다.
 //! 키는 `KIWOOM_REAL_APP_KEY`·`KIWOOM_REAL_SECRET_KEY`, 없으면 `KIWOOM_APP_KEY`·`KIWOOM_SECRET_KEY`.
@@ -13,8 +14,9 @@
 //! 안전장치:
 //!   - 주문·취소는 내용을 보여준 뒤 터미널에서 직접 `y`를 입력해야 전송된다. 표준입력이 터미널이 아니면
 //!     (파이프, 스크립트, AI 에이전트 등) 거부한다. 확인 생략 옵션은 일부러 두지 않음.
-//!   - 키움 주문에는 멱등성 키가 없다. 응답을 못 받은 주문은 다시 보내지 않고, 접수됐을 수 있으니
-//!     `status`로 확인하라고 안내한다.
+//!   - 키움 주문에는 멱등성 키가 없다. 그래서 모든 주문·취소를 보내기 전에 기록하고(`log`), 결과가 불명확한 주문은
+//!     다시 보내지 않으며 `resolve`로 풀 때까지 같은 종목·방향의 새 주문도 막는다. toss-order와 같은 규칙
+//!     (docs/order-safety.md)
 //!
 //! 코드 구성: api.rs 조회 TR·값 해석, status.rs 계좌 화면, order.rs 주문·취소,
 //! sdma.rs 시장가 매수 후 σ 익절 매도.
@@ -24,8 +26,18 @@ mod order;
 mod sdma;
 mod status;
 
+#[cfg(test)]
+mod http_tests;
+#[cfg(test)]
+#[path = "../../../tests/support/mock_http.rs"]
+mod mock_http;
+#[cfg(test)]
+#[path = "../../../tests/support/order_rules.rs"]
+mod order_rules;
+
 use anyhow::{bail, Result};
 use toss_ticker::kiwoom::{is_wrong_server, ticker_running, try_index_lock, Config, TokenManager};
+use toss_ticker::order_safety::{confirm, require_terminal, Journal};
 
 const HELP: &str = "\
 키움증권 실계좌 조회·주문
@@ -38,6 +50,8 @@ const HELP: &str = "\
   kiwoom-order sdma [기간] <종목> [수량|all]        시장가 매수(기본: 현금으로 살 수 있는 만큼) → 체결되면
                                                    보유 전량을 평균단가 × (1+비용) × (1+σ) 지정가로 매도
   kiwoom-order cancel <주문번호> [종목]             미체결 잔량 전부 취소 (번호는 status로 확인)
+  kiwoom-order log [-n 개수]                       이 컴퓨터에서 보낸 주문 기록과 결과
+  kiwoom-order resolve <기록번호>                  접수 여부를 모르는 주문을 직접 확인한 뒤 풀기
 
   종목              국내 6자리 코드(005930) 또는 미국 티커(NVDA, 거래소 지정은 NY:IBM)
   -p, --price P     지정가 (국내 원, 미국 달러)
@@ -51,6 +65,7 @@ sdma의 매도 지정가는 당일만 유효합니다 (키움 API에 조건주�
 σ 값만 보기 (주문 없음): kiwoom-ticker sd [기간] <종목...>
 
 주문·취소는 터미널에서 y를 직접 입력해야 전송됩니다.
+결과를 확인하지 못한 주문이 있으면 resolve로 풀 때까지 같은 종목·방향의 주문을 보내지 않습니다.
 
 환경변수: KIWOOM_REAL_APP_KEY, KIWOOM_REAL_SECRET_KEY (실전투자 키)
          둘 다 없으면 KIWOOM_APP_KEY, KIWOOM_SECRET_KEY를 씀
@@ -102,6 +117,13 @@ async fn login() -> Result<TokenManager> {
 async fn main() -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let journal = || Journal::from_env("kiwoom-order", "`kiwoom-order status`와 키움 앱의 주문내역(체결 포함)");
+    // 주문 기록 명령은 인증도 네트워크도 필요 없다
+    match args.first().map(String::as_str) {
+        Some("log") => return journal()?.print_log(&args[1..]),
+        Some("resolve") => return journal()?.resolve(&args[1..], confirm),
+        _ => {}
+    }
     let cmd = parse(&args)?;
     match &cmd {
         Cmd::Help => {
@@ -111,17 +133,18 @@ async fn main() -> Result<()> {
         // 확인을 받을 수 없으면 조회도 하기 전에 멈춘다
         Cmd::Order(order::Req { dry_run: false, .. })
         | Cmd::Sdma(sdma::SdmaReq { dry_run: false, .. })
-        | Cmd::Cancel(order::CancelReq { dry_run: false, .. }) => order::require_terminal()?,
+        | Cmd::Cancel(order::CancelReq { dry_run: false, .. }) => require_terminal()?,
         _ => {}
     }
+    let journal = journal()?;
     let tokens = login().await?;
     let result = match &cmd {
         Cmd::Help => Ok(()),
         Cmd::Status => status::status(&tokens).await,
         Cmd::Balance => status::balance(&tokens).await,
-        Cmd::Order(r) => order::order(&tokens, r).await,
-        Cmd::Sdma(r) => sdma::sdma(&tokens, r).await,
-        Cmd::Cancel(r) => order::cancel(&tokens, r).await,
+        Cmd::Order(r) => order::order(&tokens, &journal, r).await,
+        Cmd::Sdma(r) => sdma::sdma(&tokens, &journal, r).await,
+        Cmd::Cancel(r) => order::cancel(&tokens, &journal, r).await,
     };
     // 같은 키를 쓰는 kiwoom-ticker·sml 지수 창이 떠 있으면 토큰을 같이 쓰고 있을 수 있어 폐기하지 않는다
     if !ticker_running() && try_index_lock().is_some() {

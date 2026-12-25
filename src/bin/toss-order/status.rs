@@ -458,7 +458,7 @@ async fn cancel_orders(api: &mut Api, account: i64, orders: &[Value]) -> String 
             errs.push(format!("{id}: 주문ID 형식 오류"));
             continue;
         };
-        match api.post(&format!("/api/v1/orders/{id}/cancel"), account, &json!({})).await {
+        match crate::order::send_cancel(api, account, o, id).await {
             Ok(_) => ok += 1,
             Err(e) => errs.push(format!("{id}: {e:#}")),
         }

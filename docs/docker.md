@@ -26,5 +26,5 @@ docker run --rm -it --env-file .env -v toss-data:/data toss-ticker watch
   (Linux 호스트에선 컨테이너 사용자(uid 10001)가 읽을 수 있어야 합니다).
 - 화면을 갱신하는 모드(시세, `watch`, `sml`, `chart`)와 `toss-order`의 `y` 확인은 TTY가 필요하므로 `-it`를 붙이세요.
 - Apple Silicon Mac에서도 그대로 빌드됩니다(arm64 이미지). x86 서버용은 `docker buildx build --platform linux/amd64 -t toss-ticker .`
-- 토큰은 `toss-data` 볼륨(`/data/token`)에 저장됩니다. 웹소켓 허브는 컨테이너마다 따로 생기므로 컨테이너는 2개까지만 띄우세요
+- 토큰은 `toss-data` 볼륨(`/data/token`)에, 주문 기록은 `/data/orders`에 저장됩니다. 웹소켓 허브는 컨테이너마다 따로 생기므로 컨테이너는 2개까지만 띄우세요
   ([이유](websocket.md#토스-연결과-허브)).
