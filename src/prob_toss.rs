@@ -94,7 +94,7 @@ fn screen(items: &[Item], o: &prob::Opts, color: bool, live: bool) -> String {
 }
 
 pub async fn run(o: prob::Opts, mut auth: TokenCache) -> Result<()> {
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
+    let http = toss_ticker::http::client(toss_ticker::http::READ_TIMEOUT)?;
     let tty = std::io::stdout().is_terminal();
     let color = tty && std::env::var_os("NO_COLOR").is_none();
     // 이름은 한 번에, 일봉은 종목별로, 둘은 서로 기다리지 않게 동시에 받는다

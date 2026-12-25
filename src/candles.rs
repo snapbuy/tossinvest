@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use anyhow::Result;
 use serde_json::Value;
 
-use crate::{api_get_token_with, is_not_found, is_unauthorized, GetOpts, TokenCache};
+use crate::{api_get_token_with, is_not_found, GetOpts, TokenCache};
 
 /// 한 번 요청에 받을 수 있는 최대 봉 수
 pub const PAGE: usize = 200;
@@ -54,15 +54,7 @@ pub async fn fetch_daily(
     symbol: &str,
     count: usize,
 ) -> Result<Vec<Candle>> {
-    let token = auth.get().await?;
-    match fetch_daily_cached(http, &token, symbol, count).await {
-        Err(e) if is_unauthorized(&e) => {
-            auth.invalidate();
-            let token = auth.get().await?;
-            fetch_daily_cached(http, &token, symbol, count).await
-        }
-        r => r,
-    }
+    crate::with_token(auth, |token| async move { fetch_daily_cached(http, &token, symbol, count).await }).await
 }
 
 /// 여러 종목의 일봉 count개를 동시에(최대 `concurrency`개) 디스크 캐시를 써서 받는다. 결과는 `symbols` 순서 그대로.

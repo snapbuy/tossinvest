@@ -213,7 +213,7 @@ impl TokenCache {
 
     pub fn with_store(client_id: String, client_secret: String, store: Option<TokenStore>) -> Self {
         Self {
-            http: reqwest::Client::builder().timeout(Duration::from_secs(15)).build().unwrap_or_default(),
+            http: crate::http::client(crate::http::LONG_TIMEOUT).expect("reqwest 클라이언트 생성"),
             client_id,
             client_secret,
             token: None,

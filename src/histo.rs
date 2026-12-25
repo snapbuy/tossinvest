@@ -3,7 +3,7 @@
 //! 일봉 N+1개(수정주가)를 받아 하루 수익률 N개를 만들고, 0%를 경계로 같은 폭의 구간에 나눠 세로 막대로 그린다.
 //! 같은 평균·표준편차의 정규분포라면 구간마다 몇 번이 기대되는지를 `─`로 겹쳐 그려 꼬리가 두꺼운지 보이게 한다.
 
-use std::{io::IsTerminal, time::Duration};
+use std::io::IsTerminal;
 
 use anyhow::{anyhow, bail, Result};
 use toss_ticker::{candles::Candle, is_kr, normalize_code, prob::norm_cdf, with_commas, TokenCache};
@@ -445,7 +445,7 @@ pub fn render(title: &str, rs: &[Ret], bin: Option<f64>, v: &View) -> String {
 // ───────────────────────── 실행 ─────────────────────────
 
 pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
+    let http = toss_ticker::http::client(toss_ticker::http::READ_TIMEOUT)?;
     let tty = std::io::stdout().is_terminal();
     let (cols, rows) = chart::term_size();
     // 제목 3줄 + x축·라벨·최근·범례 4줄 + 통계 6줄 + 프롬프트 1줄을 뺀 높이

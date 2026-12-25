@@ -319,7 +319,7 @@ fn render(
 // ───────────────────────── 루프 ─────────────────────────
 
 pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
+    let http = toss_ticker::http::client(toss_ticker::http::READ_TIMEOUT)?;
     let count = o.count.to_string();
     let exclude = o.exclude_caution.to_string();
     let tty = std::io::stdout().is_terminal();
