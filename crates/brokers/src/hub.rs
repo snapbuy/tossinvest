@@ -43,8 +43,10 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
 };
 
-use crate::file::{atomic_write, Kind};
-use crate::{ws_error_is_auth, ws_error_is_benign, ApiError, TokenCache, TokenStore, MAX_SUBS_PER_CONN, WS_URL};
+use crate::auth::{TokenCache, TokenStore};
+use crate::ws::{ws_error_is_auth, ws_error_is_benign, MAX_SUBS_PER_CONN, WS_URL};
+use tossinvest_core::file::{atomic_write, Kind};
+use tossinvest_core::http::ApiError;
 
 /// 토스 웹소켓 또는 로컬 허브 연결 (둘 다 같은 타입)
 pub type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;

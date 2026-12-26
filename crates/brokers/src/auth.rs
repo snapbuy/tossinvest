@@ -6,8 +6,8 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::file::{atomic_write, Kind};
-use crate::http::{read_body, redact};
+use tossinvest_core::file::{atomic_write, Kind};
+use tossinvest_core::http::{read_body, redact};
 
 pub const TOKEN_URL: &str = "https://openapi.tossinvest.com/oauth2/token";
 
@@ -214,7 +214,7 @@ impl TokenCache {
 
     pub fn with_store(client_id: String, client_secret: String, store: Option<TokenStore>) -> Self {
         Self {
-            http: crate::http::client(crate::http::LONG_TIMEOUT).expect("reqwest 클라이언트 생성"),
+            http: tossinvest_core::http::client(tossinvest_core::http::LONG_TIMEOUT).expect("reqwest 클라이언트 생성"),
             client_id,
             client_secret,
             token_url: TOKEN_URL.to_string(),

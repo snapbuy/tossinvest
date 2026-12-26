@@ -3,6 +3,7 @@
 //! - [`candle`]: 봉(OHLCV) 하나
 //! - [`date`]: 날짜 변환, 시장별 현지 시각과 장 시간
 //! - [`file`]: 임시 파일에 쓰고 바꿔 넣는 파일 저장
+//! - [`finance`]: 재무 자료형 (현금흐름표, 종목 정보, EPS)
 //! - [`http`]: 모든 제공자의 HTTP 공통 계층 (시간 제한, 오류 분류, 조회 재시도, 요청 간격)
 //! - [`order_lookup`]: 불명 주문을 풀기 전에 증권사 주문 내역과 견주기
 //! - [`order_safety`]: 실계좌 주문 공통 안전 규칙: 확인, 결과 판정, 주문 기록, 재전송 차단 (toss-order·kiwoom-order 공용)
@@ -15,6 +16,7 @@
 pub mod candle;
 pub mod date;
 pub mod file;
+pub mod finance;
 pub mod http;
 pub mod order_lookup;
 pub mod order_safety;

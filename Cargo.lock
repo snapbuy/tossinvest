@@ -1211,6 +1211,21 @@ dependencies = [
  "futures-util",
  "reqwest",
  "rustls",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tossinvest-brokers",
+ "tossinvest-core",
+]
+
+[[package]]
+name = "tossinvest-brokers"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",

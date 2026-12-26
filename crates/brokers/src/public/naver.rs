@@ -4,13 +4,13 @@
 //! 미국: GET https://api.stock.naver.com/stock/{로이터코드}/basic → stockItemTotalInfos[code=eps]
 //!   로이터코드는 거래소마다 접미사가 달라서(NYSE는 없음, 나스닥 .O, 아멕스 .K) 차례로 시도한다.
 //!   BRK.B 같은 클래스주는 네이버에서 BRKb로 쓴다.
-//! PER은 받은 EPS와 화면의 현재가로 계산한다(현재가 ÷ EPS) — 실시간 체결에 맞춰 같이 바뀜.
 
 use anyhow::{anyhow, Result};
 use futures_util::{stream, StreamExt};
 use serde_json::Value;
-use toss_ticker::http::{get_public, Provider, Retry};
-use toss_ticker::is_kr;
+use tossinvest_core::finance::{Info, Snapshot};
+use tossinvest_core::http::{get_public, Provider, Retry};
+use tossinvest_core::symbol::is_kr;
 
 const CONCURRENCY: usize = 8;
 
@@ -70,17 +70,6 @@ pub async fn fetch_eps(http: &reqwest::Client, code: &str) -> Result<Option<f64>
     Err(last_err)
 }
 
-/// `per`·`eps` 명령에 쓰는 한 종목의 네이버 지표
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Snapshot {
-    pub name: String,
-    /// 네이버 현재가 (토스 현재가를 못 받을 때 씀)
-    pub price: Option<f64>,
-    pub eps: Option<f64>,
-    /// 추정 EPS (국내 컨센서스, 해외는 없음)
-    pub cns_eps: Option<f64>,
-}
-
 /// 응답 JSON → Snapshot. 국내는 integration + basic(현재가) 두 응답, 해외는 basic 하나
 pub fn parse_snapshot(info: &Value, basic: &Value) -> Snapshot {
     let list = if info["totalInfos"].is_array() { &info["totalInfos"] } else { &info["stockItemTotalInfos"] };
@@ -113,6 +102,67 @@ pub async fn fetch_snapshot(http: &reqwest::Client, code: &str) -> Result<Snapsh
     Err(last_err)
 }
 
+/// "1,075조 1,306억", "3조 4,039억 USD" → 숫자
+pub fn parse_korean_amount(s: &str) -> Option<f64> {
+    let (mut total, mut digits) = (0.0, String::new());
+    for c in s.chars() {
+        let unit = match c {
+            '0'..='9' | '.' => {
+                digits.push(c);
+                continue;
+            }
+            '조' => 1e12,
+            '억' => 1e8,
+            '만' => 1e4,
+            _ => continue,
+        };
+        total += digits.parse::<f64>().ok()? * unit;
+        digits.clear();
+    }
+    (total > 0.0).then_some(total)
+}
+
+/// 네이버 국내 업종 코드 중 은행·증권·손해보험·생명보험·카드
+const KR_FINANCIAL: [&str; 5] = ["301", "321", "315", "330", "337"];
+
+/// 국내는 integration + basic, 해외는 basic을 둘 다 넘긴다
+pub fn parse_info(info: &Value, basic: &Value) -> Info {
+    let kr = info["totalInfos"].is_array();
+    let list = if kr { &info["totalInfos"] } else { &info["stockItemTotalInfos"] };
+    let currency = if kr { Some("KRW") } else { info["currencyType"]["code"].as_str() };
+    let cap = find_info_str(list, "marketValue").and_then(parse_korean_amount);
+    let financial = match info["industryCode"].as_str() {
+        Some(c) => KR_FINANCIAL.contains(&c),
+        None => info["industryCodeType"]["industryGroupKor"]
+            .as_str()
+            .is_some_and(|g| ["은행", "보험", "증권", "투자", "대출"].iter().any(|k| g.contains(k))),
+    };
+    Info {
+        name: info["stockName"].as_str().or(basic["stockName"].as_str()).unwrap_or_default().to_string(),
+        cap: cap.zip(currency.map(String::from)),
+        financial,
+        kosdaq: basic["stockExchangeType"]["code"].as_str() == Some("KQ"),
+    }
+}
+
+/// 한 종목의 이름·시가총액·업종. 못 받으면 빈 값
+pub async fn fetch_info(http: &reqwest::Client, code: &str) -> Info {
+    if is_kr(code) {
+        let base = format!("https://m.stock.naver.com/api/stock/{code}");
+        let (info_url, basic_url) = (format!("{base}/integration"), format!("{base}/basic"));
+        let (info, basic) = tokio::join!(get_json(http, &info_url), get_json(http, &basic_url));
+        return parse_info(&info.unwrap_or(Value::Null), &basic.unwrap_or(Value::Null));
+    }
+    for c in us_candidates(code) {
+        if let Ok(v) = get_json(http, &format!("https://api.stock.naver.com/stock/{c}/basic")).await {
+            if v["reutersCode"].is_string() {
+                return parse_info(&v, &v);
+            }
+        }
+    }
+    Info::default()
+}
+
 /// 여러 종목 EPS를 동시에 조회. 조회에 성공한 종목만 (코드, EPS) 돌려줌
 pub async fn fetch_many(http: &reqwest::Client, codes: &[String]) -> Vec<(String, Option<f64>)> {
     stream::iter(codes.iter().cloned())
@@ -124,12 +174,6 @@ pub async fn fetch_many(http: &reqwest::Client, codes: &[String]) -> Vec<(String
         .filter_map(|(c, r)| async move { r.ok().map(|e| (c, e)) })
         .collect()
         .await
-}
-
-/// PER = 현재가 ÷ EPS. EPS가 0 이하(적자)면 의미가 없어 None
-pub fn per(price: Option<f64>, eps: Option<f64>) -> Option<f64> {
-    let (p, e) = (price?, eps?);
-    (e > 0.0).then_some(p / e)
 }
 
 #[cfg(test)]
@@ -179,9 +223,19 @@ mod tests {
     }
 
     #[test]
-    fn per_from_price_and_eps() {
-        assert!((per(Some(174800.0), Some(31809.0)).unwrap() - 5.495).abs() < 0.01);
-        assert_eq!(per(Some(100.0), Some(-3.0)), None);
-        assert_eq!(per(None, Some(3.0)), None);
+    fn parses_naver_info() {
+        assert_eq!(parse_korean_amount("1,075조 1,306억"), Some(1075.1306e12));
+        assert_eq!(parse_korean_amount("3조 4,039억 USD"), Some(3.4039e12));
+        assert_eq!(parse_korean_amount("-"), None);
+        let kr = json!({"stockName": "KB금융", "industryCode": "301",
+            "totalInfos": [{"code": "marketValue", "value": "50조 9,686억"}]});
+        let i = parse_info(&kr, &json!({"stockExchangeType": {"code": "KS"}}));
+        assert_eq!((i.name.as_str(), i.financial, i.kosdaq), ("KB금융", true, false));
+        assert_eq!(i.cap, Some((50.9686e12, "KRW".into())));
+        let us = json!({"stockName": "엔비디아", "currencyType": {"code": "USD"},
+            "industryCodeType": {"industryGroupKor": "반도체"},
+            "stockItemTotalInfos": [{"code": "marketValue", "value": "3조 4,039억 USD"}]});
+        let i = parse_info(&us, &us);
+        assert_eq!((i.financial, i.cap), (false, Some((3.4039e12, "USD".into()))));
     }
 }

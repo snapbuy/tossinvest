@@ -21,6 +21,7 @@ use serde_json::Value;
 use tokio::time::interval;
 use toss_ticker::file::{atomic_write, Kind};
 use toss_ticker::live::{Background, Event, Live};
+use toss_ticker::public::naver;
 pub use toss_ticker::watchlist::{load, load_market, market_path, split_codes, split_market, valid_code, Market};
 use toss_ticker::{normalize_code, trade_declaration, TokenCache, MAX_SUBS_PER_CONN};
 
@@ -33,7 +34,6 @@ pub use table::{fit_height, footnote, render_table};
 pub use tech::{Tech, LONG_RSI_PERIOD, MA_PERIOD, RSI_PERIOD, SHORT_MAS};
 
 use crate::chart::term_size;
-use crate::fundamentals;
 use toss_ticker::text::fit_screen;
 use toss_ticker::{api_get, api_get_token, fetch_all};
 
@@ -338,7 +338,7 @@ impl Fetcher {
             if eps_due.is_empty() {
                 Vec::new()
             } else {
-                fundamentals::fetch_many(&naver, &eps_due).await
+                naver::fetch_many(&naver, &eps_due).await
             }
         };
         let (eps, (prices, price_err)) = tokio::join!(eps_fut, self.fetch_toss(codes));

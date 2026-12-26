@@ -12,15 +12,14 @@
 //! 끊기거나 밀려나면([`Board::kiwoom_off`]) 다시 네이버로 돌아간다. 장이 닫혀 `0J`가 오지 않는 동안은 네이버 값.
 //! 선물과 미국 지수는 키움 API에 없어서 계속 네이버·야후.
 //!
-//! 상자의 상태([`Board`])는 `tossinvest-core`에 있고, 받아 오기는 `fetch`, 그리기는 `render`가 맡는다.
+//! 상자의 상태([`Board`])는 `tossinvest-core`에 있고, 받아 오기는 `tossinvest-brokers`의 `public::quotes`, 그리기는 `render`가 맡는다.
 
-pub mod fetch;
 pub mod render;
 
-pub use fetch::{
+pub use render::{beside, render};
+pub use tossinvest_brokers::public::quotes::{
     apply_kiwoom, client, parse_fx, refresh, FX_PATH, FX_POLL_SECS, FX_QUERY, KIWOOM_INDEX_TYPE, KR, POLL_SECS, US,
 };
-pub use render::{beside, render};
 pub use tossinvest_core::quotes::*;
 
 #[cfg(test)]
@@ -30,10 +29,10 @@ mod tests {
     use anyhow::anyhow;
     use serde_json::Value;
 
-    use super::fetch::{parse, parse_basic, parse_kiwoom_index, parse_yahoo};
     use super::render::kst_time;
     use super::*;
     use crate::text::vis_w;
+    use tossinvest_brokers::public::quotes::{parse, parse_basic, parse_kiwoom_index, parse_yahoo};
 
     fn sample() -> Value {
         serde_json::json!({"pollingInterval":7000,"datas":[{

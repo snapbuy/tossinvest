@@ -14,7 +14,7 @@
 //!
 //! ```no_run
 //! # async fn demo() -> anyhow::Result<()> {
-//! use toss_ticker::kiwoom::{Config, Event, Realtime, TokenManager};
+//! use tossinvest_brokers::kiwoom::{Config, Event, Realtime, TokenManager};
 //! let _ = rustls::crypto::ring::default_provider().install_default();
 //! let cfg = Config::from_env()?;
 //! let tokens = TokenManager::new(cfg.clone());
@@ -40,10 +40,10 @@ use tokio::time::{timeout, Instant};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 use crate::auth::unix_now;
-use crate::date::days_from_civil;
-use crate::http::{read_body, redact, ApiError, ErrorKind, Pacer, Provider};
+use tossinvest_core::date::days_from_civil;
+use tossinvest_core::http::{read_body, redact, ApiError, ErrorKind, Pacer, Provider};
 
-pub use crate::http::Rejected;
+pub use tossinvest_core::http::Rejected;
 
 pub const REST_BASE: &str = "https://api.kiwoom.com";
 pub const MOCK_REST_BASE: &str = "https://mockapi.kiwoom.com";
@@ -248,7 +248,7 @@ pub fn is_no_symbol(msg: &str) -> bool {
     msg.contains("1903")
 }
 
-pub use crate::value::parse_num as num;
+pub use tossinvest_core::value::parse_num as num;
 
 // ───────────────────────── 토큰 ─────────────────────────
 
@@ -357,12 +357,12 @@ impl TokenManager {
 
     /// REST 주소를 직접 정한다 (테스트용 가짜 서버)
     pub fn with_base(cfg: Config, base: &str) -> Self {
-        Self::with_base_timeout(cfg, base, crate::http::LONG_TIMEOUT)
+        Self::with_base_timeout(cfg, base, tossinvest_core::http::LONG_TIMEOUT)
     }
 
     /// [`with_base`](Self::with_base)에 요청 시간 제한까지 정한다 (테스트용)
     pub fn with_base_timeout(cfg: Config, base: &str, timeout: Duration) -> Self {
-        let http = crate::http::client(timeout).expect("reqwest 클라이언트 생성");
+        let http = tossinvest_core::http::client(timeout).expect("reqwest 클라이언트 생성");
         Self {
             cfg,
             base: base.to_string(),
@@ -968,7 +968,7 @@ mod tests {
 
     #[test]
     fn rejections_are_classified() {
-        let kind = |code, msg: &str| crate::http::kind(&rejected("ka10001", code, msg).into());
+        let kind = |code, msg: &str| tossinvest_core::http::kind(&rejected("ka10001", code, msg).into());
         assert_eq!(kind(5, "[1700:허용된 요청 개수를 초과하였습니다]"), ErrorKind::RateLimited);
         assert_eq!(kind(8005, "Token이 유효하지 않습니다"), ErrorKind::Unauthorized);
         assert_eq!(kind(3, "주문번호 1700"), ErrorKind::Other);

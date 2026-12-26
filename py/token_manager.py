@@ -1,6 +1,6 @@
 """토스 액세스 토큰 발급과 공유 파일 관리. 직접 실행하려면 refresh_token.py를 쓴다.
 
-새 토큰을 발급하면 이전 토큰이 끊기므로, Rust 프로그램(src/auth.rs의 TokenStore)과 같은 파일·잠금을 쓴다.
+새 토큰을 발급하면 이전 토큰이 끊기므로, Rust 프로그램(crates/brokers/src/auth.rs의 TokenStore)과 같은 파일·잠금을 쓴다.
 """
 
 import fcntl

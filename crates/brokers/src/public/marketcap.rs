@@ -3,16 +3,16 @@
 //! 토스 Open API에는 시가총액 순위가 없어서 실행할 때 네이버 증권에서 받는다.
 //!   국내: GET https://m.stock.naver.com/api/stocks/marketValue/{KOSPI|KOSDAQ}
 //!   미국: GET https://api.stock.naver.com/stock/exchange/{NASDAQ|NYSE}/marketValue
-//! 고르는 기준은 `watch kr`·`watch us`의 기본 목록(`toss_ticker::watchlist`)과 같다:
+//! 고르는 기준은 `watch kr`·`watch us`의 기본 목록(`tossinvest_core::watchlist`)과 같다:
 //! 국내는 코스피·코스닥 합산에서 우선주·ETF 제외, 미국은 해외 기업 제외, 한 회사는 한 종목만.
 
 use anyhow::{bail, Context, Result};
 use futures_util::future::try_join_all;
 use serde_json::Value;
-use toss_ticker::is_kr;
-use toss_ticker::watchlist::{valid_code, Market, KR_TOP30, US_TOP30};
+use tossinvest_core::symbol::is_kr;
+use tossinvest_core::watchlist::{valid_code, Market, KR_TOP30, US_TOP30};
 
-use crate::fundamentals::get_json;
+use super::naver::get_json;
 
 pub const MAX_TOP: usize = 100;
 /// 한 번에 받을 수 있는 최대 종목 수
