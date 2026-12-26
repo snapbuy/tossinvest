@@ -10,7 +10,7 @@ use crate::balance::{current_ratio, debt_ratio, liabilities, net_cash, ASSETS, E
 use crate::cashflow::{self, month, months_apart, series_types, Info, Unit, BOLD, DIM, RST};
 use crate::income::{margin, REVENUE};
 use crate::statement::{self, growth, percent, table, unit, Items, Kind, Line, Period};
-use crate::watch::left;
+use toss_ticker::text::pad;
 
 pub const USAGE: &str = "\
 사용법: toss-ticker fds <종목...>
@@ -227,7 +227,7 @@ pub fn render(code: &str, info: &Info, s: &Items, color: bool) -> Result<String>
         out += &format!("{bold}요약{rst}\n");
         for (topic, text, cmd) in notes {
             let more = if cmd.is_empty() { String::new() } else { format!("  {dim}→ {cmd}{rst}") };
-            out += &format!("  {}{text}{more}\n", left(topic, 8));
+            out += &format!("  {}{text}{more}\n", pad(topic, 8));
         }
     }
     out += &format!("{dim}→ 뒤는 자세히 보는 명령. 자료: 야후 파이낸스, 시가총액은 네이버 증권{rst}\n");

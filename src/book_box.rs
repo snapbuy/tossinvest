@@ -16,6 +16,7 @@
 
 use std::io::Write;
 
+use crate::text::{clip, pad, rpad, vis_w};
 use crate::with_commas;
 
 pub const RED: &str = "\x1b[31m"; // 한국식: 상승·매수 빨강
@@ -112,53 +113,6 @@ pub fn fmt_qty(v: f64) -> String {
 }
 
 // ───────────────────────── 폭 계산 ─────────────────────────
-
-/// 한글 등 넓은 글자는 2칸 (색 코드는 0칸)
-pub fn vis_w(s: &str) -> usize {
-    let mut w = 0;
-    let mut esc = false;
-    for ch in s.chars() {
-        if esc {
-            esc = !ch.is_ascii_alphabetic();
-            continue;
-        }
-        if ch == '\x1b' {
-            esc = true;
-            continue;
-        }
-        let c = ch as u32;
-        let wide = (0x1100..=0x115F).contains(&c)
-            || (0x2E80..=0xA4CF).contains(&c)
-            || (0xAC00..=0xD7A3).contains(&c)
-            || (0xF900..=0xFAFF).contains(&c)
-            || (0xFF00..=0xFF60).contains(&c);
-        w += if wide { 2 } else { 1 };
-    }
-    w
-}
-
-/// 표시 폭 w로 오른쪽 채움 (넘치면 그대로)
-pub fn pad(s: &str, w: usize) -> String {
-    format!("{s}{}", " ".repeat(w.saturating_sub(vis_w(s))))
-}
-
-/// 표시 폭 w로 왼쪽 채움 (오른쪽 맞춤)
-pub fn rpad(s: &str, w: usize) -> String {
-    format!("{}{s}", " ".repeat(w.saturating_sub(vis_w(s))))
-}
-
-/// 색 없는 문자열을 표시 폭 w까지 자르기
-pub fn clip(s: &str, w: usize) -> String {
-    let mut out = String::new();
-    for ch in s.chars() {
-        let mut buf = [0u8; 4];
-        if vis_w(&out) + vis_w(ch.encode_utf8(&mut buf)) > w {
-            break;
-        }
-        out.push(ch);
-    }
-    out
-}
 
 // ───────────────────────── 상자 ─────────────────────────
 

@@ -14,6 +14,7 @@
 
 use anyhow::{anyhow, bail, Result};
 
+use crate::text::{pad, rpad, vis_w};
 use crate::{candles::Candle, with_commas};
 
 const DEFAULT_DAYS: usize = 750;
@@ -335,19 +336,6 @@ pub fn session_left(kr: bool, now: i64) -> Option<f64> {
 
 // ───────────────────────── 화면 ─────────────────────────
 
-/// 터미널 표시 폭 (한글 등 넓은 글자는 2칸)
-fn disp_w(s: &str) -> usize {
-    s.chars().map(|c| if c >= '\u{1100}' { 2 } else { 1 }).sum()
-}
-
-fn pad(s: &str, w: usize) -> String {
-    format!("{s}{}", " ".repeat(w.saturating_sub(disp_w(s))))
-}
-
-fn lpad(s: &str, w: usize) -> String {
-    format!("{}{s}", " ".repeat(w.saturating_sub(disp_w(s))))
-}
-
 fn price_text(x: f64, krw: bool) -> String {
     if krw {
         let r = format!("{x:.0}");
@@ -431,7 +419,7 @@ pub fn render(title: &str, cs: &[Candle], targets: &[f64], stops: &[f64], hold: 
     let mut head = String::new();
     for (i, (name, w)) in heads.iter().enumerate() {
         if *w > 0 {
-            head += &if i == 0 { pad(name, *w) } else { lpad(name, *w) };
+            head += &if i == 0 { pad(name, *w) } else { rpad(name, *w) };
         }
     }
     out += &format!("{dim}{}{rst}\n", head.trim_end());
@@ -442,16 +430,16 @@ pub fn render(title: &str, cs: &[Candle], targets: &[f64], stops: &[f64], hold: 
         let (touch, close) = after_close(cs, hold, m, up, 0);
         let (touch_recent, _) = after_close(cs, hold, m, up, recent_from);
         let mut line = format!("{col}{}{rst}", pad(&format!("{t:+}%"), heads[0].1));
-        line += &lpad(&price_text(price * m, v.krw), heads[1].1);
-        line += &format!("{bold}{}{rst}", lpad(&pct_text(touch.pct()), heads[2].1));
-        line += &format!("{bold}{}{rst}", lpad(&pct_text(touch_recent.pct()), heads[3].1));
-        line += &lpad(&pct_text(close.pct()), heads[4].1);
-        line += &lpad(&pct_text(if hold == 1 { same_day(cs, m, up).pct() } else { None }), heads[5].1);
+        line += &rpad(&price_text(price * m, v.krw), heads[1].1);
+        line += &format!("{bold}{}{rst}", rpad(&pct_text(touch.pct()), heads[2].1));
+        line += &format!("{bold}{}{rst}", rpad(&pct_text(touch_recent.pct()), heads[3].1));
+        line += &rpad(&pct_text(close.pct()), heads[4].1);
+        line += &rpad(&pct_text(if hold == 1 { same_day(cs, m, up).pct() } else { None }), heads[5].1);
         let model = model_touch(sigma, hold, m);
-        line += &format!("{dim}{}{rst}", lpad(&format!("{model:.1}%"), heads[6].1));
+        line += &format!("{dim}{}{rst}", rpad(&format!("{model:.1}%"), heads[6].1));
         if let Some(left) = v.session_left {
             let p = model_touch(sigma * left.sqrt(), 1, m);
-            line += &format!("{bold}{}{rst}", lpad(&format!("{p:.1}%"), heads[7].1));
+            line += &format!("{bold}{}{rst}", rpad(&format!("{p:.1}%"), heads[7].1));
         }
         line += "  ";
         line += &bar(touch.pct().unwrap_or(0.0), model, v.color, up);
@@ -467,7 +455,7 @@ pub fn render(title: &str, cs: &[Candle], targets: &[f64], stops: &[f64], hold: 
             price_text(price * multiple(0.0, fee), v.krw)
         );
         let total: usize = heads.iter().map(|h| h.1).sum::<usize>() + BAR_W + 1;
-        let side = total.saturating_sub(disp_w(&mid)) / 2;
+        let side = total.saturating_sub(vis_w(&mid)) / 2;
         // 가운데 현재가·손익분기는 빨간 볼드, 양옆 선은 흐리게
         let line = "─".repeat(side);
         out += &format!("{dim}{line}{rst}{bold}{red}{mid}{rst}{dim}{line}{rst}\n");

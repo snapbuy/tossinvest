@@ -20,6 +20,8 @@ use futures_util::future::join_all;
 use serde_json::Value;
 
 use crate::http::{self, get_public, Provider, Retry};
+use crate::text::{clip, pad, vis_w};
+use crate::value::{num, parse_num};
 
 pub const POLL_SECS: u64 = 10; // 네이버가 권하는 폴링 간격이 선물 7초
 const MIN_INNER: usize = 32; // 상자 안쪽 최소 폭(칸). 값이 길면 넓힘
@@ -174,17 +176,9 @@ pub const FX_QUERY: &[(&str, &str)] = &[("baseCurrency", "USD"), ("quoteCurrency
 /// 토스 환율은 1분마다 바뀌므로 이보다 자주 받지 않는다
 pub const FX_POLL_SECS: u64 = 30;
 
-fn dec(v: &Value) -> Option<f64> {
-    match v {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.replace(',', "").parse().ok(),
-        _ => None,
-    }
-}
-
 /// 토스 환율 응답의 result → 환율
 pub fn parse_fx(v: &Value) -> Option<Fx> {
-    let mid = dec(&v["midRate"]).or_else(|| dec(&v["rate"]))?;
+    let mid = num(&v["midRate"]).or_else(|| num(&v["rate"]))?;
     let t = v["rateChangeType"].as_str().unwrap_or("").to_ascii_uppercase();
     let dir = if ["UP", "RIS", "INC", "상승"].iter().any(|k| t.contains(k)) {
         1
@@ -193,7 +187,7 @@ pub fn parse_fx(v: &Value) -> Option<Fx> {
     } else {
         0
     };
-    Some(Fx { mid, buy: dec(&v["rate"]).unwrap_or(mid), dir, at: v["validFrom"].as_str().unwrap_or("").to_string() })
+    Some(Fx { mid, buy: num(&v["rate"]).unwrap_or(mid), dir, at: v["validFrom"].as_str().unwrap_or("").to_string() })
 }
 
 /// 환율 상자 상태: 마지막으로 받은 환율과 가장 최근 조회 오류
@@ -307,21 +301,22 @@ impl Board {
     }
 }
 
-fn num(d: &Value, key: &str) -> Option<f64> {
+/// 네이버 시세 항목. 쉼표 없는 `…Raw` 값이 있으면 그것을 쓴다
+fn field(d: &Value, key: &str) -> Option<f64> {
     let raw = format!("{key}Raw");
-    d[raw.as_str()].as_str().or_else(|| d[key].as_str())?.replace(',', "").parse().ok()
+    parse_num(d[raw.as_str()].as_str().or_else(|| d[key].as_str())?)
 }
 
 /// 네이버 실시간 응답(국내 선물·해외 선물·해외 지수 모두 같은 꼴) → 시세
 pub fn parse(v: &Value) -> Option<Quote> {
     let d = v["datas"].as_array()?.first()?;
     Some(Quote {
-        price: num(d, "closePrice")?,
-        change: num(d, "compareToPreviousClosePrice").unwrap_or(0.0),
-        rate: num(d, "fluctuationsRatio").unwrap_or(0.0),
-        open: num(d, "openPrice").unwrap_or(0.0),
-        high: num(d, "highPrice").unwrap_or(0.0),
-        low: num(d, "lowPrice").unwrap_or(0.0),
+        price: field(d, "closePrice")?,
+        change: field(d, "compareToPreviousClosePrice").unwrap_or(0.0),
+        rate: field(d, "fluctuationsRatio").unwrap_or(0.0),
+        open: field(d, "openPrice").unwrap_or(0.0),
+        high: field(d, "highPrice").unwrap_or(0.0),
+        low: field(d, "lowPrice").unwrap_or(0.0),
         volume: d["accumulatedTradingVolume"].as_str().unwrap_or("").to_string(),
         at: d["localTradedAt"].as_str().unwrap_or("").to_string(),
         open_now: d["marketStatus"].as_str() == Some("OPEN"),
@@ -335,7 +330,7 @@ pub fn parse(v: &Value) -> Option<Quote> {
 /// 비로그인 응답은 등락이 빈 문자열이고 시고저는 며칠 전 값이라 가격과 시각만 쓴다
 pub fn parse_basic(v: &Value) -> Option<Quote> {
     Some(Quote {
-        price: num(v, "closePrice")?,
+        price: field(v, "closePrice")?,
         change: 0.0,
         rate: 0.0,
         open: 0.0,
@@ -516,32 +511,6 @@ pub fn kst_time(at: &str) -> Option<String> {
 
 // ───────────────────────── 그리기 ─────────────────────────
 
-/// 터미널 표시 폭: ANSI 색 코드는 0, 한글·CJK는 2, 나머지(선 그리기 문자 포함)는 1
-pub fn vis_w(s: &str) -> usize {
-    let mut w = 0;
-    let mut esc = false;
-    for ch in s.chars() {
-        if esc {
-            if ch.is_ascii_alphabetic() {
-                esc = false;
-            }
-            continue;
-        }
-        if ch == '\x1b' {
-            esc = true;
-            continue;
-        }
-        let c = ch as u32;
-        let wide = (0x1100..=0x115F).contains(&c)
-            || (0x2E80..=0xA4CF).contains(&c)
-            || (0xAC00..=0xD7A3).contains(&c)
-            || (0xF900..=0xFAFF).contains(&c)
-            || (0xFF00..=0xFF60).contains(&c);
-        w += if wide { 2 } else { 1 };
-    }
-    w
-}
-
 /// 실시간 화면 한 프레임을 터미널 크기에 맞춤: 각 줄을 `cols - 1` 표시 폭까지 자르고(색 코드는 유지, 잘랐으면
 /// 색 초기화) `rows`줄까지만 남긴다. 줄 끝마다 남은 칸을 지우고(`ESC[K`), 마지막 줄 뒤에는 줄바꿈을 넣지 않는다.
 /// 줄이 넘쳐 자동 줄바꿈되거나 마지막 줄의 개행으로 화면이 한 줄 스크롤되면, 매 프레임 위로 밀렸다가
@@ -584,23 +553,6 @@ pub fn fit_screen(s: &str, cols: usize, rows: usize) -> String {
         out.push_str("\x1b[K");
     }
     out
-}
-
-/// 표시 폭 w까지 자르기 (색 코드 없는 글자만)
-fn clip(s: &str, w: usize) -> String {
-    let mut out = String::new();
-    for ch in s.chars() {
-        let mut buf = [0u8; 4];
-        if vis_w(&out) + vis_w(ch.encode_utf8(&mut buf)) > w {
-            break;
-        }
-        out.push(ch);
-    }
-    out
-}
-
-fn pad(s: &str, w: usize) -> String {
-    format!("{s}{}", " ".repeat(w.saturating_sub(vis_w(s))))
 }
 
 /// 상자 안쪽 줄들 (테두리 없이). 등락은 안쪽 폭 `inner`의 오른쪽에 붙임

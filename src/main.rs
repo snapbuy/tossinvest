@@ -93,18 +93,23 @@ mod watch;
 use std::{
     collections::BTreeMap,
     env,
+    fmt::Display,
+    future::Future,
     time::{Duration, Instant},
 };
 
 use anyhow::{bail, Result};
+use futures_util::future::LocalBoxFuture;
 use serde_json::Value;
 use tokio::time::interval;
 use toss_ticker::book_box::{self, BoxView, Level, BOLD, DIM, RST};
+use toss_ticker::cli::{until_ctrl_c, until_ctrl_c_live};
 use toss_ticker::live::{Event, Live};
 use toss_ticker::quotes;
+use toss_ticker::value::num;
 use toss_ticker::{
-    api_get, api_get_token, declaration, fetch_all, is_kr, load_credentials, normalize_code, TokenCache,
-    MAX_SUBS_PER_CONN,
+    api_get, api_get_token, bollinger, declaration, fetch_all, is_kr, load_credentials, ma, normalize_code, sd,
+    TokenCache, MAX_SUBS_PER_CONN,
 };
 
 const FRAME_MS: u64 = 250; // 체결이 몰려도 화면은 초당 4번까지만
@@ -165,21 +170,17 @@ impl Ohlc {
     }
 }
 
-fn fnum(v: &Value) -> Option<f64> {
-    v.as_str().and_then(|s| s.trim().parse().ok()).or_else(|| v.as_f64())
-}
-
 /// 호가 배열 → Level. 잔량 직전대비는 같은 가격의 이전 잔량과 비교 (토스는 대비를 주지 않음)
 fn parse_levels(v: Option<&Value>, prev: &[Level], frac: &mut usize) -> Vec<Level> {
     v.and_then(|a| a.as_array())
         .map(|arr| {
             arr.iter()
                 .filter_map(|x| {
-                    let price = fnum(&x["price"])?;
+                    let price = num(&x["price"])?;
                     if let Some(s) = x["price"].as_str() {
                         *frac = (*frac).max(s.split_once('.').map_or(0, |(_, f)| f.trim_end_matches('0').len()));
                     }
-                    let qty = fnum(&x["volume"]).unwrap_or(0.0);
+                    let qty = num(&x["volume"]).unwrap_or(0.0);
                     let delta = prev.iter().find(|l| l.price == price).map_or(0.0, |l| qty - l.qty);
                     Some(Level { price, qty, delta })
                 })
@@ -379,7 +380,7 @@ async fn seed_quotes(
             let c = &r["candles"][0];
             let q = quotes.entry(code.clone()).or_default();
             q.ohlc = Ohlc::from_candle(c);
-            q.day_volume = fnum(&c["volume"]);
+            q.day_volume = num(&c["volume"]);
             for k in ["openPrice", "highPrice", "lowPrice", "closePrice"] {
                 q.note_frac(c[k].as_str().unwrap_or(""));
             }
@@ -414,258 +415,121 @@ fn print_usage(args: &[String], usage: &str) {
     }
 }
 
+/// 재무 명령 하나. 모두 종목 목록만 받고 토스 자격증명 없이 돈다
+struct Finance {
+    is_cmd: fn(&str) -> bool,
+    usage: &'static str,
+    run: fn(Vec<String>) -> LocalBoxFuture<'static, Result<()>>,
+}
+
+const FINANCE: [Finance; 6] = [
+    Finance { is_cmd: capex::is_cmd, usage: capex::USAGE, run: |s| Box::pin(capex::run(s)) },
+    Finance { is_cmd: netprofit::is_cmd, usage: netprofit::USAGE, run: |s| Box::pin(netprofit::run(s)) },
+    Finance { is_cmd: revenue::is_cmd, usage: revenue::USAGE, run: |s| Box::pin(revenue::run(s)) },
+    Finance { is_cmd: income::is_cmd, usage: income::USAGE, run: |s| Box::pin(income::run(s)) },
+    Finance { is_cmd: balance::is_cmd, usage: balance::USAGE, run: |s| Box::pin(balance::run(s)) },
+    Finance { is_cmd: overview::is_cmd, usage: overview::USAGE, run: |s| Box::pin(overview::run(s)) },
+];
+
+fn load_auth() -> Result<TokenCache> {
+    let (client_id, client_secret) = load_credentials()?;
+    Ok(TokenCache::new(client_id, client_secret))
+}
+
+/// 토스 자격증명으로 표를 한 번 찍는 명령. 옵션이 없으면(`--help` 등) 사용법만 출력
+async fn toss_table<O, F>(opts: Option<O>, usage: impl Display, run: impl FnOnce(O, TokenCache) -> F) -> Result<()>
+where
+    F: Future<Output = Result<()>>,
+{
+    let Some(opts) = opts else {
+        println!("{usage}");
+        return Ok(());
+    };
+    until_ctrl_c(run(opts, load_auth()?)).await
+}
+
+/// 토스 자격증명 없이 도는 명령. 옵션이 없으면 사용법(과 같은 이름의 종목 안내)만 출력
+async fn public_table<O, F>(args: &[String], opts: Option<O>, usage: &str, run: impl FnOnce(O) -> F) -> Result<()>
+where
+    F: Future<Output = Result<()>>,
+{
+    let Some(opts) = opts else {
+        print_usage(args, usage);
+        return Ok(());
+    };
+    until_ctrl_c(run(opts)).await
+}
+
+/// 첫 인자가 명령이면 실행하고 true, 아니면(종목코드 등) false.
+/// 옵션 오류와 사용법은 자격증명을 읽기 전에 나온다
+async fn run_command(args: &[String]) -> Result<bool> {
+    let Some((cmd, rest)) = args.split_first() else { return Ok(false) };
+    match cmd.as_str() {
+        "--rank" => {
+            let Some(opts) = rank::parse_args(rest)? else {
+                println!("{}", rank::USAGE);
+                return Ok(true);
+            };
+            until_ctrl_c_live(rank::run(opts, load_auth()?)).await?;
+        }
+        "chart" | "--chart" => {
+            let opts = chart::parse_args(rest)?;
+            until_ctrl_c_live(chart::run(opts, load_auth()?)).await?;
+        }
+        "histo" | "--histo" => {
+            let opts = histo::parse_args(rest)?;
+            until_ctrl_c(histo::run(opts, load_auth()?)).await?;
+        }
+        "prob" | "--prob" => {
+            let opts = prob_toss::parse_args(rest)?;
+            until_ctrl_c(prob_toss::run(opts, load_auth()?)).await?;
+        }
+        "sml" | "--sml" => {
+            let opts = sml_toss::parse_args(rest)?;
+            until_ctrl_c_live(sml_toss::run(opts, load_auth()?)).await?;
+        }
+        "watch" | "--watch" | "watchlist" => {
+            let (market, rest) = watch::split_market(rest);
+            let cmd = watch::parse_args(rest)?;
+            if !watch::run_local(&cmd, market)? {
+                until_ctrl_c_live(watch::run(cmd, market, load_auth()?)).await?;
+            }
+        }
+        c if rsi::is_cmd(c) => toss_table(rsi::parse_args(args)?, rsi::USAGE, rsi::run).await?,
+        c if ma::is_cmd(c) => toss_table(ma_toss::parse_args(args)?, ma_toss::usage(), ma_toss::run).await?,
+        c if bollinger::is_cmd(c) => toss_table(bol_toss::parse_args(args)?, bollinger::usage(), bol_toss::run).await?,
+        c if sd::is_cmd(c) => toss_table(sd_toss::parse_args(args)?, sd_toss::usage(), sd_toss::run).await?,
+        c if alpha::is_cmd(c) => toss_table(alpha::parse(args)?, alpha::USAGE, alpha::run).await?,
+        c if lasso::is_cmd(c) => toss_table(lasso::parse_args(args)?, lasso::USAGE, lasso::run).await?,
+        c if valuation::Kind::of(c).is_some() => {
+            public_table(args, valuation::parse_args(args)?, valuation::USAGE, valuation::run).await?
+        }
+        c if cashflow::is_cmd(c) => {
+            public_table(args, cashflow::parse_args(args)?, cashflow::USAGE, cashflow::run).await?
+        }
+        c => {
+            if let Some(kind) = covcorl::Kind::of(c) {
+                toss_table(covcorl::parse_args(args)?, kind.usage(), covcorl::run).await?;
+            } else if let Some(f) = FINANCE.iter().find(|f| (f.is_cmd)(c)) {
+                public_table(args, cashflow::parse_symbols(rest, f.usage)?, f.usage, f.run).await?;
+            } else {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("--rank") {
-        let Some(opts) = rank::parse_args(&args[1..])? else {
-            println!("{}", rank::USAGE);
-            return Ok(());
-        };
-        let (client_id, client_secret) = load_credentials()?;
-        let auth = TokenCache::new(client_id, client_secret);
-        return tokio::select! {
-            r = rank::run(opts, auth) => { print!("\x1b[?25h"); r }
-            _ = tokio::signal::ctrl_c() => { println!("\x1b[?25h\n종료합니다."); Ok(()) }
-        };
+    if run_command(&args).await? {
+        return Ok(());
     }
 
-    if matches!(args.first().map(String::as_str), Some("chart" | "--chart")) {
-        let opts = chart::parse_args(&args[1..])?;
-        let (client_id, client_secret) = load_credentials()?;
-        let auth = TokenCache::new(client_id, client_secret);
-        return tokio::select! {
-            r = chart::run(opts, auth) => { print!("\x1b[?25h"); r }
-            _ = tokio::signal::ctrl_c() => { println!("\x1b[?25h\n종료합니다."); Ok(()) }
-        };
-    }
-
-    if matches!(args.first().map(String::as_str), Some("histo" | "--histo")) {
-        let opts = histo::parse_args(&args[1..])?;
-        let (client_id, client_secret) = load_credentials()?;
-        let auth = TokenCache::new(client_id, client_secret);
-        return tokio::select! {
-            r = histo::run(opts, auth) => r,
-            _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
-        };
-    }
-
-    if matches!(args.first().map(String::as_str), Some("prob" | "--prob")) {
-        let opts = prob_toss::parse_args(&args[1..])?;
-        let (client_id, client_secret) = load_credentials()?;
-        let auth = TokenCache::new(client_id, client_secret);
-        return tokio::select! {
-            r = prob_toss::run(opts, auth) => r,
-            _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
-        };
-    }
-
-    if args.first().is_some_and(|a| rsi::is_cmd(a)) {
-        let Some(opts) = rsi::parse_args(&args)? else {
-            println!("{}", rsi::USAGE);
-            return Ok(());
-        };
-        let (client_id, client_secret) = load_credentials()?;
-        let auth = TokenCache::new(client_id, client_secret);
-        return tokio::select! {
-            r = rsi::run(opts, auth) => r,
-            _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
-        };
-    }
-
-    if args.first().is_some_and(|a| toss_ticker::ma::is_cmd(a)) {
-        let Some(opts) = ma_toss::parse_args(&args)? else {
-            println!("{}", ma_toss::usage());
-            return Ok(());
-        };
-        let (client_id, client_secret) = load_credentials()?;
-        let auth = TokenCache::new(client_id, client_secret);
-        return tokio::select! {
-            r = ma_toss::run(opts, auth) => r,
-            _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
-        };
-    }
-
-    if args.first().is_some_and(|a| toss_ticker::bollinger::is_cmd(a)) {
-        let Some(opts) = bol_toss::parse_args(&args)? else {
-            println!("{}", toss_ticker::bollinger::usage());
-            return Ok(());
-        };
-        let (client_id, client_secret) = load_credentials()?;
-        let auth = TokenCache::new(client_id, client_secret);
-        return tokio::select! {
-            r = bol_toss::run(opts, auth) => r,
-            _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
-        };
-    }
-
-    if args.first().is_some_and(|a| toss_ticker::sd::is_cmd(a)) {
-        let Some(opts) = sd_toss::parse_args(&args)? else {
-            println!("{}", sd_toss::usage());
-            return Ok(());
-        };
-        let (client_id, client_secret) = load_credentials()?;
-        let auth = TokenCache::new(client_id, client_secret);
-        return tokio::select! {
-            r = sd_toss::run(opts, auth) => r,
-            _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
-        };
-    }
-
-    if args.first().and_then(|a| valuation::Kind::of(a)).is_some() {
-        let Some(opts) = valuation::parse_args(&args)? else {
-            print_usage(&args, valuation::USAGE);
-            return Ok(());
-        };
-        return tokio::select! {
-            r = valuation::run(opts) => r,
-            _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
-        };
-    }
-
-    if args.first().is_some_and(|a| capex::is_cmd(a)) {
-        let Some(symbols) = cashflow::parse_symbols(&args[1..], capex::USAGE)? else {
-            print_usage(&args, capex::USAGE);
-            return Ok(());
-        };
-        return tokio::select! {
-            r = capex::run(symbols) => r,
-            _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
-        };
-    }
-
-    if args.first().is_some_and(|a| netprofit::is_cmd(a)) {
-        let Some(symbols) = cashflow::parse_symbols(&args[1..], netprofit::USAGE)? else {
-            print_usage(&args, netprofit::USAGE);
-            return Ok(());
-        };
-        return tokio::select! {
-            r = netprofit::run(symbols) => r,
-            _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
-        };
-    }
-
-    if args.first().is_some_and(|a| revenue::is_cmd(a)) {
-        let Some(symbols) = cashflow::parse_symbols(&args[1..], revenue::USAGE)? else {
-            print_usage(&args, revenue::USAGE);
-            return Ok(());
-        };
-        return tokio::select! {
-            r = revenue::run(symbols) => r,
-            _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
-        };
-    }
-
-    if args.first().is_some_and(|a| income::is_cmd(a)) {
-        let Some(symbols) = cashflow::parse_symbols(&args[1..], income::USAGE)? else {
-            print_usage(&args, income::USAGE);
-            return Ok(());
-        };
-        return tokio::select! {
-            r = income::run(symbols) => r,
-            _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
-        };
-    }
-
-    if args.first().is_some_and(|a| balance::is_cmd(a)) {
-        let Some(symbols) = cashflow::parse_symbols(&args[1..], balance::USAGE)? else {
-            print_usage(&args, balance::USAGE);
-            return Ok(());
-        };
-        return tokio::select! {
-            r = balance::run(symbols) => r,
-            _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
-        };
-    }
-
-    if args.first().is_some_and(|a| overview::is_cmd(a)) {
-        let Some(symbols) = cashflow::parse_symbols(&args[1..], overview::USAGE)? else {
-            print_usage(&args, overview::USAGE);
-            return Ok(());
-        };
-        return tokio::select! {
-            r = overview::run(symbols) => r,
-            _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
-        };
-    }
-
-    if args.first().is_some_and(|a| cashflow::is_cmd(a)) {
-        let Some(opts) = cashflow::parse_args(&args)? else {
-            print_usage(&args, cashflow::USAGE);
-            return Ok(());
-        };
-        return tokio::select! {
-            r = cashflow::run(opts) => r,
-            _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
-        };
-    }
-
-    if args.first().is_some_and(|a| alpha::is_cmd(a)) {
-        let Some(opts) = alpha::parse(&args)? else {
-            println!("{}", alpha::USAGE);
-            return Ok(());
-        };
-        let (client_id, client_secret) = load_credentials()?;
-        let auth = TokenCache::new(client_id, client_secret);
-        return tokio::select! {
-            r = alpha::run(opts, auth) => r,
-            _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
-        };
-    }
-
-    if args.first().is_some_and(|a| lasso::is_cmd(a)) {
-        let Some(opts) = lasso::parse_args(&args)? else {
-            println!("{}", lasso::USAGE);
-            return Ok(());
-        };
-        let (client_id, client_secret) = load_credentials()?;
-        let auth = TokenCache::new(client_id, client_secret);
-        return tokio::select! {
-            r = lasso::run(opts, auth) => r,
-            _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
-        };
-    }
-
-    if let Some(kind) = args.first().and_then(|a| covcorl::Kind::of(a)) {
-        let Some(opts) = covcorl::parse_args(&args)? else {
-            println!("{}", kind.usage());
-            return Ok(());
-        };
-        let (client_id, client_secret) = load_credentials()?;
-        let auth = TokenCache::new(client_id, client_secret);
-        return tokio::select! {
-            r = covcorl::run(opts, auth) => r,
-            _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
-        };
-    }
-
-    if matches!(args.first().map(String::as_str), Some("sml" | "--sml")) {
-        let opts = sml_toss::parse_args(&args[1..])?;
-        let (client_id, client_secret) = load_credentials()?;
-        let auth = TokenCache::new(client_id, client_secret);
-        return tokio::select! {
-            r = sml_toss::run(opts, auth) => { print!("\x1b[?25h"); r }
-            _ = tokio::signal::ctrl_c() => { println!("\x1b[?25h\n종료합니다."); Ok(()) }
-        };
-    }
-
-    if matches!(args.first().map(String::as_str), Some("watch" | "--watch" | "watchlist")) {
-        let (market, rest) = watch::split_market(&args[1..]);
-        let cmd = watch::parse_args(rest)?;
-        if watch::run_local(&cmd, market)? {
-            return Ok(());
-        }
-        let (client_id, client_secret) = load_credentials()?;
-        let auth = TokenCache::new(client_id, client_secret);
-        return tokio::select! {
-            r = watch::run(cmd, market, auth) => { print!("\x1b[?25h"); r }
-            _ = tokio::signal::ctrl_c() => { println!("\x1b[?25h\n종료합니다."); Ok(()) }
-        };
-    }
-
-    let (client_id, client_secret) = load_credentials()?;
+    let mut auth = load_auth()?;
 
     let mut codes: Vec<String> = Vec::new();
     for c in args.iter().flat_map(|a| watch::split_codes(a)) {
@@ -691,7 +555,6 @@ async fn main() -> Result<()> {
         bail!("연결당 구독 한도 {MAX_SUBS_PER_CONN}건 초과 (종목당 체결+호가 2건)");
     }
 
-    let mut auth = TokenCache::new(client_id, client_secret);
     let mut quotes: BTreeMap<String, Quote> = BTreeMap::new();
     let http = toss_ticker::http::client(toss_ticker::http::READ_TIMEOUT)?;
     seed_quotes(&http, &mut auth, &codes, &mut quotes).await;
@@ -744,10 +607,7 @@ async fn main() -> Result<()> {
         Ok::<(), anyhow::Error>(())
     };
 
-    tokio::select! {
-        r = work => { print!("\x1b[?25h"); r }
-        _ = tokio::signal::ctrl_c() => { println!("\x1b[?25h\n종료합니다."); Ok(()) }
-    }
+    until_ctrl_c_live(work).await
 }
 
 #[cfg(test)]

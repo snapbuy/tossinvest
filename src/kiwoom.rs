@@ -245,11 +245,7 @@ pub fn is_no_symbol(msg: &str) -> bool {
     msg.contains("1903")
 }
 
-/// 키움 숫자 문자열 ("+70000", "-1,234", "+187.25", " 0") → 부호 있는 수
-pub fn num(s: &str) -> Option<f64> {
-    let s: String = s.trim().chars().filter(|c| *c != ',').collect();
-    s.strip_prefix('+').unwrap_or(&s).parse::<f64>().ok().filter(|v| v.is_finite())
-}
+pub use crate::value::parse_num as num;
 
 // ───────────────────────── 토큰 ─────────────────────────
 

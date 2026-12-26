@@ -5,8 +5,8 @@
 
 use anyhow::{anyhow, bail, Result};
 
-use crate::book_box::{fmt_num, pad, rpad};
-use crate::sd::short;
+use crate::book_box::fmt_num;
+use crate::text::{pad, rpad, short};
 
 pub const MAX_PERIOD: usize = 500;
 

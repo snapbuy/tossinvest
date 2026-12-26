@@ -6,14 +6,15 @@
 use std::io::IsTerminal;
 
 use anyhow::{bail, Result};
-use serde_json::Value;
+use toss_ticker::text::{pad, rpad, short};
+use toss_ticker::value::num;
 use toss_ticker::{api_get, is_kr, normalize_code, TokenCache};
 
 /// 일봉을 동시에 받는 종목 수
 const FETCH_CONCURRENCY: usize = 8;
 
 use crate::chart::fmt_price;
-use crate::watch::{self, left, right, Tech, MA_PERIOD};
+use crate::watch::{self, Tech, MA_PERIOD};
 
 pub const MAX_PERIOD: usize = 100;
 /// 기간을 생략했을 때
@@ -118,11 +119,11 @@ pub fn render(lines: &[Line], period: usize, color: bool) -> String {
     let head = format!("RSI({period})");
     let mut out = format!(
         "{} {} {} {} {}\n",
-        left("종목", 8),
-        left("종목명", 20),
-        right("현재가", 12),
-        right(&head, 8),
-        right("200일선", 12)
+        pad("종목", 8),
+        pad("종목명", 20),
+        rpad("현재가", 12),
+        rpad(&head, 8),
+        rpad("200일선", 12)
     );
     out += &"-".repeat(64);
     out += "\n";
@@ -140,11 +141,11 @@ pub fn render(lines: &[Line], period: usize, color: bool) -> String {
         let ma = ma.map(money).unwrap_or_else(|| "-".into());
         out += &format!(
             "{} {} {} {c}{}{r} {}",
-            left(&l.code, 8),
-            left(&watch::clip(&l.name, 20), 20),
-            right(&price, 12),
-            right(&rsi, 8),
-            right(&ma, 12)
+            pad(&l.code, 8),
+            pad(&short(&l.name, 20), 20),
+            rpad(&price, 12),
+            rpad(&rsi, 8),
+            rpad(&ma, 12)
         );
         if let Some(e) = &l.err {
             out += &format!("  ({e})");
@@ -152,10 +153,6 @@ pub fn render(lines: &[Line], period: usize, color: bool) -> String {
         out += "\n";
     }
     out
-}
-
-fn num(v: &Value) -> Option<f64> {
-    v.as_str().and_then(|s| s.parse().ok()).or_else(|| v.as_f64())
 }
 
 pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
