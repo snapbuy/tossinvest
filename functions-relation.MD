@@ -7,7 +7,7 @@
 ```mermaid
 flowchart TD
     subgraph Ticker[ toss-ticker · src/main.rs ]
-        M[main] --> D{명령 선택}
+        M[main] --> D{run_command: 명령 선택}
         D -->|기본 실시간 시세| SQ[seed_quotes]
         SQ --> HC[hub::connect]
         HC --> RS[run_session]
@@ -187,6 +187,7 @@ flowchart LR
     ORD[toss-order 전략] --> ST[lib::strategy: 이동평균·볼린저 하단·백테스트]
     ORD --> CND
     TICK[src/main.rs] --> BB[book_box: 호가 상자·터미널 출력]
+    TICK --> CLI[cli: Ctrl-C 종료·커서 되살리기]
     LIVE[실시간 기능] --> HUB[hub: 로컬 웹소켓 허브]
     LIVE --> WS[ws: 구독 선언·오류 분류]
     AUTH[auth: 자격증명·토큰] --> HTTP[http: REST·재시도]

@@ -2,6 +2,7 @@
 //!
 //! - [`auth`]: 자격증명·토큰 발급·프로세스 간 토큰 공유
 //! - [`bollinger`]: 볼린저 밴드 상단·중심·하단 계산과 표 (toss-ticker bol)
+//! - [`cli`]: 명령 실행 틀 (Ctrl-C 종료, 커서 되살리기)
 //! - [`http`]: 모든 제공자의 HTTP 공통 계층 (시간 제한, 오류 분류, 조회 재시도, 요청 간격)
 //! - [`ws`]: 웹소켓 구독 선언·에러 프레임 분류
 //! - [`live`]: 실시간 연결 관리 (재연결·PING·무응답 감지, 모든 실시간 화면 공용)
@@ -24,6 +25,7 @@ pub mod auth;
 pub mod bollinger;
 pub mod book_box;
 pub mod candles;
+pub mod cli;
 pub mod http;
 pub mod hub;
 pub mod kiwoom;

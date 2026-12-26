@@ -38,6 +38,7 @@ use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use toss_ticker::book_box::{self, draw, now_hms, term_size, BoxView, BOLD, DIM, RST};
+use toss_ticker::cli::until_ctrl_c;
 use toss_ticker::kiwoom::{
     is_kr_code, is_no_symbol, num, split_us, ticker_running, try_index_lock, us_item, us_snapshot_found, Config, Event,
     Realtime, TokenManager, US_EXCHANGES,
@@ -795,30 +796,21 @@ async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("prob") {
         let opts = parse_prob_args(&args[1..])?;
-        return tokio::select! {
-            r = run_prob(opts) => r,
-            _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
-        };
+        return until_ctrl_c(run_prob(opts)).await;
     }
     if args.first().is_some_and(|a| sd::is_cmd(a)) {
         let Some(opts) = parse_sd_args(&args)? else {
             println!("{}", sd_usage());
             return Ok(());
         };
-        return tokio::select! {
-            r = run_sd(opts) => r,
-            _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
-        };
+        return until_ctrl_c(run_sd(opts)).await;
     }
     if args.first().is_some_and(|a| ma::is_cmd(a)) {
         let Some(opts) = parse_ma_args(&args)? else {
             println!("{}", ma_usage());
             return Ok(());
         };
-        return tokio::select! {
-            r = run_ma(opts) => r,
-            _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
-        };
+        return until_ctrl_c(run_ma(opts)).await;
     }
     if args.first().is_some_and(|a| sml::is_cmd(a)) {
         let Some(opts) = sml::parse_args(&args[1..])? else {
