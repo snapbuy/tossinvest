@@ -45,7 +45,8 @@ chmod 600 ~/.config/toss/credentials
 rm ~/.config/tossinvest/access_token ~/.config/tossinvest/token_meta.json
 ```
 
-`python3 py/refresh_token.py --force`도 새 토큰을 발급하지만 잠금을 잡지 않으므로, 다른 프로그램이 떠 있을 때는 쓰지 마세요.
+`python3 py/refresh_token.py --force`는 잠금을 잡고 새 토큰을 발급합니다. 이때도 이전 토큰은 끊기므로, 떠 있는 프로그램은
+파일에서 새 토큰을 읽어 다시 연결합니다.
 
 ## 키움 키
 

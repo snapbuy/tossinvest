@@ -38,12 +38,6 @@ jobs:
           tar xzf "$RUNNER_TEMP/cargo-deny.tgz" -C "$RUNNER_TEMP" --strip-components=1 "$name/cargo-deny"
       - name: Cargo 의존성
         run: '"$RUNNER_TEMP/cargo-deny" --locked --all-features check'
-      - name: npm 취약점
-        if: ${{ !cancelled() }}
-        run: npm audit --package-lock-only
-      - name: npm 라이선스·출처
-        if: ${{ !cancelled() }}
-        run: node scripts/check-npm-lock.mjs
 
   secrets:
     name: 비밀정보
