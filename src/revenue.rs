@@ -5,7 +5,7 @@
 use anyhow::{bail, Result};
 
 use crate::cashflow::{self, month, months_apart, Flow, Info, Statement, Unit, BLUE, BOLD, DIM, RED, RST};
-use crate::watch::{left, right};
+use toss_ticker::text::{pad, rpad};
 
 pub const USAGE: &str = "\
 사용법: toss-ticker rev <종목...>
@@ -91,17 +91,17 @@ fn paint(s: &str, v: Option<f64>, color: bool) -> String {
 }
 
 fn table(rows: &[Row], first: &str, u: &Unit, color: bool) -> String {
-    let mut out = left(first, 11);
+    let mut out = pad(first, 11);
     for h in ["매출", "성장률", "증가액", "영업이익", "영업이익률"] {
-        out += &right(h, 12);
+        out += &rpad(h, 12);
     }
     out += "\n";
     out += &"-".repeat(71);
     out += "\n";
     for r in rows {
-        let cell = |s: Option<String>| right(&s.unwrap_or_else(|| "-".into()), 12);
+        let cell = |s: Option<String>| rpad(&s.unwrap_or_else(|| "-".into()), 12);
         let g = r.growth();
-        out += &left(&r.label, 11);
+        out += &pad(&r.label, 11);
         out += &cell(Some(u.num(r.revenue)));
         out += &paint(&cell(g.map(pct)), g, color);
         out += &cell(r.prev.map(|p| u.num(r.revenue - p)));
@@ -121,7 +121,7 @@ fn bars(rows: &[Row], u: &Unit, color: bool) -> String {
         let note = g.map(|x| format!(" ({})", pct(x))).unwrap_or_default();
         out += &format!(
             "{}│{} {}{}\n",
-            left(&r.label, 11),
+            pad(&r.label, 11),
             paint(&"█".repeat(n), g, color),
             u.num(r.revenue),
             paint(&note, g, color)

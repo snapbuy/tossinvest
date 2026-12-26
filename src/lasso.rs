@@ -13,12 +13,12 @@ use std::{collections::HashMap, io::IsTerminal};
 
 use anyhow::{anyhow, bail, Context, Result};
 use toss_ticker::candles::{fetch_daily_many, Candle};
-use toss_ticker::sml::render::{padl, padr};
 use toss_ticker::sml::{beta, DEFAULT_MARKET_KR, DEFAULT_MARKET_US};
+use toss_ticker::text::{clip, pad, rpad};
 use toss_ticker::watchlist::Market;
 use toss_ticker::{is_kr, normalize_code, TokenCache};
 
-use crate::covcorl::{as_days, clip, common_returns, drop_short, Returns, Stock, FETCH_CONCURRENCY};
+use crate::covcorl::{as_days, common_returns, drop_short, Returns, Stock, FETCH_CONCURRENCY};
 use crate::{frontier, marketcap, watch};
 
 const DEFAULT_DAYS: usize = 250;
@@ -519,7 +519,7 @@ fn report(
     let col = |c: &'static str| if color { c } else { "" };
     let (b, d, r) = (col(BOLD), col(DIM), col(RST));
     let sign = |v: f64| col(if v < 0.0 { BLUE } else { RED });
-    let signed = |text: String, v: f64| format!("{}{}{r}", sign(v), padl(&text, NUM_W));
+    let signed = |text: String, v: f64| format!("{}{}{r}", sign(v), rpad(&text, NUM_W));
     let name = |c: &str| names.get(c).map_or(c, |s| s.trim()).to_string();
     let title = if name(target) == *target { target.clone() } else { format!("{} {target}", name(target)) };
     let mut out = format!("{b}{title}의 등락을 설명하는 종목 (라쏘 회귀){r}  {d}{from} ~ {to} ({n}거래일){r}\n");
@@ -530,18 +530,18 @@ fn report(
     if picked.is_empty() {
         out += "후보 중에 등락을 설명하는 종목을 찾지 못했습니다\n";
     } else {
-        let head: String = ["계수", "±오차", "영향력", "상관계수"].iter().map(|h| padl(h, NUM_W)).collect();
-        out += &format!("{b}{}{}{head}{r}\n", padr("종목", NAME_W), padr("코드", CODE_W));
+        let head: String = ["계수", "±오차", "영향력", "상관계수"].iter().map(|h| rpad(h, NUM_W)).collect();
+        out += &format!("{b}{}{}{head}{r}\n", pad("종목", NAME_W), pad("코드", CODE_W));
         let max = effect(picked[0]).abs();
         for &i in &picked {
             let (e, c) = (effect(i), corr(&xs[i], &y));
             let bar = "█".repeat(((e.abs() / max * BAR_W as f64).round() as usize).max(1));
             out += &format!(
                 "{}{}{}{}{}{}  {}{bar}{r}\n",
-                padr(&clip(&name(codes[i]), NAME_W - 1), NAME_W),
-                padr(codes[i], CODE_W),
+                pad(&clip(&name(codes[i]), NAME_W - 1), NAME_W),
+                pad(codes[i], CODE_W),
                 signed(format!("{:+.3}", model.b[i]), e),
-                padl(&format!("{:.3}", errs[i]), NUM_W),
+                rpad(&format!("{:.3}", errs[i]), NUM_W),
                 signed(format!("{e:+.3}"), e),
                 signed(format!("{c:+.3}"), c),
                 sign(e),

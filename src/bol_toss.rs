@@ -7,7 +7,8 @@ use std::{collections::HashMap, io::IsTerminal};
 
 use anyhow::{bail, Result};
 use toss_ticker::bollinger::{self, render, Line, Opts};
-use toss_ticker::candles::{fetch_daily_many, num};
+use toss_ticker::candles::fetch_daily_many;
+use toss_ticker::value::num;
 use toss_ticker::{api_get, is_kr, normalize_code, TokenCache};
 
 use crate::watch;

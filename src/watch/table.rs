@@ -2,51 +2,24 @@
 
 use super::{Row, LONG_RSI_PERIOD, RSI_PERIOD, SHORT_MAS};
 use crate::chart::fmt_price;
-
-/// 한글은 터미널에서 2칸
-pub(crate) fn width(s: &str) -> usize {
-    s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
-}
-
-pub(crate) fn right(s: &str, n: usize) -> String {
-    format!("{}{s}", " ".repeat(n.saturating_sub(width(s))))
-}
-
-pub(crate) fn left(s: &str, n: usize) -> String {
-    format!("{s}{}", " ".repeat(n.saturating_sub(width(s))))
-}
-
-/// 폭을 넘는 이름은 자름
-pub(crate) fn clip(s: &str, n: usize) -> String {
-    if width(s) <= n {
-        return s.to_string();
-    }
-    let mut out = String::new();
-    for c in s.chars() {
-        if width(&out) + width(&c.to_string()) > n.saturating_sub(1) {
-            break;
-        }
-        out.push(c);
-    }
-    out + "…"
-}
+use toss_ticker::text::{pad, rpad, short};
 
 /// 표 본문 (제목줄 제외). color=false면 ANSI 코드 없음
 pub fn render_table(rows: &[Row], color: bool) -> String {
     let (red, blue, rst) = if color { ("\x1b[31m", "\x1b[34m", "\x1b[0m") } else { ("", "", "") };
     let mut out = format!(
         "{} {} {} {} {} {} {} {} {} {} {}\n",
-        right("", 3),
-        left("종목", 8),
-        left("종목명", 20),
-        right("EPS", 10),
-        right("PER", 7),
-        right(&format!("MA({})", SHORT_MAS[0]), 11),
-        right(&format!("MA({})", SHORT_MAS[1]), 11),
-        right(&format!("RSI({RSI_PERIOD})"), 7),
-        right(&format!("RSI({LONG_RSI_PERIOD})"), 7),
-        right("현재가", 12),
-        right("등락률", 9)
+        rpad("", 3),
+        pad("종목", 8),
+        pad("종목명", 20),
+        rpad("EPS", 10),
+        rpad("PER", 7),
+        rpad(&format!("MA({})", SHORT_MAS[0]), 11),
+        rpad(&format!("MA({})", SHORT_MAS[1]), 11),
+        rpad(&format!("RSI({RSI_PERIOD})"), 7),
+        rpad(&format!("RSI({LONG_RSI_PERIOD})"), 7),
+        rpad("현재가", 12),
+        rpad("등락률", 9)
     );
     out += &"-".repeat(115);
     out += "\n";
@@ -78,7 +51,7 @@ pub fn render_table(rows: &[Row], color: bool) -> String {
             None => "-".into(),
         };
         let per = r.per().map(|p| format!("{p:.2}")).unwrap_or_else(|| "-".into());
-        let rsi = |v: Option<f64>| right(&v.map(|v| format!("{v:.1}")).unwrap_or_else(|| "-".into()), 7);
+        let rsi = |v: Option<f64>| rpad(&v.map(|v| format!("{v:.1}")).unwrap_or_else(|| "-".into()), 7);
         // 200일선 위 빨강, 아래 파랑
         let (rc, rr) = match r.vs_ma() {
             Some(1) if color => (red, rst),
@@ -88,7 +61,7 @@ pub fn render_table(rows: &[Row], color: bool) -> String {
         // 단기 이동평균: 현재가가 선 위면 빨강, 아래면 파랑
         let mas: Vec<String> = (0..SHORT_MAS.len())
             .map(|i| {
-                let Some(m) = r.short_ma(i) else { return right("-", 11) };
+                let Some(m) = r.short_ma(i) else { return rpad("-", 11) };
                 let v = if krw { fmt_price(m, true) } else { format!("${}", fmt_price(m, false)) };
                 let p = r.price.unwrap_or(m);
                 let c = if !color || p == m {
@@ -99,25 +72,25 @@ pub fn render_table(rows: &[Row], color: bool) -> String {
                     blue
                 };
                 if c.is_empty() {
-                    right(&v, 11)
+                    rpad(&v, 11)
                 } else {
-                    format!("{c}{}{rst}", right(&v, 11))
+                    format!("{c}{}{rst}", rpad(&v, 11))
                 }
             })
             .collect();
         out += &format!(
             "{} {} {} {} {} {} {} {rc}{}{rr} {rc}{}{rr} {c}{} {}{rst}\n",
-            right(&(i + 1).to_string(), 3),
-            left(&r.code, 8),
-            left(&clip(&r.name, 20), 20),
-            right(&eps, 10),
-            right(&per, 7),
+            rpad(&(i + 1).to_string(), 3),
+            pad(&r.code, 8),
+            pad(&short(&r.name, 20), 20),
+            rpad(&eps, 10),
+            rpad(&per, 7),
             mas[0],
             mas[1],
             rsi(r.rsi()),
             rsi(r.long_rsi()),
-            right(&price, 12),
-            right(&rate, 9),
+            rpad(&price, 12),
+            rpad(&rate, 9),
         );
     }
     out
@@ -159,6 +132,7 @@ pub fn fit_height(screen: &str, rows: usize, dim: &str, rst: &str) -> String {
 mod tests {
     use super::super::{build_row, Daily, Tech};
     use super::*;
+    use toss_ticker::text::vis_w;
 
     fn wave(n: usize) -> Vec<f64> {
         (0..n).map(|i| 100.0 + (i as f64 * 0.7).sin() * 5.0 + i as f64 * 0.1).collect()
@@ -221,7 +195,7 @@ mod tests {
         let nums: Vec<&str> = t.lines().skip(2).map(|l| l.split_whitespace().next().unwrap_or("")).collect();
         assert_eq!(nums, ["1", "2", "3"], "{t}");
         // 한글 이름이 있어도 줄 폭이 모두 같다
-        assert!(t.lines().all(|l| width(l) == 115), "{t}");
+        assert!(t.lines().all(|l| vis_w(l) == 115), "{t}");
     }
 
     #[test]
@@ -283,13 +257,14 @@ mod tests {
         assert!(line.contains("\x1b[34m     $36.80\x1b[0m"), "{line}");
         assert!(line.contains("\x1b[31m     $25.30\x1b[0m"), "{line}");
         let plain = render_table(&[row("NA", 1.0, None)], false);
-        assert_eq!(plain.lines().next().map(width), plain.lines().nth(1).map(width), "{plain}");
+        assert_eq!(plain.lines().next().map(vis_w), plain.lines().nth(1).map(vis_w), "{plain}");
     }
 
     #[test]
-    fn long_names_are_clipped() {
-        let c = clip("아주아주아주긴종목이름입니다요", 20);
-        assert!(width(&c) <= 20, "{c}");
-        assert!(c.ends_with('…'));
+    fn clipped_and_symbol_names_keep_columns_aligned() {
+        let named = |name: &str| Row { name: name.into(), ..row("AAPL", 190.5, Some(195.0)) };
+        let t = render_table(&[named("애플"), named("아주아주아주긴종목이름입니다요"), named("A·B 홀딩스")], false);
+        assert!(t.contains('…'), "{t}");
+        assert!(t.lines().all(|l| vis_w(l) == 115), "{t}");
     }
 }

@@ -4,10 +4,11 @@
 
 use anyhow::{anyhow, bail, Result};
 
-use crate::book_box::{clip, fmt_num, pad, rpad, vis_w};
+use crate::book_box::fmt_num;
 use crate::candles::Candle;
 use crate::prob;
 use crate::sigma::{daily_sigma, DailySigma, MIN_RETURNS, SIGMA_DAYS, SIGMA_DAYS_RANGE};
+use crate::text::{pad, rpad, short};
 
 #[derive(Debug, PartialEq)]
 pub struct Opts {
@@ -149,15 +150,6 @@ impl Line {
             let min = MIN_RETURNS.min(days);
             self.err = Some(format!("일봉 {}개로는 표준편차 계산 불가 (수익률 {min}개 이상 필요)", cs.len()));
         }
-    }
-}
-
-/// 폭을 넘는 이름은 줄임표로 자름
-pub(crate) fn short(s: &str, w: usize) -> String {
-    if vis_w(s) <= w {
-        s.to_string()
-    } else {
-        clip(s, w - 1) + "…"
     }
 }
 

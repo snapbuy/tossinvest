@@ -184,6 +184,11 @@ flowchart LR
     FEAT --> F[fundamentals: EPS·PER 자료]
     FEAT --> SY[symbol: 국내/해외 판별·코드 정규화]
     FEAT --> P[prob: 확률 계산·표시]
+    FEAT --> TX[text: 표시 폭·채움·자르기]
+    ORD --> TX
+    FEAT --> VA[value: 응답 값을 숫자로]
+    ORD --> VA
+    CND --> FI[file: 임시 파일에 쓰고 바꿔 넣기]
     ORD[toss-order 전략] --> ST[lib::strategy: 이동평균·볼린저 하단·백테스트]
     ORD --> CND
     TICK[src/main.rs] --> BB[book_box: 호가 상자·터미널 출력]
@@ -191,7 +196,11 @@ flowchart LR
     LIVE[실시간 기능] --> HUB[hub: 로컬 웹소켓 허브]
     LIVE --> WS[ws: 구독 선언·오류 분류]
     AUTH[auth: 자격증명·토큰] --> HTTP[http: REST·재시도]
+    AUTH --> FI
+    HUB --> FI
 ```
+
+표시 폭 계산·채움·자르기는 `text`, 문자열 숫자 해석은 `value`, 파일 저장은 `file` 한 곳에만 둔다. 화면이나 제공자마다 따로 만들지 않는다.
 
 ## 범위와 읽는 법
 

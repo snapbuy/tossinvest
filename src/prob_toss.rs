@@ -13,8 +13,9 @@ use crate::{chart::term_size, quotes::fit_screen};
 use anyhow::{anyhow, Result};
 use serde_json::Value;
 use tokio::time::interval;
+use toss_ticker::value::num;
 use toss_ticker::{
-    candles::{fetch_daily_many, num, Candle},
+    candles::{fetch_daily_many, Candle},
     is_kr,
     live::{Background, Event, Live},
     normalize_code,

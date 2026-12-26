@@ -8,8 +8,8 @@ use std::{collections::HashMap, io::IsTerminal};
 
 use anyhow::{anyhow, bail, Result};
 use toss_ticker::candles::{fetch_daily_many, Candle};
-use toss_ticker::sml::render::{padl, padr};
 use toss_ticker::sml::{DEFAULT_RF_KR, DEFAULT_RF_US};
+use toss_ticker::text::{clip, pad, rpad};
 use toss_ticker::watchlist::Market;
 use toss_ticker::{book_box, is_kr, normalize_code, TokenCache};
 
@@ -349,19 +349,6 @@ fn report(
     Ok(out)
 }
 
-/// 표시 폭 w 안에 들어가게 뒤를 자른다
-pub fn clip(s: &str, w: usize) -> String {
-    let mut out = String::new();
-    for c in s.chars() {
-        out.push(c);
-        if !padr(&out, w + 1).ends_with(' ') {
-            out.pop();
-            break;
-        }
-    }
-    out
-}
-
 /// 정사각 표. 터미널 폭(`width`)을 넘으면 열을 나눠 아래에 이어 그린다
 fn matrix(
     codes: &[&str],
@@ -380,18 +367,18 @@ fn matrix(
     let blocks: Vec<String> = idx
         .chunks(per)
         .map(|js| {
-            let head: String = js.iter().map(|&j| padl(codes[j], cell_w)).collect();
-            let mut out = format!("{b}{}{}{head}{r}\n", padr("종목", NAME_W), padr("코드", CODE_W));
+            let head: String = js.iter().map(|&j| rpad(codes[j], cell_w)).collect();
+            let mut out = format!("{b}{}{}{head}{r}\n", pad("종목", NAME_W), pad("코드", CODE_W));
             for (i, code) in codes.iter().enumerate() {
                 let name = clip(names.get(*code).map_or("", |s| s.trim()), NAME_W - 1);
-                out += &format!("{}{}", padr(&name, NAME_W), padr(code, CODE_W));
+                out += &format!("{}{}", pad(&name, NAME_W), pad(code, CODE_W));
                 for &j in js {
                     let (text, c) = match &cells[i][j] {
                         Some((t, _)) if i == j => (t.as_str(), col("\x1b[2m")),
                         Some((t, v)) => (t.as_str(), col(if *v < 0.0 { "\x1b[34m" } else { "\x1b[31m" })),
                         None => ("-", ""),
                     };
-                    out += &format!("{c}{}{}", padl(text, cell_w), if c.is_empty() { "" } else { r });
+                    out += &format!("{c}{}{}", rpad(text, cell_w), if c.is_empty() { "" } else { r });
                 }
                 out.push('\n');
             }

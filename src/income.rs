@@ -7,7 +7,7 @@ use anyhow::Result;
 
 use crate::cashflow::{self, month, series_types, Info, BOLD, DIM, RST};
 use crate::statement::{self, growth, percent, table, unit, Items, Kind, Line, Period};
-use crate::watch::left;
+use toss_ticker::text::pad;
 
 pub const USAGE: &str = "\
 사용법: toss-ticker inc <종목...>
@@ -98,7 +98,7 @@ fn shares(p: &Period) -> String {
         if let Some(m) = margin(p, name) {
             // 비용이 매출보다 큰 회사는 100에서 자른다
             let n = (m.clamp(0.0, 100.0) / 100.0 * BAR as f64).round() as usize;
-            out += &format!("{}│{} {m:.1}\n", left(label, 13), c.repeat(n));
+            out += &format!("{}│{} {m:.1}\n", pad(label, 13), c.repeat(n));
         }
     }
     out

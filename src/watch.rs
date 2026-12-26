@@ -19,6 +19,7 @@ use std::{
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
 use tokio::time::interval;
+use toss_ticker::file::{atomic_write, Kind};
 use toss_ticker::live::{Background, Event, Live};
 pub use toss_ticker::watchlist::{load, load_market, market_path, split_codes, split_market, valid_code, Market};
 use toss_ticker::{normalize_code, trade_declaration, TokenCache, MAX_SUBS_PER_CONN};
@@ -28,7 +29,6 @@ mod table;
 mod tech;
 
 pub use row::{apply_trade, build_row, merge_rest, new_session, parse_daily, sort_rows, Daily, Row};
-pub(crate) use table::{clip, left, right};
 pub use table::{fit_height, footnote, render_table};
 pub use tech::{Tech, LONG_RSI_PERIOD, MA_PERIOD, RSI_PERIOD, SHORT_MAS};
 
@@ -98,10 +98,7 @@ fn save(m: Market, codes: &[String]) -> Result<PathBuf> {
         text.push_str(c);
         text.push('\n');
     }
-    // 임시 파일에 쓰고 rename → 저장 도중 중단돼도 기존 목록이 반쯤 잘린 채 남지 않음
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text).with_context(|| format!("{} 저장 실패", tmp.display()))?;
-    std::fs::rename(&tmp, &path).with_context(|| format!("{} 저장 실패", path.display()))?;
+    atomic_write(&path, text, Kind::Data)?;
     Ok(path)
 }
 
