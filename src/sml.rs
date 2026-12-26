@@ -19,18 +19,18 @@ use crate::candles::Candle;
 use crate::text::fit_screen;
 use crate::{is_kr, quotes, watchlist as watch};
 
-pub mod calc;
 pub mod keys;
 pub mod render;
 #[cfg(test)]
+#[path = "../tests/support/sml_data.rs"]
 mod testdata;
 
-pub use calc::{
+pub use keys::{apply_key, parse_keys, Key, TtyKeys};
+use render::render_parts;
+pub use tossinvest_analytics::sml::{
     align, annualize, apply_live, beta, build, build_at, point, returns, Group, Point, Sml, Spec, Window,
     MIN_ANNUALIZE_DAYS,
 };
-pub use keys::{apply_key, parse_keys, Key, TtyKeys};
-use render::render_parts;
 
 /// 분석 기간 한도 (거래일)
 pub const MAX_DAYS: usize = 1000;

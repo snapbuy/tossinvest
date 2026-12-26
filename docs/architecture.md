@@ -2,7 +2,7 @@
 
 [← README](../README.md)
 
-크레이트를 하나씩 나누는 중입니다. 지금은 `tossinvest-core`(`crates/core`)와 `tossinvest-brokers`(`crates/brokers`)가 나뉘어 있고, 나머지는 루트 패키지 `toss-ticker` 안에 있습니다.
+크레이트를 하나씩 나누는 중입니다. 지금은 `crates/`의 `core`, `brokers`, `analytics`가 나뉘어 있고, 나머지는 루트 패키지 `toss-ticker` 안에 있습니다.
 단계를 마칠 때마다 아래 [순서](#순서)를 갱신합니다.
 
 ## 경계
@@ -32,7 +32,7 @@
 |---|---|
 | core | `symbol`, `price`, `value`, `file`, `date`, `http`, `watchlist`, `order_safety`, `order_lookup`, `candle`, `finance`(재무 자료형), `quotes`(상태만) |
 | brokers | `auth`, `ws`, `live`, `hub`, `toss`, `candles`, `kiwoom`, `kiwoom_rest`, `public::{naver, yahoo, marketcap, quotes}` |
-| analytics | `sigma`, `strategy`, `cluster`, `sml::calc`, `prob::calc`, `bollinger::calc`, 그리고 `covcorl`·`lasso`·`frontier`·`rsi`·`histo`의 계산 |
+| analytics | `sigma`, `strategy`, `bollinger`, `prob`, `sml`, `returns`(공통 거래일 수익률·상관), `cluster`, `lasso`, `frontier`, `histo`, `tech`(RSI·이동평균) |
 | tui | `text`, `cli`, `book_box`, `sml::render`, `sml::keys`, `chart::render`, `watch::table`, `quotes::render`, `prob`·`ma`·`bollinger`·`sd`·`sml`의 옵션과 표, 재무 명령의 표 |
 | 실행 파일 | 한 프로그램만 쓰는 인자 해석, `*_toss.rs`, `watch`·`chart`의 실행 흐름, `toss-order`·`kiwoom-order`·`toss-mcp` |
 
@@ -42,10 +42,10 @@
 
 - 네트워크: `http`는 토스·키움을 모릅니다. 토스 조회는 `toss`, 날짜와 장 시간은 `date`로 나눴습니다.
 - 시세 상자: `quotes`는 상태, `public::quotes`(`brokers`)는 조회, `quotes::render`는 그리기입니다. 조회와 그리기는 서로를 모릅니다.
-- 계산과 표: `prob`과 `bollinger`를 `calc`와 `render`로 나눴고, `ma`와 `sd`에는 옵션과 표만 남기고 계산을 `strategy`와 `sigma`로 옮겼습니다.
+- 계산과 표: `prob`과 `bollinger`의 계산과 그리기를 나눴고, `ma`와 `sd`에는 옵션과 표만 남기고 계산을 `strategy`와 `sigma`로 옮겼습니다.
 
 `kiwoom` ↔ `kiwoom_rest`, `live` ↔ `hub`, `auth`·`toss`는 서로 부르지만 같은 크레이트에 들어가므로 그대로 둡니다.
-`toss-ticker`만 쓰는 `covcorl`·`lasso`·`frontier`·`rsi`·`histo`·`alpha`는 공용 모듈이 이들에 기대지 않으므로, 4~5단계에서 옮기면서 나눕니다.
+`toss-ticker`만 쓰는 `covcorl`·`lasso`·`frontier`·`rsi`·`histo`·`alpha`는 공용 모듈이 이들에 기대지 않으므로 4단계에서 계산을, 5단계에서 표를 옮깁니다.
 
 ## 순서
 
@@ -54,7 +54,7 @@
 1. [x] 서로 물린 모듈 끊기 (파일 이동 없음)
 2. [x] 워크스페이스로 바꾸고 `core` 분리
 3. [x] `brokers` 분리
-4. [ ] `analytics` 분리
+4. [x] `analytics` 분리
 5. [ ] `tui` 분리
 6. [ ] 루트 `src/lib.rs`의 재내보내기 제거
 

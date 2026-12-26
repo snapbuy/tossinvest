@@ -1214,7 +1214,16 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-tungstenite",
+ "tossinvest-analytics",
  "tossinvest-brokers",
+ "tossinvest-core",
+]
+
+[[package]]
+name = "tossinvest-analytics"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
  "tossinvest-core",
 ]
 

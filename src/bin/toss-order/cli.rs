@@ -40,7 +40,7 @@ pub const USAGE: &str = "\
     σ 산출기간(기본 250거래일)은 명령 뒤 숫자나 --days로: toss-order sdma 30 005930, toss-order sd 60 AAPL 3
     σ 값만 보기 (주문 없음): toss-ticker sd [기간] <종목...>
 
-매매 전략 (기본값은 src/strategy.rs에서 편집):
+매매 전략 (기본값은 crates/analytics/src/strategy.rs에서 편집):
   toss-order signal   [ma-cross] <종목>                    20일선·60일선과 매수/매도/관망 신호 (조회만)
   toss-order strategy [ma-cross] <종목> <수량> [-p 가격]    신호대로 주문: 매수 신호 + 미보유면 매수,
   toss-order strategy [ma-cross] <종목> --amount <달러>       매도 신호 + 보유면 전량 시장가 매도, 아니면 아무것도 안 함

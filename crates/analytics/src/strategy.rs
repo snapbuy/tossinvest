@@ -10,11 +10,12 @@
 //!   그대로 부르므로, 규칙을 바꾸면 실주문 신호와 백테스트가 함께 바뀐다.
 //! - 고친 뒤 `cargo test strategy`로 확인하고 `toss-order backtest ma-cross <종목>`으로 과거 성과를 본다.
 //!
-//! 이 파일은 신호만 계산한다. 실제 주문 전송·확인(`y`)은 `src/bin/toss-order/`가 맡는다.
+//! 이 모듈은 신호만 계산한다. 실제 주문 전송·확인(`y`)은 `src/bin/toss-order/`가 맡는다.
+
+use tossinvest_core::candle::Candle;
+use tossinvest_core::date::ymd;
 
 use crate::bollinger::{band, Band};
-use crate::candles::Candle;
-use crate::date::ymd;
 
 // ───────────────────────── 편집할 기본값 ─────────────────────────
 

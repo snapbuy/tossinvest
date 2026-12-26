@@ -1,0 +1,11 @@
+[package]
+name = "tossinvest-analytics"
+description = "일봉과 수익률로 하는 계산: 변동성, 확률, 증권시장선, 투자선, 매매 신호"
+version = "0.0.0" # 배포 버전은 루트 Cargo.toml에만 둔다
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+tossinvest-core.workspace = true
+anyhow.workspace = true

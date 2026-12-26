@@ -62,7 +62,7 @@ toss-order signal NVDA --fast 5 --slow 20        # 기간 바꾸기
 - 주문은 일반 주문과 같은 확인 화면을 거치고 **`y`를 직접 입력해야** 전송됩니다. 반복 실행·확인 생략 옵션은 없습니다.
 - 신호는 끝난 봉으로만 계산합니다. 장중의 오늘 봉은 종가가 계속 바뀌므로 빼며, 포함하려면 `--include-today`.
 - 백테스트는 신호 다음 날 시가에 전액 매수·전량 매도하고 매매마다 `--fee`(기본 0.1%)를 뺀다고 가정합니다.
-- 전략 규칙과 기본값(기간·비용)은 [`src/strategy.rs`](../src/strategy.rs)에 모여 있어 이 파일만 고치면 됩니다.
+- 전략 규칙과 기본값(기간·비용)은 [`crates/analytics/src/strategy.rs`](../crates/analytics/src/strategy.rs)에 모여 있어 이 파일만 고치면 됩니다.
   백테스트도 같은 함수를 쓰므로 규칙을 바꾸면 `cargo test strategy`와 `toss-order backtest`로 바로 확인할 수 있습니다.
 
 ## 매매 전략: 볼린저 하단 매수·홀딩

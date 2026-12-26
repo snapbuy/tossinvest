@@ -1,6 +1,6 @@
 //! 목표·손절 가격에 닿은 과거 비율과 정규모형 확률 계산
 
-use crate::candles::Candle;
+use tossinvest_core::candle::Candle;
 
 /// 과거 구간이 이보다 적으면 계산하지 않음
 pub const MIN_WINDOWS: usize = 20;
@@ -154,5 +154,12 @@ mod tests {
         assert_eq!(model_touch(0.0, 1, 1.01), 0.0);
         // 위아래 대칭
         assert!((model_touch(0.02, 1, 1.0 / 1.02) - model_touch(0.02, 1, 1.02)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn normal_cdf_values() {
+        assert!((norm_cdf(0.0) - 0.5).abs() < 1e-7);
+        assert!((norm_cdf(1.96) - 0.975).abs() < 1e-4);
+        assert!((norm_cdf(-1.0) - 0.158_655).abs() < 1e-5);
     }
 }

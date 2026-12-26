@@ -14,11 +14,12 @@
 
 use anyhow::{anyhow, bail, Result};
 
-pub mod calc;
 pub mod render;
 
-pub use calc::{after_close, daily_sigma, default_fee, model_touch, multiple, norm_cdf, same_day, Count};
 pub use render::{bar, render, View};
+pub use tossinvest_analytics::prob::{
+    after_close, daily_sigma, default_fee, model_touch, multiple, norm_cdf, same_day, Count,
+};
 
 const DEFAULT_DAYS: usize = 750;
 const MAX_DAYS: usize = 2000;
