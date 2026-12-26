@@ -30,8 +30,9 @@ pub const USAGE: &str = "\
 /// 막대 최대 칸 수
 const BAR: usize = 40;
 
+/// 소문자만 명령. 대문자는 종목 티커로 본다
 pub fn is_cmd(a: &str) -> bool {
-    a.strip_prefix("--").unwrap_or(a).eq_ignore_ascii_case("rev")
+    matches!(a, "rev" | "--rev")
 }
 
 /// 성장률(%). 앞 매출이 0 이하면 비율에 뜻이 없어 None
@@ -250,7 +251,7 @@ mod tests {
 
     #[test]
     fn command_and_growth() {
-        assert!(is_cmd("rev") && is_cmd("--REV") && !is_cmd("revenue"));
+        assert!(is_cmd("rev") && is_cmd("--rev") && !is_cmd("REV") && !is_cmd("revenue"));
         assert_eq!(growth(0.0, 5.0), None);
         assert!((growth(100.0, 90.0).unwrap() + 10.0).abs() < 1e-9);
         assert!((cagr(100.0, 121.0, 2.0).unwrap() - 10.0).abs() < 1e-9);

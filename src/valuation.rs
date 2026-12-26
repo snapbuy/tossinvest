@@ -24,8 +24,9 @@ pub enum Kind {
 
 impl Kind {
     /// "per" / "eps" (앞에 -- 붙여도 됨) → Kind
+    /// 소문자만 명령. 대문자는 종목 티커로 본다 (EPS는 미국 ETF)
     pub fn of(cmd: &str) -> Option<Kind> {
-        match cmd.strip_prefix("--").unwrap_or(cmd).to_ascii_lowercase().as_str() {
+        match cmd.strip_prefix("--").unwrap_or(cmd) {
             "per" => Some(Kind::Per),
             "eps" => Some(Kind::Eps),
             _ => None,
@@ -225,7 +226,7 @@ mod tests {
     fn kind_from_command() {
         assert_eq!(Kind::of("per"), Some(Kind::Per));
         assert_eq!(Kind::of("--eps"), Some(Kind::Eps));
-        assert_eq!(Kind::of("PER"), Some(Kind::Per));
+        assert_eq!(Kind::of("PER"), None);
         assert_eq!(Kind::of("pers"), None);
     }
 

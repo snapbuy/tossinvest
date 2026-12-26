@@ -28,7 +28,7 @@ toss-ticker np 005930                  # 기업 순이익 추이: 연간·분기
 toss-ticker rev 005930                 # 기업 매출 성장: 연간·분기 매출과 성장률·영업이익률, 막대, 연평균 성장률 요약 (야후 파이낸스 기준, 토스 키 없이 됨)
 toss-ticker inc 005930                 # 손익계산서 추이: 매출·원가·판관비·영업이익·세전이익·순이익과 이익률, 연간·분기 (야후 파이낸스 기준, 토스 키 없이 됨)
 toss-ticker bal 005930                 # 대차대조표 요약: 자산·부채·자본 연간·분기, 부채비율·유동비율·순현금 (야후 파이낸스 기준, 토스 키 없이 됨)
-toss-ticker fundamentals 005930        # 재무 요약: 위 재무 명령(cash·cpx·np·rev·inc·bal)의 핵심과 PER·PBR·PSR·FCF 수익률을 한 화면에 (야후 파이낸스 기준, 토스 키 없이 됨)
+toss-ticker fds 005930                 # 재무 요약: 위 재무 명령(cash·cpx·np·rev·inc·bal)의 핵심과 PER·PBR·PSR·FCF 수익률을 한 화면에 (야후 파이낸스 기준, 토스 키 없이 됨)
 toss-ticker sml 005930 AAPL            # 증권시장선(베타 vs 수익률)
 toss-ticker alpha                      # 젠센 알파 표, 알파 큰 순 (sml과 같은 계산, alpha kr|us, alpha 100 NVDA = 100거래일)
 toss-ticker cov 005930, 000660         # 종목 간 일간 수익률 공분산 표 (단위 %², 대각선은 분산, 기본 250거래일)

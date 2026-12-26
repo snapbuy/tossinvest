@@ -48,8 +48,9 @@ const FIELDS: [&str; 11] = [
     "NonInterestExpense",
 ];
 
+/// 소문자만 명령. 대문자는 종목 티커로 본다
 pub fn is_cmd(a: &str) -> bool {
-    a.strip_prefix("--").unwrap_or(a).eq_ignore_ascii_case("inc")
+    matches!(a, "inc" | "--inc")
 }
 
 pub fn margin(p: &Period, name: &str) -> Option<f64> {
@@ -198,7 +199,7 @@ mod tests {
 
     #[test]
     fn renders_income_statement() {
-        assert!(is_cmd("inc") && is_cmd("--INC") && !is_cmd("income"));
+        assert!(is_cmd("inc") && is_cmd("--inc") && !is_cmd("INC") && !is_cmd("income"));
         let info = Info { name: "삼성전자".into(), ..Default::default() };
         let t = render("005930", &info, &samsung(), false).unwrap();
         assert!(!t.contains('\x1b') && t.contains("단위: 조원, 최근4분기 = 2026-09까지 1년"), "{t}");

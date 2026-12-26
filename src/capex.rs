@@ -32,8 +32,9 @@ pub const USAGE: &str = "\
 /// 막대 최대 칸 수
 const BAR: usize = 40;
 
+/// 소문자만 명령. 대문자는 종목 티커로 본다
 pub fn is_cmd(a: &str) -> bool {
-    a.strip_prefix("--").unwrap_or(a).eq_ignore_ascii_case("cpx")
+    matches!(a, "cpx" | "--cpx")
 }
 
 /// 쓴 금액(양수)
@@ -242,7 +243,7 @@ mod tests {
 
     #[test]
     fn command_and_change() {
-        assert!(is_cmd("cpx") && is_cmd("--CPX") && !is_cmd("cash"));
+        assert!(is_cmd("cpx") && is_cmd("--cpx") && !is_cmd("CPX") && !is_cmd("cash"));
         let q = rows(&samsung().quarterly, 3);
         assert_eq!((q[0].change, q[1].change), (None, None)); // 빠진 분기 너머로는 비교하지 않음
         assert!((q[2].change.unwrap() + 0.187).abs() < 1e-3);

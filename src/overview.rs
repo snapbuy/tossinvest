@@ -1,4 +1,4 @@
-//! `toss-ticker fundamentals <종목...>`: `rev`·`inc`·`np`·`cash`·`cpx`·`bal`의 핵심을 한 화면에 요약
+//! `toss-ticker fds <종목...>`: `rev`·`inc`·`np`·`cash`·`cpx`·`bal`의 핵심을 한 화면에 요약
 //!
 //! 자료는 다른 재무 명령과 같은 야후 파이낸스에서 한 번에 받는다 (cashflow.rs·statement.rs).
 //! 대차대조표는 시점 값이라 '최근4분기' 열에는 가장 최근 분기 말 값을 넣는다.
@@ -13,7 +13,7 @@ use crate::statement::{self, growth, percent, table, unit, Items, Kind, Line, Pe
 use crate::watch::left;
 
 pub const USAGE: &str = "\
-사용법: toss-ticker fundamentals <종목...>
+사용법: toss-ticker fds <종목...>
 
   기업의 재무 상태를 한 화면에 요약합니다. 연간 최근 4년 + 최근 4분기 합.
     성장·이익  매출, 영업이익, 순이익과 성장률·이익률
@@ -29,14 +29,15 @@ pub const USAGE: &str = "\
 
   종목: 국내 6자리 코드(005930) 또는 해외 티커(AAPL). 쉼표나 공백으로 여러 개. ETF는 없음.
 
-  예: toss-ticker fundamentals 005930
-      toss-ticker fundamentals NVDA AAPL";
+  예: toss-ticker fds 005930
+      toss-ticker fds NVDA AAPL";
 
 const FLOWS: [&str; 6] =
     [REVENUE, "OperatingIncome", "NetIncome", "OperatingCashFlow", "CapitalExpenditure", "FreeCashFlow"];
 
+/// 소문자만 명령. 대문자는 종목 티커로 본다
 pub fn is_cmd(a: &str) -> bool {
-    a.strip_prefix("--").unwrap_or(a).eq_ignore_ascii_case("fundamentals")
+    matches!(a, "fds" | "--fds")
 }
 
 /// 쓴 돈(양수). 야후에는 음수로 들어온다
@@ -270,7 +271,7 @@ mod tests {
 
     #[test]
     fn renders_overview() {
-        assert!(is_cmd("fundamentals") && is_cmd("--fundamentals") && !is_cmd("fund"));
+        assert!(is_cmd("fds") && is_cmd("--fds") && !is_cmd("FDS"));
         let info = Info { name: "삼성전자".into(), cap: Some((1075.13e12, "KRW".into())), ..Default::default() };
         let t = render("005930", &info, &samsung(), false).unwrap();
         assert!(!t.contains('\x1b') && t.contains("단위: 조원, 시가총액 1,075.1조원"), "{t}");

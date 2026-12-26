@@ -49,8 +49,9 @@ pub const BOLD: &str = "\x1b[1m";
 pub const DIM: &str = "\x1b[2m";
 pub const RST: &str = "\x1b[0m";
 
+/// 소문자만 명령. 대문자는 종목 티커로 본다
 pub fn is_cmd(a: &str) -> bool {
-    a.strip_prefix("--").unwrap_or(a).eq_ignore_ascii_case("cash")
+    matches!(a, "cash" | "--cash")
 }
 
 #[derive(Debug, PartialEq)]
@@ -612,7 +613,7 @@ mod tests {
 
     #[test]
     fn args_and_symbols() {
-        assert!(is_cmd("cash") && is_cmd("--cash") && !is_cmd("cov"));
+        assert!(is_cmd("cash") && is_cmd("--cash") && !is_cmd("CASH") && !is_cmd("cov"));
         let o = parse_args(&a(&["cash", "005930,nvda", "-q", "NVDA"])).unwrap().unwrap();
         assert_eq!(o, Opts { symbols: a(&["005930", "NVDA"]), quarter: true });
         assert!(parse_args(&a(&["cash"])).unwrap().is_none());

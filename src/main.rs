@@ -54,8 +54,10 @@
 //!   (매출에서 순이익까지 항목별 추이와 이익률. 토스 자격증명 없이 됨. 자세한 옵션은 toss-ticker inc --help)
 //! 대차대조표: toss-ticker bal <종목...>
 //!   (자산·부채·자본 요약과 부채비율·유동비율·순현금. 토스 자격증명 없이 됨. 자세한 옵션은 toss-ticker bal --help)
-//! 재무 요약: toss-ticker fundamentals <종목...>
-//!   (위 재무 명령들의 핵심을 한 화면에. 토스 자격증명 없이 됨. 자세한 옵션은 toss-ticker fundamentals --help)
+//! 재무 요약: toss-ticker fds <종목...>
+//!   (위 재무 명령들의 핵심을 한 화면에. 토스 자격증명 없이 됨. 자세한 옵션은 toss-ticker fds --help)
+//!
+//! 명령은 소문자, 종목은 대문자로 구분한다: fds·cash·np·eps 등은 명령, FDS·CASH·NP·EPS는 종목
 //!
 //! 관심종목: toss-ticker watch [kr|us] [add|rm|list|clear] [종목...] [-s rate] [--once]
 //!   (자세한 옵션은 toss-ticker watch --help)
@@ -396,6 +398,21 @@ async fn seed_quotes(
 
 // ───────────────────────── main ─────────────────────────
 
+/// 종목 없이 명령만 쳤을 때 덧붙이는 안내. 명령 이름이 티커이기도 하면(FDS, CASH) 시세를 보려던 것일 수 있다
+fn ticker_hint(args: &[String]) -> Option<String> {
+    let [cmd] = args else { return None };
+    let name = cmd.strip_prefix("--").unwrap_or(cmd);
+    let up = name.to_ascii_uppercase();
+    Some(format!("소문자 {name}은(는) 명령, 대문자 {up}은(는) 종목입니다. {up} 종목의 시세는 toss-ticker {up}"))
+}
+
+fn print_usage(args: &[String], usage: &str) {
+    println!("{usage}");
+    if let Some(h) = ticker_hint(args) {
+        println!("\n{h}");
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -498,7 +515,7 @@ async fn main() -> Result<()> {
 
     if args.first().and_then(|a| valuation::Kind::of(a)).is_some() {
         let Some(opts) = valuation::parse_args(&args)? else {
-            println!("{}", valuation::USAGE);
+            print_usage(&args, valuation::USAGE);
             return Ok(());
         };
         return tokio::select! {
@@ -509,7 +526,7 @@ async fn main() -> Result<()> {
 
     if args.first().is_some_and(|a| capex::is_cmd(a)) {
         let Some(symbols) = cashflow::parse_symbols(&args[1..], capex::USAGE)? else {
-            println!("{}", capex::USAGE);
+            print_usage(&args, capex::USAGE);
             return Ok(());
         };
         return tokio::select! {
@@ -520,7 +537,7 @@ async fn main() -> Result<()> {
 
     if args.first().is_some_and(|a| netprofit::is_cmd(a)) {
         let Some(symbols) = cashflow::parse_symbols(&args[1..], netprofit::USAGE)? else {
-            println!("{}", netprofit::USAGE);
+            print_usage(&args, netprofit::USAGE);
             return Ok(());
         };
         return tokio::select! {
@@ -531,7 +548,7 @@ async fn main() -> Result<()> {
 
     if args.first().is_some_and(|a| revenue::is_cmd(a)) {
         let Some(symbols) = cashflow::parse_symbols(&args[1..], revenue::USAGE)? else {
-            println!("{}", revenue::USAGE);
+            print_usage(&args, revenue::USAGE);
             return Ok(());
         };
         return tokio::select! {
@@ -542,7 +559,7 @@ async fn main() -> Result<()> {
 
     if args.first().is_some_and(|a| income::is_cmd(a)) {
         let Some(symbols) = cashflow::parse_symbols(&args[1..], income::USAGE)? else {
-            println!("{}", income::USAGE);
+            print_usage(&args, income::USAGE);
             return Ok(());
         };
         return tokio::select! {
@@ -553,7 +570,7 @@ async fn main() -> Result<()> {
 
     if args.first().is_some_and(|a| balance::is_cmd(a)) {
         let Some(symbols) = cashflow::parse_symbols(&args[1..], balance::USAGE)? else {
-            println!("{}", balance::USAGE);
+            print_usage(&args, balance::USAGE);
             return Ok(());
         };
         return tokio::select! {
@@ -564,7 +581,7 @@ async fn main() -> Result<()> {
 
     if args.first().is_some_and(|a| overview::is_cmd(a)) {
         let Some(symbols) = cashflow::parse_symbols(&args[1..], overview::USAGE)? else {
-            println!("{}", overview::USAGE);
+            print_usage(&args, overview::USAGE);
             return Ok(());
         };
         return tokio::select! {
@@ -575,7 +592,7 @@ async fn main() -> Result<()> {
 
     if args.first().is_some_and(|a| cashflow::is_cmd(a)) {
         let Some(opts) = cashflow::parse_args(&args)? else {
-            println!("{}", cashflow::USAGE);
+            print_usage(&args, cashflow::USAGE);
             return Ok(());
         };
         return tokio::select! {
@@ -652,7 +669,7 @@ async fn main() -> Result<()> {
     let mut codes: Vec<String> = Vec::new();
     for c in args.iter().flat_map(|a| watch::split_codes(a)) {
         if !watch::valid_code(&c) || c.starts_with('-') {
-            bail!("알 수 없는 종목코드·옵션: {c}\n\n사용법: toss-ticker [종목...]  (chart, histo, prob, rsi, ma, bol, per, eps, cash, cpx, np, rev, inc, bal, fundamentals, sml, alpha, cov, corl, frontier, lasso, watch, --rank 는 각 --help 참고)");
+            bail!("알 수 없는 종목코드·옵션: {c}\n\n사용법: toss-ticker [종목...]  (chart, histo, prob, rsi, ma, bol, per, eps, cash, cpx, np, rev, inc, bal, fds, sml, alpha, cov, corl, frontier, lasso, watch, --rank 는 각 --help 참고)");
         }
         if !codes.contains(&c) {
             codes.push(c);

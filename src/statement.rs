@@ -1,4 +1,4 @@
-//! 재무제표를 원래 모양(항목이 줄, 기간이 열)으로 보여 주는 공통 부분. `inc`(손익계산서)·`bal`(대차대조표)·`fundamentals`(요약)가 쓴다.
+//! 재무제표를 원래 모양(항목이 줄, 기간이 열)으로 보여 주는 공통 부분. `inc`(손익계산서)·`bal`(대차대조표)·`fds`(요약)가 쓴다.
 //! 자료는 `cash`와 같은 야후 fundamentals-timeseries 주소에서 받는다 (cashflow.rs).
 
 use std::collections::BTreeMap;

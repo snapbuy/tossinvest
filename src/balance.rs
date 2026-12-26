@@ -54,8 +54,9 @@ pub const FIELDS: [&str; 15] = [
     "RetainedEarnings",
 ];
 
+/// 소문자만 명령. 대문자는 종목 티커로 본다
 pub fn is_cmd(a: &str) -> bool {
-    a.strip_prefix("--").unwrap_or(a).eq_ignore_ascii_case("bal")
+    matches!(a, "bal" | "--bal")
 }
 
 /// 단기투자까지 더한 현금. 은행처럼 없으면 현금만
@@ -246,7 +247,7 @@ mod tests {
 
     #[test]
     fn renders_balance_sheet() {
-        assert!(is_cmd("bal") && is_cmd("--BAL") && !is_cmd("balance"));
+        assert!(is_cmd("bal") && is_cmd("--bal") && !is_cmd("BAL") && !is_cmd("balance"));
         let info = Info { name: "삼성전자".into(), cap: Some((1075.13e12, "KRW".into())), ..Default::default() };
         let t = render("005930", &info, &samsung(), false).unwrap();
         assert!(!t.contains('\x1b') && t.contains("대차대조표  단위: 조원"), "{t}");
