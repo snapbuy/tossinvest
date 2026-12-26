@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
 
-use crate::{candles::Candle, prob};
+use tossinvest_core::candle::Candle;
+
+use crate::prob;
 
 /// σ를 계산할 일간 수익률 개수 (거래일) 기본값
 pub const SIGMA_DAYS: usize = 250;

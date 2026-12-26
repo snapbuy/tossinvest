@@ -1,6 +1,6 @@
 //! 매매 전략 명령 (signal / strategy / backtest)
 //!
-//! 신호 계산은 src/strategy.rs(라이브러리)에 있다. 여기서는 일봉을 받아 신호를 보여 주고,
+//! 신호 계산은 crates/analytics/src/strategy.rs에 있다. 여기서는 일봉을 받아 신호를 보여 주고,
 //! 신호가 있으면 기존 주문 흐름(place / place_oto)에 넘긴다. 확인 화면과 `y` 입력은 그대로 거친다.
 //! 반복 실행·확인 생략 옵션은 두지 않는다 (하루 한 번 사람이 실행하는 용도).
 

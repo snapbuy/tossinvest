@@ -27,11 +27,10 @@ use toss_ticker::{normalize_code, trade_declaration, TokenCache, MAX_SUBS_PER_CO
 
 mod row;
 mod table;
-mod tech;
 
 pub use row::{apply_trade, build_row, merge_rest, new_session, parse_daily, sort_rows, Daily, Row};
 pub use table::{fit_height, footnote, render_table};
-pub use tech::{Tech, LONG_RSI_PERIOD, MA_PERIOD, RSI_PERIOD, SHORT_MAS};
+pub use tossinvest_analytics::tech::{Tech, LONG_RSI_PERIOD, MA_PERIOD, RSI_PERIOD, SHORT_MAS};
 
 use crate::chart::term_size;
 use toss_ticker::text::fit_screen;

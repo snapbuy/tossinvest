@@ -4,7 +4,11 @@ use std::collections::HashMap;
 
 use anyhow::{bail, Result};
 
-use crate::candles::Candle;
+use tossinvest_core::candle::Candle;
+
+#[cfg(test)]
+#[path = "../../../tests/support/sml_data.rs"]
+mod testdata;
 
 /// 이보다 짧은 기간은 연율화하지 않는다. 16거래일 +30%를 연율화하면 +6,000%가 넘는 식으로
 /// 복리 외삽이 터무니없이 커지므로, 짧은 종목은 그 기간 그대로의 수익률·알파로 본다 (약 3개월)
@@ -314,7 +318,7 @@ pub fn build_at(g: &Group, names: &HashMap<String, String>, rm: Option<f64>, end
 
 #[cfg(test)]
 mod tests {
-    use super::super::testdata::{cs, levered, market_path, pt, sml_with};
+    use super::testdata::{cs, levered, market_path, pt, sml_with};
     use super::*;
 
     #[test]

@@ -1,7 +1,7 @@
-//! SML 테스트용 자료: 일봉·시장 경로·점 만들기
+//! SML 테스트용 자료: 일봉·시장 경로·점 만들기 (계산과 그리기 테스트가 함께 씀)
 
 use super::{Point, Sml, MIN_ANNUALIZE_DAYS};
-use crate::candles::Candle;
+use tossinvest_core::candle::Candle;
 
 pub fn cs(prices: &[f64], start_day: usize) -> Vec<Candle> {
     prices

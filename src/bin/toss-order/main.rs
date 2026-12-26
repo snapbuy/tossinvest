@@ -25,7 +25,7 @@
 //!   toss-order list --cond [--closed] [종목]                      조건주문 목록
 //!   toss-order cancel --cond <조건주문ID>                         조건주문 취소 (이미 나간 주문은 그대로)
 //!
-//!   매매 전략 (신호 계산은 src/strategy.rs, 일봉 기준 하루 한 번 직접 실행):
+//!   매매 전략 (신호 계산은 crates/analytics/src/strategy.rs, 일봉 기준 하루 한 번 직접 실행):
 //!   toss-order signal   [ma-cross] <종목> [--fast 20 --slow 60]       신호만 조회 (주문 없음)
 //!   toss-order strategy [ma-cross] <종목> <수량|--amount A> [-p 가격] [--take-profit R]
 //!                                                                 매수 신호면 미보유일 때만 매수, 매도 신호면 보유분 전량 시장가 매도

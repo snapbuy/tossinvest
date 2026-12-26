@@ -1,8 +1,8 @@
 //! 확률 표와 막대 그리기
 
-use super::calc::{after_close, daily_sigma, model_touch, multiple, same_day, MIN_WINDOWS};
 use crate::text::{pad, rpad, vis_w};
 use crate::{candles::Candle, with_commas};
+use tossinvest_analytics::prob::{after_close, daily_sigma, model_touch, multiple, same_day, MIN_WINDOWS};
 
 /// 막대 그래프 칸 수 (100%일 때)
 const BAR_W: usize = 30;

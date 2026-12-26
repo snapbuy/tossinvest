@@ -7,11 +7,10 @@
 
 use anyhow::{anyhow, bail, Result};
 
-pub mod calc;
 pub mod render;
 
-pub use calc::{band, series, Band};
 pub use render::{render, Line, Row};
+pub use tossinvest_analytics::bollinger::{band, series, Band};
 
 pub const PERIOD: usize = 20;
 pub const MAX_PERIOD: usize = 500;
