@@ -3,7 +3,7 @@
 //!   KIWOOM_APP_KEY=... KIWOOM_SECRET_KEY=... cargo run --example kiwoom_index
 //!   (모의투자: KIWOOM_MOCK=1)
 
-use toss_ticker::kiwoom::{Config, Event, Realtime, TokenManager};
+use tossinvest_brokers::kiwoom::{Config, Event, Realtime, TokenManager};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {

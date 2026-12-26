@@ -3,9 +3,9 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Result};
-use toss_ticker::date::{civil, days_from_civil};
+use tossinvest_core::date::{civil, days_from_civil};
 
-pub use toss_ticker::order_safety::confirm;
+pub use tossinvest_core::order_safety::confirm;
 
 pub const USAGE: &str = "\
 사용법:

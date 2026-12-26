@@ -19,21 +19,24 @@ use std::{
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
 use tokio::time::interval;
-use toss_ticker::file::{atomic_write, Kind};
-use toss_ticker::live::{Background, Event, Live};
-use toss_ticker::public::naver;
-pub use toss_ticker::watchlist::{load, load_market, market_path, split_codes, split_market, valid_code, Market};
-use toss_ticker::{normalize_code, trade_declaration, TokenCache, MAX_SUBS_PER_CONN};
+use tossinvest_brokers::auth::TokenCache;
+use tossinvest_brokers::live::{Background, Event, Live};
+use tossinvest_brokers::public::{naver, quotes};
+use tossinvest_brokers::toss::{api_get, api_get_token, fetch_all};
+use tossinvest_brokers::ws::{trade_declaration, MAX_SUBS_PER_CONN};
+use tossinvest_core::file::{atomic_write, Kind};
+use tossinvest_core::symbol::normalize_code;
+use tossinvest_tui::text::fit_screen;
+
+use crate::chart::term_size;
+
+pub use tossinvest_core::watchlist::{load, load_market, market_path, split_codes, split_market, valid_code, Market};
 
 mod row;
 
 pub use row::{apply_trade, build_row, merge_rest, new_session, parse_daily, sort_rows, Daily};
 pub use tossinvest_analytics::tech::{Tech, MA_PERIOD};
 pub use tossinvest_tui::watch::{fit_height, footnote, render_table, Row};
-
-use crate::chart::term_size;
-use toss_ticker::text::fit_screen;
-use toss_ticker::{api_get, api_get_token, fetch_all};
 
 const MAX_PRICE_SYMBOLS: usize = 200; // GET /api/v1/prices 다건 조회 한도
 const MAX_WATCH: usize = 200;
@@ -439,11 +442,11 @@ pub async fn run(cmd: Cmd, m: Market, auth: TokenCache) -> Result<()> {
     let color = tty && std::env::var_os("NO_COLOR").is_none();
     let once = once || !tty;
     let mut f = Fetcher {
-        http: toss_ticker::http::client(toss_ticker::http::READ_TIMEOUT)?,
+        http: tossinvest_core::http::client(tossinvest_core::http::READ_TIMEOUT)?,
         auth,
         names: HashMap::new(),
         bases: HashMap::new(),
-        naver: crate::quotes::client()?,
+        naver: quotes::client()?,
         eps: HashMap::new(),
         eps_at: None,
     };
@@ -571,7 +574,7 @@ pub async fn run(cmd: Cmd, m: Market, auth: TokenCache) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use toss_ticker::watchlist::{parse_list, KR_TOP30, US_TOP30};
+    use tossinvest_core::watchlist::{parse_list, KR_TOP30, US_TOP30};
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()

@@ -3,18 +3,18 @@
 //! TR: 국내 `/api/dostk/ordr` `kt10000` 매수 · `kt10001` 매도 · `kt10003` 취소,
 //!     미국 `/api/us/ordr` `ust20000` 매수 · `ust20001` 매도 · `ust20003` 취소.
 //!
-//! 전송은 [`send`] 하나로 모으고 공통 안전 규칙(`toss_ticker::order_safety`)을 따른다. 서버가 거절했다고 답한
+//! 전송은 [`send`] 하나로 모으고 공통 안전 규칙(`tossinvest_core::order_safety`)을 따른다. 서버가 거절했다고 답한
 //! 경우([`Rejected`])만 실패로 단정하고, 그 밖의 오류(타임아웃, 끊김, 5xx, 알 수 없는 응답)는 불명으로 기록한다.
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
-use toss_ticker::book_box::fmt_qty;
-use toss_ticker::kiwoom::{is_kr_code, split_us, Rejected, TokenManager};
-use toss_ticker::kiwoom_rest::quote;
-use toss_ticker::order_safety::{
+use tossinvest_brokers::kiwoom::{is_kr_code, split_us, Rejected, TokenManager};
+use tossinvest_brokers::kiwoom_rest::quote;
+use tossinvest_core::http::ApiError;
+use tossinvest_core::order_safety::{
     confirm, from_status, from_transport, submit, warnings, Action, Intent, Journal, Outcome, PreCheck,
 };
-use toss_ticker::ApiError;
+use tossinvest_tui::book_box::fmt_qty;
 
 use crate::api::{kr_cash, kr_code, kr_holdings, kr_open, money, num, text, us_cash, us_holdings, us_open};
 
@@ -439,7 +439,7 @@ pub async fn cancel(t: &TokenManager, j: &Journal, r: &CancelReq) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use toss_ticker::kiwoom::Config;
+    use tossinvest_brokers::kiwoom::Config;
 
     use crate::{
         mock_http::{MockServer, Reply},

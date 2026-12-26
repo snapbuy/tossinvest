@@ -1,4 +1,4 @@
-//! `toss-ticker prob`: 토스 일봉으로 [`toss_ticker::prob`] 계산·화면을 돌린다
+//! `toss-ticker prob`: 토스 일봉으로 [`tossinvest_tui::prob`] 계산·화면을 돌린다
 //!
 //! 터미널이면 웹소켓 체결(`trade:kr`·`trade:us`)로 오늘 봉의 종가·고가·저가를 실시간으로 바꾸고, 그 봉의 종가를
 //! 현재가로 확률·지정가를 계속 다시 계산한다. 정규장 중이고 체결이 들어오고 있으면 '장마감까지' 열(남은 장 시간 동안
@@ -9,20 +9,20 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use crate::chart::term_size;
 use anyhow::{anyhow, Result};
 use serde_json::Value;
 use tokio::time::interval;
-use toss_ticker::text::fit_screen;
-use toss_ticker::value::num;
-use toss_ticker::{
-    candles::{fetch_daily_many, Candle},
-    date, is_kr,
-    live::{Background, Event, Live},
-    normalize_code,
-    prob::{self, View},
-    trade_declaration, TokenCache,
-};
+use tossinvest_brokers::auth::TokenCache;
+use tossinvest_brokers::candles::{fetch_daily_many, Candle};
+use tossinvest_brokers::live::{Background, Event, Live};
+use tossinvest_brokers::ws::trade_declaration;
+use tossinvest_core::date;
+use tossinvest_core::symbol::{is_kr, normalize_code};
+use tossinvest_core::value::num;
+use tossinvest_tui::prob::{self, View};
+use tossinvest_tui::text::fit_screen;
+
+use crate::chart::term_size;
 
 const FRAME_MS: u64 = 250; // 체결이 몰려도 화면은 초당 4번까지만
 const RESYNC_SECS: u64 = 60;
@@ -96,14 +96,14 @@ fn screen(items: &[Item], o: &prob::Opts, color: bool, live: bool) -> String {
 }
 
 pub async fn run(o: prob::Opts, mut auth: TokenCache) -> Result<()> {
-    let http = toss_ticker::http::client(toss_ticker::http::READ_TIMEOUT)?;
+    let http = tossinvest_core::http::client(tossinvest_core::http::READ_TIMEOUT)?;
     let tty = std::io::stdout().is_terminal();
     let color = tty && std::env::var_os("NO_COLOR").is_none();
     // 이름은 한 번에, 일봉은 종목별로, 둘은 서로 기다리지 않게 동시에 받는다
     let _ = auth.get().await;
     let mut auth_names = auth.fork();
     let (names, daily) = tokio::join!(
-        toss_ticker::fetch_names(&http, &mut auth_names, &o.symbols),
+        tossinvest_brokers::toss::fetch_names(&http, &mut auth_names, &o.symbols),
         fetch_daily_many(&http, &mut auth, &o.symbols, o.days, FETCH_CONCURRENCY),
     );
     let mut items = Vec::new();

@@ -4,10 +4,12 @@ use std::{collections::HashMap, io::IsTerminal};
 
 use anyhow::Result;
 use futures_util::{stream, StreamExt};
-use toss_ticker::public::naver;
-use toss_ticker::value::num;
-use toss_ticker::{api_get, load_credentials, normalize_code, TokenCache};
+use tossinvest_brokers::auth::{load_credentials, TokenCache};
+use tossinvest_brokers::public::naver;
+use tossinvest_brokers::toss::api_get;
 use tossinvest_core::finance::Snapshot;
+use tossinvest_core::symbol::normalize_code;
+use tossinvest_core::value::num;
 use tossinvest_tui::valuation::{render, Line, Opts};
 
 const CONCURRENCY: usize = 8;
@@ -41,7 +43,7 @@ async fn toss_names_prices(
 }
 
 pub async fn run(o: Opts) -> Result<()> {
-    let http = toss_ticker::http::client(toss_ticker::http::READ_TIMEOUT)?;
+    let http = tossinvest_core::http::client(tossinvest_core::http::READ_TIMEOUT)?;
     let http_ref = &http;
     let naver = stream::iter(o.symbols.iter().cloned())
         .map(|c| async move {

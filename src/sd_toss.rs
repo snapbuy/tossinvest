@@ -1,15 +1,19 @@
 //! `toss-ticker sd [기간] <종목...>`: 최근 N거래일 일간 수익률 표준편차(σ)와 σ 익절 목표를 종목마다 한 줄씩 출력
 //!
 //! 주문은 내지 않는다 (예전 `toss-order sd <종목>`의 조회 기능). σ로 실제 주문을 내는 것은
-//! `toss-order sd <종목> <수량>`·`sdma`이고, σ는 같은 정의([`toss_ticker::sigma`])·같은 일봉(끝난 봉만)으로 계산한다.
-//! 옵션·표 출력은 [`toss_ticker::sd`] (kiwoom-ticker sd와 공용).
+//! `toss-order sd <종목> <수량>`·`sdma`이고, σ는 같은 정의([`tossinvest_analytics::sigma`])·같은 일봉(끝난 봉만)으로 계산한다.
+//! 옵션·표 출력은 [`tossinvest_tui::sd`] (kiwoom-ticker sd와 공용).
 
 use std::io::IsTerminal;
 
 use anyhow::{bail, Result};
-use toss_ticker::sd::{render, Cmd, Line, Opts};
-use toss_ticker::value::num;
-use toss_ticker::{api_get, is_kr, normalize_code, prob, sd, strategy::completed, TokenCache};
+use tossinvest_analytics::strategy::completed;
+use tossinvest_brokers::auth::TokenCache;
+use tossinvest_brokers::toss::api_get;
+use tossinvest_core::symbol::{is_kr, normalize_code};
+use tossinvest_core::value::num;
+use tossinvest_tui::sd::{render, Cmd, Line, Opts};
+use tossinvest_tui::{prob, sd};
 
 use crate::watch;
 
@@ -40,7 +44,7 @@ pub async fn run(mut o: Opts, mut auth: TokenCache) -> Result<()> {
             bail!("관심종목이 비어 있습니다. 종목을 적어 주세요\n\n{}", usage());
         }
     }
-    let http = toss_ticker::http::client(toss_ticker::http::READ_TIMEOUT)?;
+    let http = tossinvest_core::http::client(tossinvest_core::http::READ_TIMEOUT)?;
     let joined = o.symbols.join(",");
     let price_q = [("symbols", joined.as_str())];
     // 이름·현재가·일봉은 서로 기다리지 않게 동시에 받는다 (토큰을 먼저 받아 두면 갈래마다 다시 발급하지 않음)
@@ -48,9 +52,9 @@ pub async fn run(mut o: Opts, mut auth: TokenCache) -> Result<()> {
     let (mut auth_names, mut auth_prices) = (auth.fork(), auth.fork());
     // 끝난 봉 days+1개가 필요하고, 오늘 봉이 섞여 있으면 하나 빠지므로 하나 더 받는다 (toss-order와 같음)
     let (names, price_list, daily) = tokio::join!(
-        toss_ticker::fetch_names(&http, &mut auth_names, &o.symbols),
+        tossinvest_brokers::toss::fetch_names(&http, &mut auth_names, &o.symbols),
         api_get(&http, &mut auth_prices, "/api/v1/prices", &price_q),
-        toss_ticker::candles::fetch_daily_many(&http, &mut auth, &o.symbols, o.days + 2, FETCH_CONCURRENCY),
+        tossinvest_brokers::candles::fetch_daily_many(&http, &mut auth, &o.symbols, o.days + 2, FETCH_CONCURRENCY),
     );
     let mut prices = std::collections::HashMap::new();
     if let Ok(list) = price_list {

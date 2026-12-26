@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use toss_ticker::kiwoom::{Config, TokenManager};
-use toss_ticker::order_safety::{Action, Journal, Record, State};
+use tossinvest_brokers::kiwoom::{Config, TokenManager};
+use tossinvest_core::order_safety::{Action, Journal, Record, State};
 
 use crate::{
     api::{kr_holdings, us_holdings},

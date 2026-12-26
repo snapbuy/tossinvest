@@ -30,7 +30,7 @@ async fn show_with<T>(
     parse: impl Fn(&Value) -> Option<T> + Copy,
     render: impl Fn(&str, &Info, &T, bool) -> Result<String>,
 ) -> Result<()> {
-    let http = toss_ticker::http::client(toss_ticker::http::READ_TIMEOUT)?;
+    let http = tossinvest_core::http::client(tossinvest_core::http::READ_TIMEOUT)?;
     let http = &http;
     let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     let mut results = stream::iter(symbols.iter())

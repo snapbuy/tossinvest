@@ -12,9 +12,11 @@ use std::{
 use anyhow::{anyhow, bail, Result};
 use serde_json::Value;
 use tokio::time::sleep;
-use toss_ticker::text::{pad, rpad};
-use toss_ticker::value::num;
-use toss_ticker::{api_get, normalize_code, TokenCache};
+use tossinvest_brokers::auth::TokenCache;
+use tossinvest_brokers::toss::api_get;
+use tossinvest_core::symbol::normalize_code;
+use tossinvest_core::value::num;
+use tossinvest_tui::text::{pad, rpad};
 
 const RANKING_DURATIONS: &[&str] = &["realtime", "1d", "1w", "1mo", "3mo", "6mo", "1y"];
 const MIN_EVERY_SECS: u64 = 3;
@@ -304,7 +306,7 @@ fn render(
 // ───────────────────────── 루프 ─────────────────────────
 
 pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
-    let http = toss_ticker::http::client(toss_ticker::http::READ_TIMEOUT)?;
+    let http = tossinvest_core::http::client(tossinvest_core::http::READ_TIMEOUT)?;
     let count = o.count.to_string();
     let exclude = o.exclude_caution.to_string();
     let tty = std::io::stdout().is_terminal();
@@ -374,7 +376,7 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
-    use toss_ticker::text::vis_w;
+    use tossinvest_tui::text::vis_w;
 
     fn args(s: &str) -> Result<Option<Opts>> {
         parse_args(&s.split_whitespace().map(String::from).collect::<Vec<_>>())

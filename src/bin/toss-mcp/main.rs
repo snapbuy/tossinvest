@@ -35,8 +35,10 @@ use tokio::{
     time::{timeout_at, Instant},
 };
 use tokio_tungstenite::tungstenite::Message;
-use toss_ticker::value::num;
-use toss_ticker::{declaration, load_credentials, normalize_code, with_commas, TokenCache, MAX_SUBS_PER_CONN};
+use tossinvest_brokers::auth::{load_credentials, TokenCache};
+use tossinvest_brokers::ws::{declaration, MAX_SUBS_PER_CONN};
+use tossinvest_core::symbol::{normalize_code, with_commas};
+use tossinvest_core::value::num;
 
 use crate::rpc::{err, ok};
 
@@ -92,7 +94,9 @@ async fn fork_auth(auth: &SharedAuth) -> Result<TokenCache> {
 
 fn http() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT.get_or_init(|| toss_ticker::http::client(toss_ticker::http::READ_TIMEOUT).expect("reqwest 클라이언트 생성"))
+    CLIENT.get_or_init(|| {
+        tossinvest_core::http::client(tossinvest_core::http::READ_TIMEOUT).expect("reqwest 클라이언트 생성")
+    })
 }
 
 /// REST GET → 성공 envelope의 `result`. 401이면 토큰을 버리고 한 번만 재시도.
@@ -101,15 +105,15 @@ async fn api_get(auth: &SharedAuth, path: &str, query: &[(&str, &str)]) -> Resul
 }
 
 /// 계좌 컨텍스트 API용: `X-Tossinvest-Account: <accountSeq>` 헤더를 붙인다.
-/// 429(Retry-After)·일시적 404 재시도는 공용 [`toss_ticker::api_get_token_with`]가 맡는다.
+/// 429(Retry-After)·일시적 404 재시도는 공용 [`tossinvest_brokers::toss::api_get_token_with`]가 맡는다.
 async fn api_get_as(auth: &SharedAuth, path: &str, query: &[(&str, &str)], account: Option<i64>) -> Result<Value> {
-    let opts = toss_ticker::GetOpts { account, ..Default::default() };
+    let opts = tossinvest_brokers::toss::GetOpts { account, ..Default::default() };
     let tok = token(auth).await?;
-    match toss_ticker::api_get_token_with(http(), &tok, path, query, opts).await {
-        Err(e) if toss_ticker::is_unauthorized(&e) => {
+    match tossinvest_brokers::toss::api_get_token_with(http(), &tok, path, query, opts).await {
+        Err(e) if tossinvest_core::http::is_unauthorized(&e) => {
             invalidate(auth, &tok).await;
             let tok = token(auth).await?;
-            toss_ticker::api_get_token_with(http(), &tok, path, query, opts).await
+            tossinvest_brokers::toss::api_get_token_with(http(), &tok, path, query, opts).await
         }
         r => r,
     }
@@ -595,13 +599,13 @@ async fn get_quotes(auth: &SharedAuth, args: &Value) -> Result<Value> {
     for attempt in 0..2 {
         let mut cache = fork_auth(auth).await?;
         let tok = cache.get().await?;
-        match toss_ticker::hub::connect(&mut cache).await {
+        match tossinvest_brokers::hub::connect(&mut cache).await {
             Ok(s) => {
                 ws = Some(s);
                 ws_token = tok;
                 break;
             }
-            Err(e) if toss_ticker::is_unauthorized(&e) => {
+            Err(e) if tossinvest_core::http::is_unauthorized(&e) => {
                 invalidate(auth, &tok).await;
                 if attempt == 0 {
                     continue;
@@ -653,7 +657,7 @@ async fn get_quotes(auth: &SharedAuth, args: &Value) -> Result<Value> {
                     }
                 }
             }
-            "error" if toss_ticker::ws_error_is_auth(&f["error"]) => {
+            "error" if tossinvest_brokers::ws::ws_error_is_auth(&f["error"]) => {
                 // 다른 프로그램이 토큰을 새로 받아 끊김 → 다음 호출은 공유 토큰 파일을 다시 읽음
                 invalidate(auth, &ws_token).await;
                 bail!(

@@ -11,15 +11,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
-use toss_ticker::book_box::fmt_qty;
-use toss_ticker::kiwoom::{is_kr_code, Rejected, TokenManager};
-use toss_ticker::kiwoom_rest::{completed_daily, quote, Quote};
-use toss_ticker::order_safety::{confirm, Action, Journal};
-use toss_ticker::price::{fmt_price, take_profit_price};
-use toss_ticker::sigma::{
+use tossinvest_analytics::sigma::{
     all_in_qty, fee_pct, sigma_from_candles, sigma_mult, SigmaTp, MIN_RETURNS, SDMA_BUFFER_PCT, SDMA_FILL_WAIT,
     SIGMA_DAYS, SIGMA_DAYS_RANGE,
 };
+use tossinvest_brokers::kiwoom::{is_kr_code, Rejected, TokenManager};
+use tossinvest_brokers::kiwoom_rest::{completed_daily, quote, Quote};
+use tossinvest_core::order_safety::{confirm, Action, Journal};
+use tossinvest_core::price::{fmt_price, take_profit_price};
+use tossinvest_tui::book_box::fmt_qty;
 
 use crate::api::{kr_code, kr_holdings, kr_orders, money, num, query, text, us_holdings, us_orders, KR_ACNT};
 use crate::order::{check_exchange, check_symbol, order_call, print_dry_run, same_no, send, Qty, Req, Side};
@@ -382,7 +382,7 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use toss_ticker::kiwoom::Config;
+    use tossinvest_brokers::kiwoom::Config;
 
     use crate::order_rules::TempDir;
 
@@ -454,7 +454,7 @@ mod tests {
                 let mut rows: Vec<Value> = (0..300)
                     .map(|i| {
                         c *= if i % 2 == 0 { 1.02 } else { 0.98 };
-                        let ymd = toss_ticker::date::ymd((20_000 + i) * 86_400).replace('-', "");
+                        let ymd = tossinvest_core::date::ymd((20_000 + i) * 86_400).replace('-', "");
                         json!({"dt": ymd, "cur_prc": format!("{c:.6}")})
                     })
                     .collect();

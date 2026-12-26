@@ -21,13 +21,11 @@ use tokio::{
     sync::mpsc,
     time::{interval, sleep_until, Instant},
 };
-use toss_ticker::text::{pad, rpad};
-use toss_ticker::value::num;
-use toss_ticker::{
-    book_box::{draw, now_hms, term_size},
-    live::{Event, Live},
-    normalize_code, with_commas,
-};
+use tossinvest_brokers::live::{Event, Live};
+use tossinvest_core::symbol::{normalize_code, with_commas};
+use tossinvest_core::value::num;
+use tossinvest_tui::book_box::{draw, now_hms, term_size};
+use tossinvest_tui::text::{pad, rpad};
 
 use crate::{api::Api, cli::Args, order::order_line};
 

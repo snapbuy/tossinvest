@@ -12,9 +12,9 @@ use std::io::IsTerminal;
 
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
-use toss_ticker::book_box::{fmt_qty, now_hms, BOLD, DIM, RST};
-use toss_ticker::kiwoom::TokenManager;
-use toss_ticker::text::{clip, pad, rpad};
+use tossinvest_brokers::kiwoom::TokenManager;
+use tossinvest_tui::book_box::{fmt_qty, now_hms, BOLD, DIM, RST};
+use tossinvest_tui::text::{clip, pad, rpad};
 
 use crate::api::{
     kr_cash, kr_code, kr_holdings, kr_open, kr_realized, kr_realized_rows, money, num, query, text, us_cash,

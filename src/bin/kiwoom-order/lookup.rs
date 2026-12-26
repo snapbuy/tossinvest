@@ -1,12 +1,13 @@
-//! `resolve` 전에 보여 줄 키움 주문 내역 조회 (읽기 전용). 비교와 표시는 [`toss_ticker::order_lookup`]
+//! `resolve` 전에 보여 줄 키움 주문 내역 조회 (읽기 전용). 비교와 표시는 [`tossinvest_core::order_lookup`]
 //!
 //! 국내는 `kt00007`로 주문한 날의 전체 주문(체결·취소 포함)을, 미국은 `ust21510`으로 당일 주문을 본다.
 
 use anyhow::{bail, Result};
 use serde_json::Value;
-use toss_ticker::order_lookup::{Candidate, Lookup};
-use toss_ticker::order_safety::{Action, Record};
-use toss_ticker::{date::civil, kiwoom::TokenManager};
+use tossinvest_brokers::kiwoom::TokenManager;
+use tossinvest_core::date::civil;
+use tossinvest_core::order_lookup::{Candidate, Lookup};
+use tossinvest_core::order_safety::{Action, Record};
 
 use crate::api::{kr_code, kr_orders, num, text, us_orders};
 use crate::order::same_no;

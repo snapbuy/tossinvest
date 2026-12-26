@@ -1,6 +1,6 @@
 //! 토스 주문 API 호출: 인증 헤더·계좌 헤더, 401 재시도, 에러 응답을 사람이 읽을 메시지로 바꾸기.
 //! 조회(GET)가 429(요청 한도 초과)로 거절되면 잠깐 쉬고 다시 시도한다.
-//! 주문·취소처럼 서버 상태를 바꾸는 요청은 [`Api::order`]로만 보낸다: 공통 안전 규칙(`toss_ticker::order_safety`)대로
+//! 주문·취소처럼 서버 상태를 바꾸는 요청은 [`Api::order`]로만 보낸다: 공통 안전 규칙(`tossinvest_core::order_safety`)대로
 //! 기록하고 한 번만 보내며, 응답을 못 받거나 429여도 자동으로 다시 보내지 않는다.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -8,11 +8,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, bail, Context, Error, Result};
 use reqwest::Method;
 use serde_json::Value;
-use toss_ticker::{
-    http::{client, retry_after, LONG_TIMEOUT, MAX_429_RETRIES},
-    order_safety::{from_status, from_transport, submit, Action, Intent, Journal, Outcome},
-    read_body, redact, TokenCache, API_BASE,
-};
+use tossinvest_brokers::auth::TokenCache;
+use tossinvest_brokers::toss::API_BASE;
+use tossinvest_core::http::{client, read_body, redact, retry_after, LONG_TIMEOUT, MAX_429_RETRIES};
+use tossinvest_core::order_safety::{from_status, from_transport, submit, Action, Intent, Journal, Outcome};
 
 pub const COND_PATH: &str = "/api/v1/conditional-orders";
 
@@ -192,7 +191,7 @@ pub fn client_order_id() -> String {
 mod tests {
     use super::*;
     use serde_json::json;
-    use toss_ticker::TokenStore;
+    use tossinvest_brokers::auth::TokenStore;
 
     use crate::{
         cond::{build_take_profit, send_cond},

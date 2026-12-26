@@ -72,7 +72,9 @@ mod mock_http;
 mod order_rules;
 
 use anyhow::{bail, Result};
-use toss_ticker::{load_credentials, order_safety::require_terminal, price};
+use tossinvest_brokers::auth::load_credentials;
+use tossinvest_core::order_safety::require_terminal;
+use tossinvest_core::price;
 
 use crate::{
     api::{client_order_id, Api},

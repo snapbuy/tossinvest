@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
-use toss_ticker::order_lookup::Lookup;
-use toss_ticker::order_safety::{Action, Journal, Record, State};
+use tossinvest_core::order_lookup::Lookup;
+use tossinvest_core::order_safety::{Action, Journal, Record, State};
 
 use crate::mock_http::{MockServer, Reply};
 
