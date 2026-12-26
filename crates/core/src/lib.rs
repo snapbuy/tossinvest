@@ -7,6 +7,7 @@
 //! - [`http`]: 모든 제공자의 HTTP 공통 계층 (시간 제한, 오류 분류, 조회 재시도, 요청 간격)
 //! - [`order_lookup`]: 불명 주문을 풀기 전에 증권사 주문 내역과 견주기
 //! - [`order_safety`]: 실계좌 주문 공통 안전 규칙: 확인, 결과 판정, 주문 기록, 재전송 차단 (toss-order·kiwoom-order 공용)
+//! - [`picks`]: 증권사 추천 종목을 관심종목에 반영하는 규칙과 기록 파일
 //! - [`price`]: 호가 단위, 익절 가격 올림
 //! - [`quotes`]: 지수·선물·환율 시세 상자의 상태
 //! - [`symbol`]: 종목코드 정규화·숫자 표기
@@ -20,6 +21,7 @@ pub mod finance;
 pub mod http;
 pub mod order_lookup;
 pub mod order_safety;
+pub mod picks;
 pub mod price;
 pub mod quotes;
 pub mod symbol;
