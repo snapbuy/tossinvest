@@ -30,10 +30,10 @@
 
 | 크레이트 | 지금 모듈 |
 |---|---|
-| core | `symbol`, `price`, `watchlist`, `order_safety`, `candles`의 `Candle`, `http`의 공통 부분, 흩어진 날짜 함수 |
+| core | `symbol`, `price`, `value`, `file`, `watchlist`, `order_safety`, `candles`의 `Candle`, `http`의 공통 부분, 흩어진 날짜 함수 |
 | brokers | `auth`, `ws`, `live`, `hub`, `candles`의 조회·캐시, `http`의 토스 호출, `kiwoom`, `kiwoom_rest`, `quotes`의 조회, `fundamentals`·`cashflow`·`marketcap`의 조회 |
 | analytics | `sigma`, `strategy`, `cluster`, `sml::calc`, 그리고 `prob`·`ma`·`bollinger`·`sd`·`covcorl`·`lasso`·`frontier`·`rsi`·`histo`의 계산 |
-| tui | `book_box`, `sml::render`, `sml::keys`, `chart::render`, `watch::table`, `quotes`의 상자, 위 계산 모듈과 재무 명령의 표 |
+| tui | `text`, `cli`, `book_box`, `sml::render`, `sml::keys`, `chart::render`, `watch::table`, `quotes`의 상자, 위 계산 모듈과 재무 명령의 표 |
 | 실행 파일 | 인자 해석, `*_toss.rs`, `watch`·`chart`의 실행 흐름, `toss-order`·`kiwoom-order`·`toss-mcp` |
 
 ## 먼저 풀 것
