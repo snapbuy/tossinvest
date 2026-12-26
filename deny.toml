@@ -24,6 +24,7 @@ private = { ignore = true } # 이 저장소 자신 (publish = false)
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"
+allow-wildcard-paths = true # 저장소 안 크레이트끼리는 버전 없이 경로로 의존
 
 [sources]
 unknown-registry = "deny"
