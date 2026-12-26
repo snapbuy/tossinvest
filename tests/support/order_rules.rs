@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
-use toss_ticker::order_safety::{Action, Journal, State};
+use toss_ticker::order_lookup::Lookup;
+use toss_ticker::order_safety::{Action, Journal, Record, State};
 
 use crate::mock_http::{MockServer, Reply};
 
@@ -46,6 +47,10 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+async fn nothing(_: Record) -> Result<Lookup> {
+    Ok(Lookup::default())
 }
 
 fn states(j: &Journal) -> Vec<State> {
@@ -116,12 +121,12 @@ async fn unclear_is_sent_once_and_blocks<C: Cli>() {
         assert_eq!(s.count(C::BUY), 1, "{name}: 막힌 주문이 나감");
 
         // 확인을 거부하면 그대로 막혀 있고, 확인하면 풀린다
-        j.resolve(&["1".into()], |_| Ok(false)).unwrap();
+        j.resolve(&["1".into()], nothing, |_| Ok(false)).await.unwrap();
         assert!(C::send(&s.base, &j, Action::Buy, "005930", 1).await.is_err(), "{name}");
         // 다른 종목과 반대 방향은 막지 않는다
         C::send(&s.base, &j, Action::Buy, "000660", 1).await.unwrap();
         C::send(&s.base, &j, Action::Sell, "005930", 1).await.unwrap();
-        j.resolve(&["1".into()], |_| Ok(true)).unwrap();
+        j.resolve(&["1".into()], nothing, |_| Ok(true)).await.unwrap();
         C::send(&s.base, &j, Action::Buy, "005930", 1).await.unwrap();
         assert_eq!(s.count(C::BUY), 3, "{name}");
     }

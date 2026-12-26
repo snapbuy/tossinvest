@@ -42,7 +42,7 @@ flowchart TD
         OD -->|list / cancel| OL[order::list / order::cancel]
         OD -->|조건 주문 list / cancel| CL[cond::list_cond / cond::cancel_cond]
     end
-    subgraph Mcp[ toss-mcp · src/bin/toss-mcp.rs ]
+    subgraph Mcp[ toss-mcp · src/bin/toss-mcp/main.rs ]
         MM[main: stdin JSON-RPC 읽기] --> SP[요청별 tokio::spawn]
         SP --> H[handle_request]
         H -->|tools/call| G{도구 이름}
@@ -160,11 +160,12 @@ flowchart TD
 ```mermaid
 sequenceDiagram
     participant C as MCP 클라이언트
-    participant M as main
+    participant M as rpc::serve
     participant H as handle_request
     participant T as 도구 함수
     participant API as 인증·REST 계층
     C->>M: stdin JSON-RPC 한 줄
+    Note over C,M: notifications/cancelled를 받으면 그 요청의 태스크를 멈추고 응답하지 않는다
     M->>M: JSON 파싱 후 요청별 태스크 생성
     M->>H: method, id, params 전달
     H->>T: tools/call의 도구 이름으로 선택
@@ -205,5 +206,5 @@ flowchart LR
 ## 범위와 읽는 법
 
 - 화살표는 직접 호출뿐 아니라 호출 결과를 이어받아 수행하는 주요 단계를 나타낸다. Rust 트레이트 구현, 라이브러리 내부 호출, 테스트 전용 헬퍼는 생략했다.
-- 파일 기준으로 주요 실행 진입점은 `src/main.rs`, `src/bin/toss-order/main.rs`, `src/bin/toss-mcp.rs`, `src/bin/kiwoom-ticker/main.rs`, `src/bin/kiwoom-order/main.rs`다.
+- 파일 기준으로 주요 실행 진입점은 `src/main.rs`, `src/bin/toss-order/main.rs`, `src/bin/toss-mcp/main.rs`, `src/bin/kiwoom-ticker/main.rs`, `src/bin/kiwoom-order/main.rs`다.
 - 호출 흐름은 저장소 내 정적 소스 기준이다. 런타임 조건(터미널 여부, 인증 상태, 웹소켓 연결 상태)에 따라 표시된 경로 중 일부만 실행된다.

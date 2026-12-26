@@ -17,7 +17,7 @@ pub const USAGE: &str = "\
   toss-order list [--closed] [종목] [-n 개수]
   toss-order cancel <주문ID>
   toss-order log [-n 개수]                        이 컴퓨터에서 보낸 주문 기록과 결과
-  toss-order resolve <기록번호>                   접수 여부를 모르는 주문을 직접 확인한 뒤 풀기
+  toss-order resolve <기록번호>                   접수 여부를 모르는 주문을 토스 주문 내역과 견줘 보고 풀기
   toss-order status [종목] [--once] [--interval 30]
                                                 주문 상태 실시간 모니터 + 계좌 잔고·보유종목.
                                                 화면에서 미체결 번호 입력 후 Enter → y로 취소 (a는 전부)

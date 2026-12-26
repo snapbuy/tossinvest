@@ -19,6 +19,8 @@ use anyhow::{anyhow, bail, Context, Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::order_lookup::{report, Lookup};
+
 /// 지정가가 현재가와 이보다 더 차이나면 확인 화면에 경고
 pub const MAX_PRICE_GAP: f64 = 0.10;
 
@@ -223,6 +225,9 @@ struct Order {
     body: Value,
 }
 
+/// 접수 기록의 설명: 이 뒤에 주문번호가 온다
+const ACCEPTED_NOTE: &str = "주문번호 ";
+
 /// 주문 하나의 현재 상태
 #[derive(Debug, Clone)]
 pub struct Record {
@@ -238,6 +243,11 @@ pub struct Record {
 }
 
 impl Record {
+    /// 접수된 주문이면 증권사 주문번호
+    pub fn accepted_id(&self) -> Option<&str> {
+        (self.state == State::Accepted).then(|| self.note.strip_prefix(ACCEPTED_NOTE)).flatten()
+    }
+
     fn line(&self) -> String {
         let cid = self.body["clientOrderId"].as_str().map_or(String::new(), |c| format!("  clientOrderId {c}"));
         let note = if self.note.is_empty() { String::new() } else { format!("  {}", self.note.replace('\n', " ")) };
@@ -414,8 +424,16 @@ impl Journal {
         Ok(())
     }
 
-    /// `resolve <번호>`: 사용자가 접수 여부를 확인한 불명 주문을 푼다
-    pub fn resolve(&self, args: &[String], ask: impl Fn(&str) -> Result<bool>) -> Result<()> {
+    /// `resolve <번호>`: 사용자가 접수 여부를 확인한 불명 주문을 푼다.
+    ///
+    /// `lookup`은 증권사 주문 내역 조회(읽기 전용)로, 결과를 기록 옆에 보여 주기만 한다. 조회가 실패해도
+    /// 직접 확인한 사용자는 풀 수 있고, 맞는 주문을 찾아도 `ask`에 답하기 전에는 풀지 않는다
+    pub async fn resolve(
+        &self,
+        args: &[String],
+        lookup: impl AsyncFnOnce(Record) -> Result<Lookup>,
+        ask: impl Fn(&str) -> Result<bool>,
+    ) -> Result<()> {
         let [no] = args else {
             bail!("기록 번호가 필요합니다: {} resolve <번호> (`{} log`로 확인)", self.cmd, self.cmd)
         };
@@ -425,13 +443,20 @@ impl Journal {
         if !r.state.is_open() {
             bail!("이미 결과가 있는 주문입니다: {}", r.line());
         }
-        println!("  {}\n  접수 여부 확인: {}", r.line(), self.check);
+        println!("  {}", r.line());
+        println!("{}", report(r, &all, &lookup(r.clone()).await));
+        println!("  직접 확인: {}", self.check);
         println!("  풀고 나면 같은 종목·방향의 주문을 다시 낼 수 있습니다. 이미 접수된 주문이면 중복 주문이 됩니다.");
         if !ask("접수됐는지 직접 확인했습니까?")? {
             println!("그대로 두었습니다.");
             return Ok(());
         }
-        self.set(no, State::Resolved, String::new())?;
+        // 조회하고 묻는 사이 다른 창에서 결과가 기록됐을 수 있으므로, 잠근 채 다시 보고 쓴다
+        let mut f = self.open()?;
+        if let Some(r) = self.load(&mut f)?.iter().find(|r| r.no == no && !r.state.is_open()) {
+            bail!("그 사이 결과가 기록됐습니다: {}", r.line());
+        }
+        self.append(&mut f, &Line { no, at: now(), state: State::Resolved, order: None, note: String::new() })?;
         println!("{no}번을 확인한 것으로 기록했습니다.");
         Ok(())
     }
@@ -486,7 +511,7 @@ pub async fn submit(j: &Journal, intent: &Intent, send: impl Future<Output = Out
     let outcome = send.await;
     let (state, note) = match &outcome {
         Outcome::Accepted(id) if id.is_empty() => (State::Accepted, String::new()),
-        Outcome::Accepted(id) => (State::Accepted, format!("주문번호 {id}")),
+        Outcome::Accepted(id) => (State::Accepted, format!("{ACCEPTED_NOTE}{id}")),
         Outcome::Rejected(e) => (State::Rejected, format!("{e:#}")),
         Outcome::NotSent(e) => (State::NotSent, format!("{e:#}")),
         Outcome::Unknown(e) => (State::Unknown, format!("{e:#}")),
@@ -536,8 +561,12 @@ mod tests {
         Intent { action, symbol: symbol.into(), account, summary: "시장가 × 1주".into(), body: json!({"q": "1"}) }
     }
 
-    #[test]
-    fn crash_while_sending_blocks_the_next_order() {
+    async fn nothing(_: Record) -> Result<Lookup> {
+        Ok(Lookup::default())
+    }
+
+    #[tokio::test]
+    async fn crash_while_sending_blocks_the_next_order() {
         let j = journal("crash");
         let buy = intent(Action::Buy, "005930", Some(1));
         // 결과를 쓰기 전에 프로그램이 꺼진 상황
@@ -547,10 +576,30 @@ mod tests {
         assert!(j.check(Some(1), "005930", &[Action::Sell, Action::Buy]).is_err());
         assert!(j.check(Some(1), "005930", &[Action::Sell]).is_ok());
         assert!(j.check(Some(2), "005930", &[Action::Buy]).is_ok(), "다른 계좌");
-        j.resolve(&["#1".into()], |_| Ok(true)).unwrap();
+        j.resolve(&["#1".into()], nothing, |_| Ok(true)).await.unwrap();
         assert_eq!(j.begin(&buy).unwrap(), 2);
-        assert!(j.resolve(&["1".into()], |_| Ok(true)).is_err(), "이미 푼 기록");
-        assert!(j.resolve(&["9".into()], |_| Ok(true)).is_err());
+        assert!(j.resolve(&["1".into()], nothing, |_| Ok(true)).await.is_err(), "이미 푼 기록");
+        assert!(j.resolve(&["9".into()], nothing, |_| Ok(true)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn lookup_never_resolves_by_itself() {
+        let j = journal("lookup");
+        j.begin(&intent(Action::Buy, "005930", None)).unwrap();
+        let state = || j.records().unwrap()[0].state;
+        j.resolve(&["1".into()], nothing, |_| Ok(false)).await.unwrap();
+        assert_eq!(state(), State::Sending);
+        // 조회하는 사이 다른 창에서 접수가 기록되면 덮어쓰지 않는다
+        let late = async |r: Record| {
+            j.set(r.no, State::Accepted, "주문번호 7".into())?;
+            Ok(Lookup::default())
+        };
+        assert!(j.resolve(&["1".into()], late, |_| Ok(true)).await.is_err());
+        assert_eq!((state(), j.records().unwrap()[0].accepted_id()), (State::Accepted, Some("7")));
+        // 조회가 실패해도 직접 확인했으면 풀 수 있다
+        j.begin(&intent(Action::Buy, "005930", None)).unwrap();
+        j.resolve(&["2".into()], async |_| Err(anyhow!("끊김")), |_| Ok(true)).await.unwrap();
+        assert_eq!(j.records().unwrap()[1].state, State::Resolved);
     }
 
     #[test]

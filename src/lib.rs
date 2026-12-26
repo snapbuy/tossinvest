@@ -36,6 +36,7 @@ pub mod kiwoom;
 pub mod kiwoom_rest;
 pub mod live;
 pub mod ma;
+pub mod order_lookup;
 pub mod order_safety;
 pub mod price;
 pub mod prob;
@@ -49,6 +50,10 @@ pub mod text;
 pub mod value;
 pub mod watchlist;
 pub mod ws;
+
+#[cfg(test)]
+#[path = "../tests/support/mock_http.rs"]
+mod mock_http;
 
 pub use auth::{credentials_path, load_credentials, StoredToken, TokenCache, TokenStore, TOKEN_URL};
 pub use http::{

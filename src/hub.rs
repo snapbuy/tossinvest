@@ -138,7 +138,8 @@ async fn connect_local(info: &HubInfo) -> Result<Ws> {
 pub async fn connect(auth: &mut TokenCache) -> Result<Ws> {
     let Some(dir) = hub_dir() else { return connect_direct(auth).await };
     for _ in 0..3 {
-        if let Some(info) = read_info(&dir) {
+        let path = dir.clone();
+        if let Some(info) = blocking(move || Ok(read_info(&path))).await? {
             if let Ok(ws) = connect_local(&info).await {
                 return Ok(ws);
             }
@@ -159,21 +160,36 @@ pub async fn connect(auth: &mut TokenCache) -> Result<Ws> {
 
 /// 허브 잠금을 얻으면 허브를 띄우고 접속 정보를 돌려준다. 이미 다른 프로세스가 허브면 None
 async fn try_become_hub(dir: &Path, auth: TokenCache) -> Result<Option<HubInfo>> {
-    std::fs::create_dir_all(dir)?;
-    let lock = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("ws.lock"))?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
-        Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
-    }
+    let path = dir.to_path_buf();
+    let lock = blocking(move || {
+        std::fs::create_dir_all(&path)?;
+        let lock = std::fs::OpenOptions::new().create(true).append(true).open(path.join("ws.lock"))?;
+        match lock.try_lock() {
+            Ok(()) => Ok(Some(lock)),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    })
+    .await?;
+    let Some(lock) = lock else { return Ok(None) };
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let info = HubInfo { port: listener.local_addr()?.port(), secret: random_secret() };
-    write_info(dir, &info)?;
+    let (path, written) = (dir.to_path_buf(), info.clone());
+    let read_back = blocking(move || {
+        write_info(&path, &written)?;
+        read_info(&path).context("허브 정보 파일을 다시 읽지 못함")
+    })
+    .await?;
     tokio::spawn(async move {
         let _lock = lock; // 프로세스가 끝날 때까지 허브 자리를 잡고 있음
         Hub::new(auth).run(listener, info.secret).await;
     });
-    Ok(Some(read_info(dir).context("허브 정보 파일을 다시 읽지 못함")?))
+    Ok(Some(read_back))
+}
+
+/// 파일 작업은 블로킹 스레드에서 한다 (느린 디스크가 다른 요청과 화면 갱신을 막지 않게)
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(f).await?
 }
 
 fn write_info(dir: &Path, info: &HubInfo) -> Result<()> {

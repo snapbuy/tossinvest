@@ -16,7 +16,7 @@ kiwoom-order sdma 005930                   # 현금으로 살 수 있는 만큼 
 kiwoom-order sdma 30 NVDA 5                # 5주만, σ는 최근 30거래일로 (--take-profit 1.5sigma, --fee 0.5도 가능)
 kiwoom-order cancel 0000138                # 미체결 잔량 전부 취소 (번호는 status에 나옴)
 kiwoom-order log                           # 보낸 주문 기록과 결과
-kiwoom-order resolve 12                    # 접수 여부를 확인한 불명 주문 풀기
+kiwoom-order resolve 12                    # 불명 주문을 키움 주문 내역과 견줘 보고 풀기
 ```
 
 - 항상 실전 서버(`api.kiwoom.com`)만 씁니다. `KIWOOM_MOCK`은 무시하고, 모의투자 키면 오류로 끝납니다.

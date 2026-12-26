@@ -8,7 +8,7 @@
 //!   toss-order sell <종목> --amount all                          보유수량 전부 시장가 매도 (국내·미국)
 //!   toss-order list [--closed] [종목] [-n N]                      미체결(기본) / 종료된 주문
 //!   toss-order cancel <주문ID>                                    주문 취소
-//!   toss-order log [-n N] / resolve <기록번호>                     주문 기록 보기 / 확인한 불명 주문 풀기
+//!   toss-order log [-n N] / resolve <기록번호>                     주문 기록 보기 / 증권사 내역과 견줘 보고 불명 주문 풀기
 //!   toss-order status [종목] [--once] [--interval 30]             주문 상태 실시간 모니터(웹소켓 personal:order) + 계좌 잔고·보유종목,
 //!                                                                 화면에서 미체결 번호 입력 → y로 취소
 //!
@@ -56,6 +56,7 @@
 mod api;
 mod cli;
 mod cond;
+mod lookup;
 mod order;
 mod sigma;
 mod status;
@@ -89,10 +90,13 @@ async fn main() -> Result<()> {
         println!("{USAGE}");
         return Ok(());
     };
-    // 주문 기록 명령은 인증도 네트워크도 필요 없다
+    // 주문 기록 보기는 인증도 네트워크도 필요 없고, resolve는 조회에 실패해도 풀 수 있다
     match cmd.as_str() {
         "log" => return api::journal()?.print_log(&argv[1..]),
-        "resolve" => return api::journal()?.resolve(&argv[1..], confirm),
+        "resolve" => {
+            require_terminal()?;
+            return api::journal()?.resolve(&argv[1..], lookup::lookup, confirm).await;
+        }
         _ => {}
     }
     let mut args = parse(&argv[1..])?;
