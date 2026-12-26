@@ -9,6 +9,7 @@ use toss_ticker::{
     load_credentials, normalize_code,
     order_lookup::{Candidate, Lookup},
     order_safety::{Action, Record},
+    value::num,
 };
 
 use crate::{
@@ -106,10 +107,6 @@ fn is_side(o: &Value, r: &Record, cond: bool) -> bool {
     // 서버가 종목 조건을 무시해도 다른 종목은 섞이지 않게 한다. 방향을 모르는 줄은 버리지 않고 보여 준다
     o["symbol"].as_str().map(normalize_code).as_deref() == Some(r.symbol.as_str())
         && side.as_str().is_none_or(|s| s == want)
-}
-
-fn num(v: &Value) -> Option<f64> {
-    v.as_str().map_or_else(|| v.as_f64(), |s| s.replace(',', "").parse().ok())
 }
 
 /// 우리가 보낸 값과 같은지. 보내지 않은 값(시장가의 가격 등)은 응답에도 없어야 같다
