@@ -143,7 +143,14 @@ mod tests {
     use serde_json::json;
 
     fn section(code: &str, price: f64) -> Section {
-        let p = Pick { code: code.into(), name: "이름".into(), basis: "매수 3곳".into(), price, target: 120.0 };
+        let p = Pick {
+            code: code.into(),
+            name: "이름".into(),
+            basis: "매수 3곳".into(),
+            price,
+            target: 120.0,
+            sources: vec![],
+        };
         Section { picks: vec![p], ..Default::default() }
     }
 

@@ -9,7 +9,7 @@ use tossinvest_core::http;
 use tossinvest_core::picks::{merge, state_path, Pick, State};
 use tossinvest_tui::picks::render;
 
-use super::{load_market, pick_live, save, Market, MAX_TOTAL};
+use super::{load_market, pick_live, pick_notify, save, Market, MAX_TOTAL};
 
 /// 목록 하나의 반영 결과: 추천 표와 그 앞뒤 안내
 #[derive(Debug, Default)]
@@ -31,23 +31,29 @@ impl Section {
 
 /// 목록마다 추천 종목을 반영하고 표를 보여 준다. 한 목록이 실패해도 나머지는 한다.
 /// `auth`가 있으면 표를 띄워 둔 채 현재가를 실시간으로 갱신하고, 없으면 한 번 출력하고 끝낸다
-pub async fn run(markets: &[Market], top: usize, dry_run: bool, auth: Option<TokenCache>) -> Result<()> {
+pub async fn run(
+    markets: &[Market],
+    top: usize,
+    dry_run: bool,
+    on_new: Option<&str>,
+    auth: Option<TokenCache>,
+) -> Result<()> {
     let client = http::client(http::READ_TIMEOUT)?;
     let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     let mut errors = Vec::new();
-    let mut sections: Vec<Section> = Vec::new();
+    let mut sections: Vec<(Market, Section)> = Vec::new();
     if auth.is_some() {
         eprintln!("증권사 추천 종목을 조회하는 중...");
     }
     for (i, &m) in markets.iter().enumerate() {
         // 미리 보기는 저장하지 않으므로 앞 목록의 바뀐 종목 수를 넘겨 줘야 한다
-        let planned = sections.last().map(|s| s.count);
+        let planned = sections.last().map(|(_, s)| s.count);
         match update(&client, m, top, dry_run, planned).await {
             Ok(s) => {
                 if auth.is_none() {
                     print!("{}{}", if i > 0 { "\n" } else { "" }, s.text(color));
                 }
-                sections.push(s);
+                sections.push((m, s));
             }
             Err(e) => {
                 let msg = format!("{} 추천 종목 반영 실패, 관심종목은 그대로입니다: {e:#}", label(m));
@@ -57,7 +63,10 @@ pub async fn run(markets: &[Market], top: usize, dry_run: bool, auth: Option<Tok
         }
     }
     if let Some(auth) = auth.filter(|_| !sections.is_empty()) {
-        return pick_live::run(sections, errors, auth).await;
+        return pick_live::run(sections.into_iter().map(|(_, s)| s).collect(), errors, auth).await;
+    }
+    if let Some(cmd) = on_new {
+        pick_notify::run(cmd, &sections, dry_run)?;
     }
     if !errors.is_empty() {
         bail!("목록 {}개 중 {}개를 반영하지 못했습니다", markets.len(), errors.len());

@@ -483,7 +483,7 @@ async fn run_command(args: &[String]) -> Result<bool> {
             let all = rest;
             let (market, rest) = watch::split_market(all);
             let cmd = watch::parse_args(rest)?;
-            if let watch::Cmd::Pick { top, dry_run, once } = cmd {
+            if let watch::Cmd::Pick { top, dry_run, once, on_new } = cmd {
                 // kr/us를 쓰지 않았으면 두 목록 모두
                 let both = [watch::Market::Kr, watch::Market::Us];
                 let markets = if rest.len() == all.len() { &both[..] } else { &[market] };
@@ -494,9 +494,9 @@ async fn run_command(args: &[String]) -> Result<bool> {
                     load_auth().map_err(|e| eprintln!("실시간 갱신 없이 한 번만 표시합니다: {e:#}\n")).ok()
                 };
                 if auth.is_some() {
-                    until_ctrl_c_live(watch::picks::run(markets, top, dry_run, auth)).await?;
+                    until_ctrl_c_live(watch::picks::run(markets, top, dry_run, None, auth)).await?;
                 } else {
-                    until_ctrl_c(watch::picks::run(markets, top, dry_run, None)).await?;
+                    until_ctrl_c(watch::picks::run(markets, top, dry_run, on_new.as_deref(), None)).await?;
                 }
             } else if !watch::run_local(&cmd, market)? {
                 until_ctrl_c_live(watch::run(cmd, market, load_auth()?)).await?;

@@ -13,7 +13,7 @@ use anyhow::{bail, Context, Result};
 use futures_util::{stream, StreamExt};
 use serde_json::Value;
 use tossinvest_core::date::kst_ymd;
-use tossinvest_core::picks::{Pick, Picks};
+use tossinvest_core::picks::{Pick, Picks, Source};
 use tossinvest_core::symbol::is_kr;
 use tossinvest_core::watchlist::Market;
 
@@ -46,6 +46,7 @@ struct Report {
     id: u64,
     code: String,
     broker: String,
+    title: String,
     /// "2026-12-24"
     date: String,
 }
@@ -56,6 +57,7 @@ fn parse_report(v: &Value) -> Option<Report> {
         id: v["researchId"].as_u64()?,
         code: s("itemCode").filter(|c| is_kr(c))?,
         broker: s("brokerName")?,
+        title: s("title").unwrap_or_default(),
         date: s("writeDate")?,
     })
 }
@@ -85,25 +87,30 @@ fn covered(reports: Vec<Report>, min: usize) -> BTreeMap<String, Vec<Report>> {
     by_code
 }
 
-/// 한 종목의 리포트와 본문 → (매수 의견을 낸 증권사 수, 그 증권사들의 평균 목표가).
+/// 한 종목의 리포트와 본문 → (매수 의견을 낸 리포트들, 그 평균 목표가).
 /// 증권사마다 의견이 있는 가장 최근 리포트 하나만 본다
-fn buy_votes(mut reports: Vec<(Report, Value)>) -> Option<(usize, f64)> {
+fn buy_votes(mut reports: Vec<(Report, Value)>) -> Option<(Vec<Source>, f64)> {
     reports.sort_by(|(a, _), (b, _)| (&b.date, b.id).cmp(&(&a.date, a.id)));
     let mut seen: Vec<String> = Vec::new();
-    let mut targets: Vec<f64> = Vec::new();
-    let mut buys = 0;
+    let mut buys: Vec<Source> = Vec::new();
     for (r, body) in reports {
         let c = &body["researchContent"];
         let Some(opinion) = c["opinion"].as_str().filter(|o| !o.is_empty() && *o != "없음") else { continue };
         if seen.contains(&r.broker) {
             continue;
         }
-        seen.push(r.broker);
+        seen.push(r.broker.clone());
         if is_buy(opinion) {
-            buys += 1;
-            targets.extend(c["goalPrice"].as_str().and_then(parse_value).filter(|t| *t > 0.0));
+            buys.push(Source {
+                url: format!("https://m.stock.naver.com/research/company/{}", r.id),
+                publisher: r.broker,
+                title: r.title,
+                date: r.date,
+                target: c["goalPrice"].as_str().and_then(parse_value).filter(|t| *t > 0.0),
+            });
         }
     }
+    let targets: Vec<f64> = buys.iter().filter_map(|s| s.target).collect();
     (!targets.is_empty()).then(|| (buys, targets.iter().sum::<f64>() / targets.len() as f64))
 }
 
@@ -165,10 +172,12 @@ async fn kr_pick(http: &reqwest::Client, code: &str, reports: Vec<Report>) -> Sc
         let v = get_json(http, &format!("https://m.stock.naver.com/api/research/COMPANY/{}", r.id)).await?;
         bodies.push((r, v));
     }
-    let Some((buys, target)) = buy_votes(bodies).filter(|(b, _)| *b >= KR_MIN_BROKERS) else { return Ok(None) };
+    let Some((sources, target)) = buy_votes(bodies).filter(|(b, _)| b.len() >= KR_MIN_BROKERS) else { return Ok(None) };
     let s = fetch_snapshot(http, code).await?;
     let price = s.price.with_context(|| format!("{code} 현재가 없음"))?;
-    Ok(Some((buys as f64, Pick { code: code.into(), name: s.name, basis: format!("매수 {buys}곳"), price, target })))
+    let buys = sources.len();
+    let basis = format!("매수 {buys}곳");
+    Ok(Some((buys as f64, Pick { code: code.into(), name: s.name, basis, price, target, sources })))
 }
 
 /// 응답의 consensusInfo → (평균 의견, 평균 목표가)
@@ -181,7 +190,14 @@ fn us_pick(s: &Stock, v: &Value) -> Option<(f64, Pick)> {
     // 만점이면 뺀다: 여러 곳의 평균이 만점이기는 어려워 응답이 한두 곳뿐인 값으로 본다 (응답 수는 오지 않음)
     let (score, target) = parse_consensus(v).filter(|(s, _)| (US_MIN_SCORE..5.0).contains(s))?;
     let basis = format!("의견 {score:.2}/5");
-    Some((score, Pick { code: s.code.clone(), name: s.name.clone(), basis, price: s.price?, target }))
+    let sources = vec![Source {
+        publisher: "네이버 증권".into(),
+        title: "월가 애널리스트 평균 의견".into(),
+        date: v["consensusInfo"]["createDate"].as_str().unwrap_or_default().into(),
+        url: format!("https://m.stock.naver.com/worldstock/stock/{}/total", s.reuters),
+        target: Some(target),
+    }];
+    Some((score, Pick { code: s.code.clone(), name: s.name.clone(), basis, price: s.price?, target, sources }))
 }
 
 /// 추천 종목 상위 n개
@@ -219,18 +235,18 @@ mod tests {
     use serde_json::json;
 
     fn report(id: u64, code: &str, broker: &str, date: &str) -> Report {
-        Report { id, code: code.into(), broker: broker.into(), date: date.into() }
+        Report { id, code: code.into(), broker: broker.into(), title: "제목".into(), date: date.into() }
     }
     fn body(opinion: &str, goal: Option<&str>) -> Value {
         json!({"researchContent": {"opinion": opinion, "goalPrice": goal}})
     }
     fn pick(code: &str, price: f64, target: f64) -> Pick {
-        Pick { code: code.into(), name: code.into(), basis: String::new(), price, target }
+        Pick { code: code.into(), name: code.into(), basis: String::new(), price, target, sources: vec![] }
     }
 
     #[test]
     fn keeps_stocks_covered_by_several_brokers() {
-        let v = json!({"itemCode": "090460", "itemName": "비에이치", "researchId": 98915, "brokerName": "대신증권", "writeDate": "2026-12-24"});
+        let v = json!({"itemCode": "090460", "itemName": "비에이치", "researchId": 98915, "title": "제목", "brokerName": "대신증권", "writeDate": "2026-12-24"});
         assert_eq!(parse_report(&v), Some(report(98915, "090460", "대신증권", "2026-12-24")));
         let c = covered(
             vec![
@@ -257,7 +273,16 @@ mod tests {
             r(5, "다", "2026-12-01", body("Buy", Some("900"))),
             r(6, "다", "2026-12-22", body("Hold", Some("50"))), // 매수에서 내려감
         ]);
-        assert_eq!(got, Some((2, 150.0)));
+        let (sources, target) = got.unwrap();
+        assert_eq!(target, 150.0);
+        let s: Vec<_> = sources.iter().map(|s| (s.publisher.as_str(), s.target, s.url.as_str())).collect();
+        assert_eq!(
+            s,
+            [
+                ("가", Some(100.0), "https://m.stock.naver.com/research/company/2"),
+                ("나", Some(200.0), "https://m.stock.naver.com/research/company/3"),
+            ]
+        );
         assert_eq!(buy_votes(vec![r(1, "가", "2026-12-01", body("없음", None))]), None);
     }
 

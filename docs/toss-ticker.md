@@ -61,6 +61,26 @@ toss-ticker --rank KR gainers          # 시장 순위
 - 조회에 실패하거나 추천이 하나도 없으면 관심종목을 그대로 둡니다.
 - 자동으로 넣은 종목은 관심종목 파일 옆 `watchlist-picks`, `watchlist-us-picks`에 기록합니다. `clear`와 `reset`은 이 기록도 지웁니다.
 
+### 새 추천 종목을 메일로 받기
+
+`--on-new 프로그램`을 붙이면 새로 추천된 종목이 있을 때만 종목과 출처(국내는 증권사·리포트 제목·링크, 미국은 네이버 증권의 평균 의견 페이지)를
+그 프로그램의 표준 입력으로 넘깁니다. 첫 줄이 제목입니다. `--dry-run`과 함께 쓰면 넘길 내용만 출력합니다.
+
+- 전에 추천된 적이 없거나 추천에서 빠진 지 14일이 넘은 종목을 새 추천으로 봅니다. 처음 실행하면 전체가 새 추천입니다.
+- 이미 관심종목에 있거나 `rm`으로 뺀 종목도 새로 추천되면 알립니다.
+- 프로그램이 실패하면 기록하지 않고 다음 실행에서 다시 알립니다. 기록은 관심종목 파일 옆 `watchlist-notified`, `watchlist-us-notified`에 둡니다.
+
+macOS에서는 `scripts/mail-self.sh`가 본인 Gmail에서 본인에게 메일을 보냅니다. [앱 비밀번호](https://myaccount.google.com/apppasswords)를 만들어
+키체인에 한 번 넣습니다(실행하면 비밀번호를 묻습니다). 주소와 비밀번호는 키체인에만 두고 파일에 적지 않습니다.
+
+```bash
+security add-generic-password -U -s toss-ticker-mail -a 본인주소@gmail.com -w
+printf '시험 메일\n\n본문\n' | scripts/mail-self.sh        # 발송 시험
+toss-ticker watch pick --on-new /절대경로/scripts/mail-self.sh
+```
+
+### 매일 자동 실행
+
 매일 자동으로 돌리려면 `crontab -e`에 넣습니다 (평일 아침 8시, 경로는 실제 위치로):
 
 ```

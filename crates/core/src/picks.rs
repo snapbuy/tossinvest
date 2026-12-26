@@ -11,6 +11,17 @@ use crate::file::{atomic_write, Kind};
 use crate::symbol::is_kr;
 use crate::watchlist::{market_path, parse_list, Market};
 
+/// 추천의 출처 하나: 국내는 증권사 리포트, 미국은 평균 의견 페이지
+#[derive(Debug, Clone, PartialEq)]
+pub struct Source {
+    pub publisher: String,
+    pub title: String,
+    /// "2026-12-24"
+    pub date: String,
+    pub url: String,
+    pub target: Option<f64>,
+}
+
 /// 추천 종목 하나
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pick {
@@ -20,6 +31,7 @@ pub struct Pick {
     pub basis: String,
     pub price: f64,
     pub target: f64,
+    pub sources: Vec<Source>,
 }
 
 impl Pick {
