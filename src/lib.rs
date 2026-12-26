@@ -3,6 +3,7 @@
 //! - [`auth`]: 자격증명·토큰 발급·프로세스 간 토큰 공유
 //! - [`bollinger`]: 볼린저 밴드 상단·중심·하단 계산과 표 (toss-ticker bol)
 //! - [`cli`]: 명령 실행 틀 (Ctrl-C 종료, 커서 되살리기)
+//! - [`date`]: 날짜 변환, 시장별 현지 시각과 장 시간
 //! - [`file`]: 임시 파일에 쓰고 바꿔 넣는 파일 저장
 //! - [`http`]: 모든 제공자의 HTTP 공통 계층 (시간 제한, 오류 분류, 조회 재시도, 요청 간격)
 //! - [`ws`]: 웹소켓 구독 선언·에러 프레임 분류
@@ -19,6 +20,7 @@
 //! - [`sml`]: 증권시장선 옵션·계산·그래프 (toss-ticker sml·kiwoom-ticker sml 공용)
 //! - [`symbol`]: 종목코드 정규화·숫자 표기
 //! - [`text`]: 표시 폭 계산·채움·자르기 (모든 화면 공용)
+//! - [`toss`]: 토스 REST 조회 (토큰 재발급, 여러 종목 동시 조회)
 //! - [`value`]: API 응답 값 → 숫자 (모든 제공자 공용)
 //! - [`watchlist`]: 관심종목·시가총액 상위 목록 읽기
 //!
@@ -29,6 +31,7 @@ pub mod bollinger;
 pub mod book_box;
 pub mod candles;
 pub mod cli;
+pub mod date;
 pub mod file;
 pub mod http;
 pub mod hub;
@@ -47,6 +50,7 @@ pub mod sml;
 pub mod strategy;
 pub mod symbol;
 pub mod text;
+pub mod toss;
 pub mod value;
 pub mod watchlist;
 pub mod ws;
@@ -56,9 +60,7 @@ pub mod ws;
 mod mock_http;
 
 pub use auth::{credentials_path, load_credentials, StoredToken, TokenCache, TokenStore, TOKEN_URL};
-pub use http::{
-    api_get, api_get_token, api_get_token_with, decode_body, fetch_all, fetch_names, is_not_found, is_unauthorized,
-    read_body, redact, with_token, ApiError, GetOpts, API_BASE,
-};
+pub use http::{decode_body, is_not_found, is_unauthorized, read_body, redact, ApiError};
 pub use symbol::{is_kr, normalize_code, with_commas};
+pub use toss::{api_get, api_get_token, api_get_token_with, fetch_all, fetch_names, with_token, GetOpts, API_BASE};
 pub use ws::{declaration, trade_declaration, ws_error_is_auth, ws_error_is_benign, MAX_SUBS_PER_CONN, WS_URL};

@@ -3,6 +3,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Result};
+use toss_ticker::date::{civil, days_from_civil};
 
 pub use toss_ticker::order_safety::confirm;
 
@@ -172,29 +173,6 @@ pub fn is_all(s: &str) -> bool {
     s.eq_ignore_ascii_case("all")
 }
 
-/// 일수(1970-01-01 기준) → (년, 월, 일)
-pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (yoe + era * 400 + i64::from(m <= 2), m, d)
-}
-
-pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let m = m as i64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
 pub fn today_kst() -> i64 {
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
     (secs + 9 * 3600).div_euclid(86_400)
@@ -216,7 +194,7 @@ pub fn expire_date(arg: Option<&str>, today: i64) -> Result<String> {
                 .filter(|&(_, m, d)| (1..=12).contains(&m) && (1..=31).contains(&d));
             let (y, m, d) = parsed.ok_or_else(|| anyhow!("--expire 형식: YYYY-MM-DD 또는 30d ({s})"))?;
             let day = days_from_civil(y, m, d);
-            if civil_from_days(day) != (y, m, d) {
+            if civil(day) != (y, m, d) {
                 bail!("없는 날짜입니다: {s}");
             }
             day
@@ -225,7 +203,7 @@ pub fn expire_date(arg: Option<&str>, today: i64) -> Result<String> {
     if day < today || day > today + 365 {
         bail!("만료일은 오늘부터 1년 이내여야 합니다");
     }
-    let (y, m, d) = civil_from_days(day);
+    let (y, m, d) = civil(day);
     Ok(format!("{y:04}-{m:02}-{d:02}"))
 }
 
@@ -281,7 +259,7 @@ pub(crate) mod tests {
     #[test]
     fn dates() {
         let d = days_from_civil(2026, 12, 10);
-        assert_eq!(civil_from_days(d), (2026, 12, 10));
+        assert_eq!(civil(d), (2026, 12, 10));
         assert_eq!(expire_date(None, d).unwrap(), "2027-01-09");
         assert_eq!(expire_date(Some("7d"), d).unwrap(), "2026-12-17");
         assert_eq!(expire_date(Some("2027-02-28"), d).unwrap(), "2027-02-28");
@@ -290,7 +268,7 @@ pub(crate) mod tests {
         assert!(expire_date(Some("2026-12-09"), d).is_err()); // 과거
         assert!(expire_date(Some("400d"), d).is_err()); // 1년 초과
         assert!(expire_date(Some("12/31"), d).is_err());
-        assert_eq!(civil_from_days(days_from_civil(2028, 2, 29)), (2028, 2, 29));
+        assert_eq!(civil(days_from_civil(2028, 2, 29)), (2028, 2, 29));
     }
 
     #[test]

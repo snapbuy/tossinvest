@@ -30,22 +30,19 @@
 
 | 크레이트 | 지금 모듈 |
 |---|---|
-| core | `symbol`, `price`, `value`, `file`, `watchlist`, `order_safety`, `candles`의 `Candle`, `http`의 공통 부분, 흩어진 날짜 함수 |
-| brokers | `auth`, `ws`, `live`, `hub`, `candles`의 조회·캐시, `http`의 토스 호출, `kiwoom`, `kiwoom_rest`, `quotes`의 조회, `fundamentals`·`cashflow`·`marketcap`의 조회 |
+| core | `symbol`, `price`, `value`, `file`, `date`, `http`, `watchlist`, `order_safety`, `order_lookup`, `candles`의 `Candle` |
+| brokers | `auth`, `ws`, `live`, `hub`, `toss`, `candles`의 조회·캐시, `kiwoom`, `kiwoom_rest`, `quotes`의 조회, `fundamentals`·`cashflow`·`marketcap`의 조회 |
 | analytics | `sigma`, `strategy`, `cluster`, `sml::calc`, 그리고 `prob`·`ma`·`bollinger`·`sd`·`covcorl`·`lasso`·`frontier`·`rsi`·`histo`의 계산 |
 | tui | `text`, `cli`, `book_box`, `sml::render`, `sml::keys`, `chart::render`, `watch::table`, `quotes`의 상자, 위 계산 모듈과 재무 명령의 표 |
 | 실행 파일 | 인자 해석, `*_toss.rs`, `watch`·`chart`의 실행 흐름, `toss-order`·`kiwoom-order`·`toss-mcp` |
 
 ## 먼저 풀 것
 
-크레이트끼리는 서로 의존할 수 없으므로, 파일을 옮기기 전에 지금 모듈 안에서 아래를 끊습니다.
+크레이트끼리는 서로 의존할 수 없으므로, 파일을 옮기기 전에 지금 모듈 안에서 아래를 끊습니다. 네트워크 쪽 순환(`http`가 토스·키움을 알던 것, 조회·주문 모듈이
+분석·키움의 날짜 함수를 쓰던 것)은 `toss`, `date` 모듈과 `http::Rejected`로 끊었습니다.
 
 | 지금 | 끊는 방법 |
 |---|---|
-| `http` ↔ `auth`: 공통 계층이 토스 `TokenCache`를 앎 | 토스 호출(`api_get*`, `with_token`, `fetch_all`, `fetch_names`)을 토스 모듈로 옮김 |
-| `http` ↔ `kiwoom`: `http::kind`가 `kiwoom::Rejected`를 앎 | 실패 종류를 담는 공통 오류 자료형을 core에 두고 키움이 그것으로 바꿔 돌려줌 |
-| `kiwoom_rest` → `prob`, `strategy`: 조회가 분석 모듈의 날짜 함수를 씀 | `market_offset`, `ymd`를 core 날짜 모듈로 |
-| `order_safety` → `kiwoom`: `civil` 날짜 함수 | 같은 날짜 모듈로 |
 | `sml` → `quotes`: 그래프가 조회 모듈의 화면 함수를 씀 | `quotes`를 조회와 상자 그리기로 나눔 |
 | `sd`·`ma`·`bollinger`·`prob`: 계산과 표가 한 파일 | 계산과 표를 나눔 |
 
@@ -55,7 +52,9 @@
 
 한 단계가 PR 하나입니다. 옮기는 PR에서는 동작을 바꾸지 않습니다.
 
-1. [ ] 위 "먼저 풀 것" (파일 이동 없음, 필요하면 PR을 더 나눔)
+1. 위 "먼저 풀 것"
+   - [x] 네트워크 쪽 순환
+   - [ ] `quotes`를 조회와 상자로, 계산 모듈을 계산과 표로 나누기
 2. [ ] 워크스페이스로 바꾸고 `core` 분리
 3. [ ] `brokers` 분리
 4. [ ] `analytics` 분리

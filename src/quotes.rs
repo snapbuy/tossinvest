@@ -19,6 +19,7 @@ use anyhow::{anyhow, Context, Result};
 use futures_util::future::join_all;
 use serde_json::Value;
 
+use crate::date::ymd;
 use crate::http::{self, get_public, Provider, Retry};
 use crate::text::{clip, pad, vis_w};
 use crate::value::{num, parse_num};
@@ -389,20 +390,11 @@ pub fn client() -> Result<reqwest::Client> {
 /// 유닉스 초 + UTC 오프셋(초) → "2026-12-17T06:05:00-06:00"
 fn iso_local(ts: i64, off: i64) -> String {
     let t = ts + off;
-    let (days, secs) = (t.div_euclid(86400), t.rem_euclid(86400));
-    // Howard Hinnant의 civil_from_days
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
+    let secs = t.rem_euclid(86400);
     let (sign, a) = if off < 0 { ('-', -off) } else { ('+', off) };
     format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}{sign}{:02}:{:02}",
+        "{}T{:02}:{:02}:{:02}{sign}{:02}:{:02}",
+        ymd(t),
         secs / 3600,
         secs / 60 % 60,
         secs % 60,

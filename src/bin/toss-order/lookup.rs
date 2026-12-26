@@ -6,6 +6,7 @@
 use anyhow::{anyhow, Result};
 use serde_json::Value;
 use toss_ticker::{
+    date::{civil, days_from_civil},
     load_credentials, normalize_code,
     order_lookup::{Candidate, Lookup},
     order_safety::{Action, Record},
@@ -14,7 +15,7 @@ use toss_ticker::{
 
 use crate::{
     api::{Api, COND_PATH},
-    cli::{check_id, civil_from_days, days_from_civil},
+    cli::check_id,
     cond::cond_line,
     order::order_line,
 };
@@ -159,7 +160,7 @@ fn cond_candidate(o: &Value, r: &Record) -> Candidate {
 
 /// 유닉스 초 → 한국 날짜 "YYYY-MM-DD"
 fn kst_date(at: i64) -> String {
-    let (y, m, d) = civil_from_days((at + 9 * 3600).div_euclid(86_400));
+    let (y, m, d) = civil((at + 9 * 3600).div_euclid(86_400));
     format!("{y:04}-{m:02}-{d:02}")
 }
 

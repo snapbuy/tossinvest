@@ -7,9 +7,9 @@ use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 
 use crate::candles::Candle;
+use crate::date::{kst_ymd, market_offset, ymd};
 use crate::http::{with_retry, Retry};
-use crate::kiwoom::{is_kr_code, is_no_symbol, kst_ymd, num, split_us, us_snapshot_found, TokenManager, US_EXCHANGES};
-use crate::{prob, strategy::ymd};
+use crate::kiwoom::{is_kr_code, is_no_symbol, num, split_us, us_snapshot_found, TokenManager, US_EXCHANGES};
 
 /// 조회가 실패했을 때: 초당 한도면 1·2·4초, 502~504면 0.5초 쉬고 다시. 호출 간격은 [`TokenManager`]가 지킨다
 const RETRY: Retry = Retry { rate_limited: 3, ..Retry::READ };
@@ -68,9 +68,9 @@ pub async fn quote(t: &TokenManager, symbol: &str) -> Result<Quote> {
 }
 
 /// 오늘(거래소 현지 날짜)의 봉은 아직 끝나지 않았을 수 있으므로 뺀다.
-/// 키움 일봉은 날짜에 시간대가 없어 [`crate::strategy::completed`] 대신 시장별 현지 날짜로 판단한다
+/// 키움 일봉은 날짜에 시간대가 없어 `strategy::completed` 대신 시장별 현지 날짜로 판단한다
 fn completed(mut cs: Vec<Candle>, kr: bool, now: i64) -> Vec<Candle> {
-    let today = ymd(now + prob::market_offset(kr, now));
+    let today = ymd(now + market_offset(kr, now));
     cs.retain(|c| c.ts < today);
     cs
 }

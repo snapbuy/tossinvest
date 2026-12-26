@@ -77,16 +77,16 @@ flowchart TD
 
 ## 공통 인증·통신 호출
 
-대부분의 토스 REST 기능은 `TokenCache`와 `http` 모듈을 공유한다. 시간 제한(`http::client`), 오류 분류(`http::kind`), 조회 재시도(`http::with_retry`)는 네이버·야후·키움도 같은 것을 쓴다. 주문·취소 요청에는 `with_retry`를 쓰지 않는다. 웹소켓 기능은 `hub::connect`를 거쳐 가능하면 프로세스 간 로컬 허브를 재사용한다.
+대부분의 토스 REST 기능은 `TokenCache`와 `toss`·`http` 모듈을 공유한다. 시간 제한(`http::client`), 오류 분류(`http::kind`), 조회 재시도(`http::with_retry`)는 네이버·야후·키움도 같은 것을 쓴다. 주문·취소 요청에는 `with_retry`를 쓰지 않는다. 웹소켓 기능은 `hub::connect`를 거쳐 가능하면 프로세스 간 로컬 허브를 재사용한다.
 
 ```mermaid
 flowchart LR
-    Caller[각 명령의 run / 도구 함수] -->|REST 단건| AG[http::api_get]
-    AG --> WT[http::with_token]
+    Caller[각 명령의 run / 도구 함수] -->|REST 단건| AG[toss::api_get]
+    AG --> WT[toss::with_token]
     WT --> TC[TokenCache::get]
     WT -->|401| INV[TokenCache::invalidate]
     INV --> TC
-    WT --> AT[http::api_get_token]
+    WT --> AT[toss::api_get_token]
     AT --> WR[http::with_retry]
     Caller -->|네이버·야후| GP[http::get_public]
     GP --> WR
@@ -94,7 +94,7 @@ flowchart LR
     KR --> WR
     KR --> RP[TokenManager::request_page]
     Order[키움 주문] -->|재시도 없음| RP
-    Caller -->|REST 병렬 조회| FA[http::fetch_all]
+    Caller -->|REST 병렬 조회| FA[toss::fetch_all]
     FA --> TC
     FA --> AT
     FA -->|401 난 항목 재조회| TC

@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 use tokio::time::interval;
 use toss_ticker::book_box::{now_hms, term_size, DIM, RST};
 use toss_ticker::candles::Candle;
+use toss_ticker::date::{market_offset, ymd};
 use toss_ticker::file::{atomic_write, Kind};
 use toss_ticker::kiwoom::{
     hold_ticker_lock, is_kr_code, split_us, ticker_running, try_index_lock, us_item, Config, Event, RealData, Realtime,
@@ -23,9 +24,8 @@ use toss_ticker::sml::{
     self, apply_key, collect_results, draw, pick_symbols, screen, specs, Group, Key, Notes, Opts, Spec, TtyKeys,
     Window, FRAME_MS,
 };
-use toss_ticker::strategy::ymd;
 use toss_ticker::watchlist::{load_market, Market};
-use toss_ticker::{is_kr, prob, quotes};
+use toss_ticker::{is_kr, quotes};
 
 const NOTES: Notes = Notes {
     us_note: "",
@@ -188,7 +188,7 @@ fn trade(codes: &[String], r: &RealData) -> Option<(String, f64)> {
 
 /// 체결에 붙일 날짜 (키움 일봉과 같은 거래소 현지 날짜). 주말이면 None: 미국 주간거래가 일요일 봉을 만들지 않게
 fn trade_day(kr: bool, now: i64) -> Option<String> {
-    let local = now + prob::market_offset(kr, now);
+    let local = now + market_offset(kr, now);
     let dow = (local.div_euclid(86_400) + 4).rem_euclid(7);
     (dow != 0 && dow != 6).then(|| ymd(local))
 }

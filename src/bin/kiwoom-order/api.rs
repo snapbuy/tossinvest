@@ -3,6 +3,7 @@
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use toss_ticker::book_box::fmt_num;
+use toss_ticker::date::kst_ymd;
 use toss_ticker::kiwoom::{self, Rejected, TokenManager};
 use toss_ticker::kiwoom_rest::read_page;
 
@@ -99,13 +100,13 @@ pub async fn us_orders(t: &TokenManager, side: &str, exchange: &str, symbol: &st
 
 /// 국내 당일 실현손익 합계 (수수료·세금 뺀 값)
 pub async fn kr_realized(t: &TokenManager) -> Result<Value> {
-    let today = kiwoom::kst_ymd(0);
+    let today = kst_ymd(0);
     query(t, "ka10074", KR_ACNT, json!({"strt_dt": today, "end_dt": today}), "dt_rlzt_pl").await
 }
 
 /// 국내 당일 실현손익 매도 체결별 (전 종목)
 pub async fn kr_realized_rows(t: &TokenManager) -> Result<Value> {
-    query(t, "ka10072", KR_ACNT, json!({"stk_cd": "", "strt_dt": kiwoom::kst_ymd(0)}), "dt_stk_div_rlzt_pl").await
+    query(t, "ka10072", KR_ACNT, json!({"stk_cd": "", "strt_dt": kst_ymd(0)}), "dt_stk_div_rlzt_pl").await
 }
 
 /// 미국 당일 실현손익 (달러, 합계와 체결별)
@@ -153,9 +154,7 @@ mod tests {
 
     #[test]
     fn only_no_rows_rejection_becomes_empty() {
-        let rejected = |code, msg: &str| -> Result<Value> {
-            Err(Rejected { api_id: "ust21050".into(), code, msg: msg.into() }.into())
-        };
+        let rejected = |code, msg: &str| -> Result<Value> { Err(kiwoom::rejected("ust21050", code, msg).into()) };
         // 실계좌에서 받은 문구 그대로
         for msg in ["[2000](571758:조회내역이 없습니다.)", "[2000](571758:해당 계좌의미체결내역이 없습니다.)"]
         {

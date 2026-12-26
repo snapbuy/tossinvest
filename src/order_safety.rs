@@ -270,7 +270,7 @@ fn now() -> u64 {
 /// 유닉스 초 → 한국시간 "MM-DD hh:mm:ss"
 fn kst(at: u64) -> String {
     let t = at as i64 + 9 * 3600;
-    let (_, m, d) = crate::kiwoom::civil(t.div_euclid(86_400));
+    let (_, m, d) = crate::date::civil(t.div_euclid(86_400));
     let s = t.rem_euclid(86_400);
     format!("{m:02}-{d:02} {:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
