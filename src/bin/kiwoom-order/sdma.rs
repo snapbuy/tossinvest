@@ -21,7 +21,7 @@ use toss_ticker::sigma::{
     SIGMA_DAYS, SIGMA_DAYS_RANGE,
 };
 
-use crate::api::{kr_code, kr_holdings, money, num, query, text, us_holdings, KR_ACNT, US_ACNT};
+use crate::api::{kr_code, kr_holdings, kr_orders, money, num, query, text, us_holdings, us_orders, KR_ACNT};
 use crate::order::{check_exchange, check_symbol, order_call, print_dry_run, same_no, send, Qty, Req, Side};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -158,15 +158,8 @@ fn fill_state(v: &Value, us: bool, no: &str) -> (f64, bool) {
 
 async fn fetch_fill(t: &TokenManager, us: Option<(&str, &str)>, symbol: &str, no: &str) -> Result<(f64, bool)> {
     let v = match us {
-        None => {
-            let body = json!({"ord_dt": "", "qry_tp": "1", "stk_bond_tp": "1", "sell_tp": "2", "stk_cd": symbol,
-                "fr_ord_no": "", "dmst_stex_tp": "%"});
-            query(t, "kt00007", KR_ACNT, body, "acnt_ord_cntr_prps_dtl").await?
-        }
-        Some((x, sym)) => {
-            let body = json!({"slby_tp": "2", "stex_tp": x, "stk_cd": sym});
-            query(t, "ust21510", US_ACNT, body, "result_list").await?
-        }
+        None => kr_orders(t, "", "2", symbol).await?,
+        Some((x, sym)) => us_orders(t, "2", x, sym).await?,
     };
     Ok(fill_state(&v, us.is_some(), no))
 }

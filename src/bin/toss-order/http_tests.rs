@@ -9,7 +9,7 @@ use std::{
 use anyhow::Result;
 use serde_json::{json, Value};
 use toss_ticker::{
-    order_safety::{Action, Intent, Journal, State},
+    order_safety::{Action, Intent, Journal, Record, State},
     sigma::SigmaTp,
     TokenCache, TokenStore,
 };
@@ -17,6 +17,7 @@ use toss_ticker::{
 use crate::{
     api::{Api, COND_PATH},
     cli::tests::args,
+    lookup::lookup_with,
     mock_http::{MockServer, Reply, Request},
     order::{build_order, cancel_with, place_with},
     order_rules::TempDir,
@@ -370,4 +371,93 @@ async fn take_profit_registration_is_not_resent_on_timeout() {
     assert_eq!((s.count(ORDERS), s.count(&cond_key())), (1, 1));
     // 매도는 불명으로 남아 확인 전에는 같은 매도를 또 걸 수 없다
     assert_eq!(states, [State::Accepted, State::Unknown]);
+}
+
+// ───────────────────────── resolve 전 조회 ─────────────────────────
+
+fn unclear(body: Value, action: Action) -> Record {
+    let at = 1_796_907_600; // 2026-12-10T22:00:00+09:00
+    let summary = "테스트".to_string();
+    let symbol = "005930".to_string();
+    Record { no: 1, at, state: State::Unknown, action, symbol, account: Some(7), summary, body, note: String::new() }
+}
+
+fn placed(id: &str, at: &str, qty: &str) -> Value {
+    json!({"orderId": id, "symbol": "005930", "side": "BUY", "orderType": "LIMIT", "status": "PENDING",
+        "price": "70000.0", "quantity": qty, "orderAmount": null, "orderedAt": at, "execution": {"filledQuantity": "0"}})
+}
+
+const SOON: &str = "2026-12-10T22:00:03+09:00";
+
+#[tokio::test]
+async fn lookup_joins_open_and_closed_orders_of_that_day() {
+    let s = server().await;
+    let mut sell = placed("o-sell", SOON, "3");
+    sell["side"] = json!("SELL");
+    s.on(
+        "GET /api/v1/orders",
+        [
+            Reply::result(json!({"orders": [placed("o-1", SOON, "3"), sell], "hasNext": false})),
+            // 그 사이 체결돼 종료 목록에도 나온 같은 주문, 그리고 다음 쪽
+            Reply::result(json!({"orders": [placed("o-1", SOON, "3")], "hasNext": true, "nextCursor": "c2"})),
+            Reply::result(json!({"orders": [placed("o-2", "2026-12-10T09:00:00+09:00", "5")], "hasNext": false})),
+        ],
+    );
+    let r = unclear(buy_body(), Action::Buy);
+    let found = lookup_with(&mut client(&s).api, &r).await.unwrap();
+    let got: Vec<_> = found.candidates.iter().map(|c| (c.id.as_str(), c.at.unwrap() - r.at as i64, c.same)).collect();
+    assert_eq!(got, [("o-1", 3, Some(true)), ("o-2", -13 * 3600, Some(false))]);
+    assert!(found.gaps.is_empty());
+    let sent = s.requests("GET /api/v1/orders");
+    assert!(sent[0].query.contains("status=OPEN") && sent[1].query.contains("status=CLOSED"));
+    assert!(sent[2].query.contains("cursor=c2"));
+    for q in &sent {
+        assert!(q.query.contains("symbol=005930&") && q.query.contains("from=2026-12-10&to=2026-12-10"), "{}", q.query);
+        assert_eq!(q.header("x-tossinvest-account"), "7");
+    }
+    assert_eq!(s.count(ORDERS), 0, "조회만 한다");
+}
+
+#[tokio::test]
+async fn failed_half_of_a_lookup_is_reported_as_a_gap() {
+    let s = server().await;
+    let open = Reply::result(json!({"orders": [], "hasNext": false}));
+    s.on("GET /api/v1/orders", [open, Reply::error(500, "internal-error")]);
+    let found = lookup_with(&mut client(&s).api, &unclear(buy_body(), Action::Buy)).await.unwrap();
+    assert!(found.candidates.is_empty());
+    assert!(found.gaps.len() == 1 && found.gaps[0].contains("종료된 주문 조회 실패"), "{:?}", found.gaps);
+}
+
+#[tokio::test]
+async fn conditional_orders_are_looked_up_in_their_own_list() {
+    let s = server().await;
+    let row = |tp: &str| {
+        json!({"conditionalOrderId": tp, "symbol": "005930", "type": "SINGLE", "status": "WATCHING",
+            "quantity": "3", "createdAt": SOON, "first": {"orderSide": "SELL", "triggerPrice": tp}, "second": null})
+    };
+    s.on(
+        &format!("GET {COND_PATH}"),
+        [
+            Reply::result(json!({"conditionalOrders": [row("72100"), row("80000")], "hasNext": false})),
+            Reply::result(json!({"conditionalOrders": [], "hasNext": false})),
+        ],
+    );
+    let body = json!({"symbol": "005930", "type": "SINGLE", "quantity": "3",
+        "first": {"orderSide": "SELL", "triggerPrice": "72100"}});
+    let found = lookup_with(&mut client(&s).api, &unclear(body, Action::Sell)).await.unwrap();
+    let same: Vec<_> = found.candidates.iter().map(|c| c.same).collect();
+    assert_eq!(same, [Some(true), Some(false)]);
+    assert_eq!(s.count("GET /api/v1/orders"), 0);
+}
+
+#[tokio::test]
+async fn unclear_cancel_shows_the_original_order() {
+    let s = server().await;
+    s.on("GET /api/v1/orders/o-1", [Reply::result(placed("o-1", SOON, "3"))]);
+    let mut r = unclear(json!({}), Action::Cancel);
+    r.summary = "주문 o-1".into();
+    let found = lookup_with(&mut client(&s).api, &r).await.unwrap();
+    assert!(found.candidates[0].line.contains("PENDING"));
+    r.summary = "주문 ../accounts".into();
+    assert!(lookup_with(&mut client(&s).api, &r).await.is_err());
 }

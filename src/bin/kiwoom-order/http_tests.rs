@@ -5,10 +5,11 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use toss_ticker::kiwoom::{Config, TokenManager};
-use toss_ticker::order_safety::{Action, Journal};
+use toss_ticker::order_safety::{Action, Journal, Record, State};
 
 use crate::{
     api::{kr_holdings, us_holdings},
+    lookup::lookup,
     mock_http::{MockServer, Reply, Request},
     order::{order_call, parse, send, Side},
     order_rules::TempDir,
@@ -167,4 +168,72 @@ async fn server_repeating_the_same_page_forever_is_an_error() {
     // 같은 줄이 20번 더해진 수량을 돌려주면 안 된다
     assert!(us_holdings(&t).await.is_err());
     assert_eq!(s.count("ust21070"), 20);
+}
+
+// ───────────────────────── resolve 전 조회 ─────────────────────────
+
+/// 2026-12-10T10:00:00+09:00
+const SENT: i64 = 1_796_864_400;
+
+fn unclear(action: Action, symbol: &str, at: i64, body: Value) -> Record {
+    let (no, at, state) = (1, at as u64, State::Unknown);
+    let (summary, note) = ("테스트".to_string(), String::new());
+    Record { no, at, state, action, symbol: symbol.into(), account: None, summary, body, note }
+}
+
+fn kr_row(no: &str, tm: &str, side: &str, qty: &str, orig: &str) -> Value {
+    json!({"ord_no": no, "stk_cd": "A005930", "ord_tm": tm, "io_tp_nm": side, "ord_qty": qty, "ord_uv": "0000070000",
+        "cntr_qty": "0", "acpt_tp": "접수", "ori_ord": orig})
+}
+
+#[tokio::test]
+async fn kr_lookup_reads_that_day_and_compares_terms() {
+    let (s, t) = server().await;
+    let rows = json!({"return_code": 0, "acnt_ord_cntr_prps_dtl": [
+        kr_row("0000138", "10:00:02", "현금매수", "0000000003", "0000000"),
+        kr_row("0000139", "100003", "현금매수", "0000000004", "0000000"),
+        kr_row("0000140", "10:00:04", "현금매도", "0000000003", "0000000"),
+        kr_row("0000141", "10:00:05", "매수취소", "0000000003", "0000138"),
+        kr_row("0000142", "", "현금매수", "", "0000000"),
+    ]});
+    s.on("kt00007", [Reply::json(200, rows)]);
+    let body = json!({"dmst_stex_tp": "KRX", "stk_cd": "005930", "ord_qty": "3", "ord_uv": "70000"});
+    let r = unclear(Action::Buy, "005930", SENT, body);
+    let found = lookup(&t, &r, SENT + 5 * 86_400).await.unwrap();
+    let got: Vec<_> = found.candidates.iter().map(|c| (c.id.as_str(), c.at.map(|a| a - SENT), c.same)).collect();
+    assert_eq!(
+        got,
+        [
+            ("0000138", Some(2), Some(true)),
+            ("0000139", Some(3), Some(false)),
+            ("0000141", Some(5), Some(false)),
+            ("0000142", None, None)
+        ]
+    );
+    let q = s.requests("kt00007")[0].json();
+    assert_eq!((&q["ord_dt"], &q["sell_tp"], &q["stk_cd"]), (&json!("20261210"), &json!("2"), &json!("005930")));
+
+    // 취소 기록이면 원주문과 그 취소 줄만
+    let r = unclear(Action::Cancel, "005930", SENT, json!({"orig_ord_no": "0000138", "stk_cd": "005930"}));
+    let ids: Vec<_> = lookup(&t, &r, SENT).await.unwrap().candidates.into_iter().map(|c| c.id).collect();
+    assert_eq!(ids, ["0000138", "0000141"]);
+}
+
+#[tokio::test]
+async fn us_lookup_crosses_midnight_and_is_never_complete() {
+    let (s, t) = server().await;
+    let rows = json!({"return_code": 0, "result_list": [{"ord_no": "7", "stk_cd": "NVDA", "ord_time": "00:00:01",
+        "slby_tp_nm": "매수", "ord_qty": "000000000003", "ord_uv": "0.0000"}]});
+    s.on("ust21510", [Reply::json(200, rows)]);
+    let sent = SENT + 14 * 3600 - 1; // 23:59:59
+    let r = unclear(Action::Buy, "NVDA", sent, json!({"stex_tp": "ND", "ord_qty": "3", "ord_uv": ""}));
+    let found = lookup(&t, &r, sent + 60).await.unwrap();
+    assert_eq!((found.candidates[0].at, found.candidates[0].same), (Some(sent + 2), Some(true)));
+    assert_eq!(found.gaps.len(), 1);
+
+    s.on("ust21510", [rejected(20, "[2000](571758:조회내역이 없습니다.)")]);
+    assert!(lookup(&t, &r, sent + 60).await.unwrap().candidates.is_empty());
+    // 하루가 지난 미국 주문은 조회하지 않고 이유를 알린다
+    assert!(lookup(&t, &r, sent + 86_400).await.is_err());
+    assert_eq!(s.count("ust21510"), 2);
 }

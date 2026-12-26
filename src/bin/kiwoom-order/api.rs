@@ -84,6 +84,19 @@ pub async fn us_open(t: &TokenManager) -> Result<Value> {
     no_rows_as_empty(query(t, "ust21050", US_ACNT, body, "result_list").await)
 }
 
+/// 국내 하루치 주문·체결 내역 (취소·거부 포함). `side`: 0 전체, 1 매도, 2 매수. `date`가 비면 오늘
+pub async fn kr_orders(t: &TokenManager, date: &str, side: &str, symbol: &str) -> Result<Value> {
+    let body = json!({"ord_dt": date, "qry_tp": "1", "stk_bond_tp": "1", "sell_tp": side, "stk_cd": symbol,
+        "fr_ord_no": "", "dmst_stex_tp": "%"});
+    query(t, "kt00007", KR_ACNT, body, "acnt_ord_cntr_prps_dtl").await
+}
+
+/// 미국 당일 주문·체결 내역
+pub async fn us_orders(t: &TokenManager, side: &str, exchange: &str, symbol: &str) -> Result<Value> {
+    let body = json!({"slby_tp": side, "stex_tp": exchange, "stk_cd": symbol});
+    no_rows_as_empty(query(t, "ust21510", US_ACNT, body, "result_list").await)
+}
+
 /// 국내 당일 실현손익 합계 (수수료·세금 뺀 값)
 pub async fn kr_realized(t: &TokenManager) -> Result<Value> {
     let today = kiwoom::kst_ymd(0);

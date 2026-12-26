@@ -6,7 +6,7 @@
 //!   kiwoom-order sell <종목> <수량|all> [-p 가격]        매도 (all은 매도가능수량 전부)
 //!   kiwoom-order sdma [기간] <종목> [수량|all]           시장가 매수 → 체결되면 보유 전량을 σ 익절 지정가로 매도
 //!   kiwoom-order cancel <주문번호> [종목]                미체결 잔량 전부 취소
-//!   kiwoom-order log [-n N] / resolve <기록번호>         주문 기록 보기 / 확인한 불명 주문 풀기
+//!   kiwoom-order log [-n N] / resolve <기록번호>         주문 기록 보기 / 증권사 내역과 견줘 보고 불명 주문 풀기
 //!
 //! 항상 실전 서버(`api.kiwoom.com`)만 쓴다. `KIWOOM_MOCK`은 보지 않고, 모의투자 키면 오류로 끝낸다.
 //! 키는 `KIWOOM_REAL_APP_KEY`·`KIWOOM_REAL_SECRET_KEY`, 없으면 `KIWOOM_APP_KEY`·`KIWOOM_SECRET_KEY`.
@@ -22,6 +22,7 @@
 //! sdma.rs 시장가 매수 후 σ 익절 매도.
 
 mod api;
+mod lookup;
 mod order;
 mod sdma;
 mod status;
@@ -35,9 +36,11 @@ mod mock_http;
 #[path = "../../../tests/support/order_rules.rs"]
 mod order_rules;
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use anyhow::{bail, Result};
 use toss_ticker::kiwoom::{is_wrong_server, ticker_running, try_index_lock, Config, TokenManager};
-use toss_ticker::order_safety::{confirm, require_terminal, Journal};
+use toss_ticker::order_safety::{confirm, require_terminal, Journal, Record};
 
 const HELP: &str = "\
 키움증권 실계좌 조회·주문
@@ -51,7 +54,7 @@ const HELP: &str = "\
                                                    보유 전량을 평균단가 × (1+비용) × (1+σ) 지정가로 매도
   kiwoom-order cancel <주문번호> [종목]             미체결 잔량 전부 취소 (번호는 status로 확인)
   kiwoom-order log [-n 개수]                       이 컴퓨터에서 보낸 주문 기록과 결과
-  kiwoom-order resolve <기록번호>                  접수 여부를 모르는 주문을 직접 확인한 뒤 풀기
+  kiwoom-order resolve <기록번호>                  접수 여부를 모르는 주문을 키움 주문 내역과 견줘 보고 풀기
 
   종목              국내 6자리 코드(005930) 또는 미국 티커(NVDA, 거래소 지정은 NY:IBM)
   -p, --price P     지정가 (국내 원, 미국 달러)
@@ -118,10 +121,10 @@ async fn main() -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let journal = || Journal::from_env("kiwoom-order", "`kiwoom-order status`와 키움 앱의 주문내역(체결 포함)");
-    // 주문 기록 명령은 인증도 네트워크도 필요 없다
+    // 주문 기록 보기는 인증도 네트워크도 필요 없고, resolve는 조회에 실패해도 풀 수 있다
     match args.first().map(String::as_str) {
         Some("log") => return journal()?.print_log(&args[1..]),
-        Some("resolve") => return journal()?.resolve(&args[1..], confirm),
+        Some("resolve") => return resolve(&journal()?, &args[1..]).await,
         _ => {}
     }
     let cmd = parse(&args)?;
@@ -146,9 +149,25 @@ async fn main() -> Result<()> {
         Cmd::Sdma(r) => sdma::sdma(&tokens, &journal, r).await,
         Cmd::Cancel(r) => order::cancel(&tokens, &journal, r).await,
     };
-    // 같은 키를 쓰는 kiwoom-ticker·sml 지수 창이 떠 있으면 토큰을 같이 쓰고 있을 수 있어 폐기하지 않는다
+    logout(&tokens).await;
+    result
+}
+
+/// 다 쓴 토큰을 폐기한다. 같은 키를 쓰는 kiwoom-ticker·sml 지수 창이 떠 있으면 토큰을 같이 쓰고 있을 수 있어 그대로 둔다
+async fn logout(tokens: &TokenManager) {
     if !ticker_running() && try_index_lock().is_some() {
         let _ = tokens.revoke().await;
     }
-    result
+}
+
+async fn resolve(journal: &Journal, args: &[String]) -> Result<()> {
+    require_terminal()?;
+    let lookup = async |r: Record| {
+        let tokens = login().await?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+        let found = lookup::lookup(&tokens, &r, now).await;
+        logout(&tokens).await;
+        found
+    };
+    journal.resolve(args, lookup, confirm).await
 }

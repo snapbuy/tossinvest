@@ -261,32 +261,28 @@ impl TokenCache {
             }
         }
         let Some(store) = self.store.clone() else { return self.issue(None).await };
-        let lock = match tokio::task::spawn_blocking({
-            let store = store.clone();
-            move || store.lock()
+        // 잠금 대기와 파일 읽기는 블로킹 스레드에서 한다 (다른 프로세스가 잠금을 오래 쥐어도 비동기 스레드는 막히지 않음)
+        let locked = tokio::task::spawn_blocking({
+            let (store, client_id) = (store.clone(), self.client_id.clone());
+            move || store.lock().map(|f| (f, store.read(&client_id)))
         })
         .await
-        {
-            Ok(Ok(f)) => f,
-            Ok(Err(e)) => {
-                self.warn_store(&e);
-                return self.issue(None).await;
-            }
+        .map_err(anyhow::Error::from)
+        .and_then(|r| r);
+        let (lock, stored) = match locked {
+            Ok(v) => v,
             Err(e) => {
-                self.warn_store(&anyhow::anyhow!("{e}"));
+                self.warn_store(&e);
                 return self.issue(None).await;
             }
         };
         // 잠금 안: 다른 프로세스가 이미 새로 받아 뒀으면 그걸 쓴다
         let now = unix_now();
-        if let Some(t) = store.read(&self.client_id).filter(|t| self.usable(t, now)) {
+        if let Some(t) = stored.filter(|t| self.usable(t, now)) {
             self.remember(&t.token, t.expires_at - now);
-            drop(lock);
             return Ok(t.token);
         }
-        let r = self.issue(Some(&store)).await;
-        drop(lock);
-        r
+        self.issue(Some((store, lock))).await
     }
 
     /// 파일 토큰을 써도 되는지: 만료 여유가 있고, 무효로 확인된 토큰이 아님
@@ -306,33 +302,36 @@ impl TokenCache {
         }
     }
 
-    async fn issue(&mut self, store: Option<&TokenStore>) -> Result<String> {
-        let resp = self
-            .http
-            .post(&self.token_url)
-            .form(&[
-                ("grant_type", "client_credentials"),
-                ("client_id", self.client_id.as_str()),
-                ("client_secret", self.client_secret.as_str()),
-            ])
-            .send()
-            .await
-            .context("토큰 요청 실패")?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = redact(&read_body(resp).await, &[&self.client_id, &self.client_secret]);
-            bail!("토큰 발급 실패: {status} {body}");
+    /// 새 토큰 발급. 발급은 이전 토큰을 무효로 만들므로, 부른 쪽이 도중에 취소돼도(MCP 요청 취소 등)
+    /// 받은 토큰을 공유 파일에 저장하는 데까지 마치도록 별도 태스크에서 한다. 잠금도 그때까지 쥔다
+    async fn issue(&mut self, store: Option<(TokenStore, std::fs::File)>) -> Result<String> {
+        let (http, url) = (self.http.clone(), self.token_url.clone());
+        let (id, secret) = (self.client_id.clone(), self.client_secret.clone());
+        let (token, expires_in, saved) = tokio::spawn(async move {
+            let t = request_token(&http, &url, &id, &secret).await?;
+            let expires_in = t.expires_in.unwrap_or(3600);
+            let token = t.access_token;
+            let saved = match store {
+                None => Ok(()),
+                Some((store, lock)) => {
+                    let token = token.clone();
+                    let write = move || {
+                        let _lock = lock;
+                        store.write(&id, &token, expires_in, unix_now())
+                    };
+                    tokio::task::spawn_blocking(write).await.map_err(anyhow::Error::from).and_then(|r| r)
+                }
+            };
+            anyhow::Ok((token, expires_in, saved))
+        })
+        .await
+        .context("토큰 발급 작업이 중단됨")??;
+        if let Err(e) = saved {
+            self.warn_store(&e);
         }
-        let t: TokenResp = resp.json().await.context("토큰 응답 파싱 실패")?;
-        let expires_in = t.expires_in.unwrap_or(3600);
-        if let Some(store) = store {
-            if let Err(e) = store.write(&self.client_id, &t.access_token, expires_in, unix_now()) {
-                self.warn_store(&e);
-            }
-        }
-        self.remember(&t.access_token, expires_in);
+        self.remember(&token, expires_in);
         self.revoked = None;
-        Ok(t.access_token)
+        Ok(token)
     }
 
     /// 테스트용: 발급 없이 메모리 캐시에 토큰을 넣는다
@@ -358,6 +357,21 @@ impl TokenCache {
         }
         self.revoked = Some(failed.to_string());
     }
+}
+
+async fn request_token(http: &reqwest::Client, url: &str, id: &str, secret: &str) -> Result<TokenResp> {
+    let resp = http
+        .post(url)
+        .form(&[("grant_type", "client_credentials"), ("client_id", id), ("client_secret", secret)])
+        .send()
+        .await
+        .context("토큰 요청 실패")?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = redact(&read_body(resp).await, &[id, secret]);
+        bail!("토큰 발급 실패: {status} {body}");
+    }
+    resp.json().await.context("토큰 응답 파싱 실패")
 }
 
 #[cfg(test)]
@@ -395,6 +409,25 @@ mod token_tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    /// 발급하면 이전 토큰이 끊기므로, 기다리던 쪽이 취소돼도 새 토큰은 공유 파일에 남아야 한다
+    #[tokio::test]
+    async fn token_issued_for_a_cancelled_caller_is_still_saved() {
+        use crate::mock_http::{MockServer, Reply};
+        let (s, st) = (MockServer::start().await, temp_store("cancel"));
+        let reply = Reply::json(200, json!({"access_token": "new", "expires_in": 3600}));
+        s.on("POST /oauth2/token", [reply.delayed(Duration::from_millis(200))]);
+        let mut c = cache(&st).with_token_url(format!("{}/oauth2/token", s.base));
+        let caller = tokio::spawn(async move { c.get().await });
+        while s.count("POST /oauth2/token") == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        // 다음 요청은 발급이 끝나기를 잠금에서 기다렸다가 그 토큰을 쓴다
+        assert_eq!(cache(&st).get().await.unwrap(), "new");
+        assert_eq!(s.count("POST /oauth2/token"), 1);
     }
 
     #[test]

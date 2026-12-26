@@ -140,7 +140,7 @@ macOS 기준이며 Rust 1.89 이상이 필요합니다(윈도우도 가능합니
 | `toss-order list [--closed] [--cond]` | 주문 목록 (`--closed` 종료, `--cond` 조건주문) |
 | `toss-order cancel <주문ID>` | 취소 (조건주문은 `--cond <조건주문ID>`) |
 | `toss-order status` | 주문·잔고 실시간 화면 |
-| `toss-order log` / `resolve <기록번호>` | 보낸 주문 기록 / 접수 여부를 확인한 주문 풀기 |
+| `toss-order log` / `resolve <기록번호>` | 보낸 주문 기록 / 불명 주문을 증권사 내역과 견줘 보고 풀기 |
 | `toss-order signal`·`backtest`·`strategy` | [매매 전략](docs/toss-order.md#매매-전략-이동평균-교차) 신호, 백테스트, 주문 |
 
 ### kiwoom-ticker
@@ -161,7 +161,7 @@ macOS 기준이며 Rust 1.89 이상이 필요합니다(윈도우도 가능합니
 | `kiwoom-order sell 005930 all` | 매도가능수량 전부 시장가 매도 |
 | `kiwoom-order sdma 005930` | 살 수 있는 만큼 시장가 매수 + σ 익절 (매도는 당일만 유효) |
 | `kiwoom-order cancel <주문번호>` | 미체결 잔량 취소 |
-| `kiwoom-order log` / `resolve <기록번호>` | 보낸 주문 기록 / 접수 여부를 확인한 주문 풀기 |
+| `kiwoom-order log` / `resolve <기록번호>` | 보낸 주문 기록 / 불명 주문을 증권사 내역과 견줘 보고 풀기 |
 
 ### 주문 전에 알아둘 것
 
@@ -179,6 +179,7 @@ Claude Desktop 등 MCP 클라이언트 설정에 stdio 서버로 등록합니다
 ```
 
 도구: `get_prices`, `get_candles`, `get_rankings`, `get_balance`(계좌번호 마스킹), `get_quotes`.
+클라이언트가 요청을 취소하면 서버도 바로 멈추고, 느린 요청 하나가 다른 요청을 막지 않습니다.
 
 ## 개발
 

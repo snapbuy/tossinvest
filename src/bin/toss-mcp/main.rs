@@ -17,9 +17,13 @@
 //!     → 웹소켓으로 잠깐 구독해서 종목별 최신 체결/호가를 받아 돌려준다.
 //!       대기 시간 안에 안 온 종목은 REST(/prices, /orderbook)로 보충.
 //!
+//! 요청 처리·취소·종료는 rpc.rs, 도구는 이 파일.
+//!
 //! 자격증명: TOSS_CLIENT_ID / TOSS_CLIENT_SECRET 환경변수, 없으면 ~/.config/toss/credentials
 //! (또는 $TOSS_CREDENTIALS_FILE) 파일에서 읽음. Claude 데스크톱 앱처럼 셸 환경을 물려주지 않는
 //! 클라이언트에서도 동작하도록.
+
+mod rpc;
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -27,12 +31,13 @@ use anyhow::{anyhow, bail, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    sync::{mpsc, Mutex},
+    sync::Mutex,
     time::{timeout_at, Instant},
 };
 use tokio_tungstenite::tungstenite::Message;
 use toss_ticker::{declaration, load_credentials, normalize_code, with_commas, TokenCache, MAX_SUBS_PER_CONN};
+
+use crate::rpc::{err, ok};
 
 const SERVER_NAME: &str = "toss-invest";
 const SUPPORTED_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -59,11 +64,16 @@ type SharedAuth = Arc<Mutex<Option<TokenCache>>>;
 /// 캐시된 토큰 반환. 시작 시 자격증명이 없었더라도 그 사이 파일이 생겼을 수 있으니 매번 재시도.
 async fn token(auth: &SharedAuth) -> Result<String> {
     let mut guard = auth.lock().await;
-    if guard.is_none() {
-        let (id, secret) = load_credentials()?;
-        *guard = Some(TokenCache::new(id, secret));
+    load_auth(&mut guard).await?.get().await
+}
+
+/// 아직 없으면 자격증명 파일을 읽어 채운다. 파일 읽기는 블로킹 스레드에서 해 다른 요청을 막지 않는다
+async fn load_auth(slot: &mut Option<TokenCache>) -> Result<&mut TokenCache> {
+    if slot.is_none() {
+        let (id, secret) = tokio::task::spawn_blocking(load_credentials).await??;
+        *slot = Some(TokenCache::new(id, secret));
     }
-    guard.as_mut().expect("방금 채움").get().await
+    Ok(slot.as_mut().expect("방금 채움"))
 }
 
 /// `failed` 토큰이 401을 받았을 때. 동시에 도는 다른 요청이 이미 새 토큰을 받아 뒀으면 그건 그대로 둔다
@@ -733,16 +743,8 @@ async fn get_quotes(auth: &SharedAuth, args: &Value) -> Result<Value> {
 
 // ───────────────────────── JSON-RPC / MCP ─────────────────────────
 
-fn ok(id: &Value, result: Value) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "result": result })
-}
-
-fn err(id: &Value, code: i64, message: impl Into<String>) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message.into() } })
-}
-
-async fn handle_request(auth: SharedAuth, id: Value, method: &str, params: Value) -> Value {
-    match method {
+async fn handle_request(auth: SharedAuth, id: Value, method: String, params: Value) -> Value {
+    match method.as_str() {
         "initialize" => {
             let requested = params["protocolVersion"].as_str().unwrap_or("");
             let version = if SUPPORTED_VERSIONS.contains(&requested) { requested } else { SUPPORTED_VERSIONS[0] };
@@ -780,63 +782,26 @@ async fn handle_request(auth: SharedAuth, id: Value, method: &str, params: Value
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
-    let auth: SharedAuth = Arc::new(Mutex::new(match load_credentials() {
-        Ok((id, secret)) => Some(TokenCache::new(id, secret)),
-        Err(e) => {
-            eprintln!("[{SERVER_NAME}] 경고: {e:#} — 도구 호출 시 다시 시도합니다");
-            None
-        }
-    }));
-
-    // stdout 쓰기는 한 태스크로 직렬화 (동시에 끝난 응답이 섞이지 않도록)
-    let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
-    let writer = tokio::spawn(async move {
-        let mut stdout = tokio::io::stdout();
-        while let Some(v) = rx.recv().await {
-            let mut line = v.to_string();
-            line.push('\n');
-            if stdout.write_all(line.as_bytes()).await.is_err() || stdout.flush().await.is_err() {
-                break;
-            }
-        }
-    });
-
-    eprintln!("[{SERVER_NAME}] stdio MCP 서버 시작");
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    while let Some(line) = lines.next_line().await? {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let msg: Value = match serde_json::from_str(&line) {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = tx.send(err(&Value::Null, -32700, format!("Parse error: {e}")));
-                continue;
-            }
-        };
-        let Some(method) = msg["method"].as_str().map(str::to_owned) else {
-            continue; // 클라이언트가 보낸 응답 — 이 서버는 요청을 보내지 않으므로 무시
-        };
-        let Some(id) = msg.get("id").cloned() else {
-            continue; // 알림(notifications/initialized, notifications/cancelled 등) — 응답 없음
-        };
-        let params = msg.get("params").cloned().unwrap_or(Value::Null);
-        let (auth, tx) = (auth.clone(), tx.clone());
-        // 도구 호출은 수 초 걸리므로 요청마다 별도 태스크로 처리
-        tokio::spawn(async move {
-            let resp = handle_request(auth, id, &method, params).await;
-            let _ = tx.send(resp);
-        });
+async fn run() -> Result<()> {
+    let auth: SharedAuth = Arc::new(Mutex::new(None));
+    if let Err(e) = load_auth(&mut *auth.lock().await).await {
+        eprintln!("[{SERVER_NAME}] 경고: {e:#} — 도구 호출 시 다시 시도합니다");
     }
+    eprintln!("[{SERVER_NAME}] stdio MCP 서버 시작");
+    let drain = Duration::from_secs(MAX_WAIT_SECS + 5);
+    rpc::serve(tokio::io::stdin(), tokio::io::stdout(), drain, move |id, method, params| {
+        handle_request(auth.clone(), id, method, params)
+    })
+    .await
+}
 
-    // stdin이 닫히면(클라이언트 종료) 남은 응답을 내보내고 종료
-    drop(tx);
-    let _ = tokio::time::timeout(Duration::from_secs(MAX_WAIT_SECS + 5), writer).await;
-    Ok(())
+fn main() -> Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let result = rt.block_on(run());
+    // 그냥 내리면 끝나지 않는 블로킹 작업(stdin 읽기, 다른 프로그램이 쥔 토큰 잠금)을 기다리느라 프로세스가 남는다
+    rt.shutdown_background();
+    result
 }
 
 #[cfg(test)]

@@ -15,7 +15,7 @@ toss-order sdma 30 005930                       # 같은데 σ를 최근 30거�
 toss-order list  /  toss-order list --closed  /  toss-order list --cond
 toss-order cancel <주문ID>
 toss-order log                                  # 보낸 주문 기록과 결과
-toss-order resolve 12                           # 접수 여부를 확인한 불명 주문 풀기
+toss-order resolve 12                           # 불명 주문을 토스 주문 내역과 견줘 보고 풀기
 toss-order status                               # 주문 상태 실시간 모니터 + 계좌 잔고·보유종목 (화면에서 취소)
 toss-order status AAPL --once                   # AAPL 주문만, 한 번 출력하고 끝
 ```
