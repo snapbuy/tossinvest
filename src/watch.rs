@@ -30,7 +30,9 @@ use tossinvest_tui::text::fit_screen;
 
 use crate::chart::term_size;
 
-pub use tossinvest_core::watchlist::{load, load_market, market_path, split_codes, split_market, valid_code, Market};
+pub use tossinvest_core::watchlist::{
+    load, load_market, market_path, split_codes, split_market, valid_code, Market, MAX_TOTAL,
+};
 
 pub mod picks;
 mod row;
@@ -40,7 +42,6 @@ pub use tossinvest_analytics::tech::{Tech, MA_PERIOD};
 pub use tossinvest_tui::watch::{fit_height, footnote, render_table, Row};
 
 const MAX_PRICE_SYMBOLS: usize = 200; // GET /api/v1/prices 다건 조회 한도
-const MAX_WATCH: usize = 200;
 const DEFAULT_EVERY_SECS: u64 = 60;
 const MIN_EVERY_SECS: u64 = 5;
 const FRAME_MS: u64 = 250; // 체결이 몰려도 화면은 초당 4번까지만
@@ -86,6 +87,8 @@ pub const USAGE: &str = "\
            둘 다 평균 목표가가 현재가보다 15% 이상 높아야 함
   pick은 자기가 넣은 종목만 추천에서 빠질 때 지웁니다. 직접 add한 종목은 지우지 않고,
   rm으로 뺀 종목은 다시 추천돼도 넣지 않습니다 (다시 add하면 풀림. clear·reset은 이 기록도 지움)
+
+  관심종목은 국내·미국을 합쳐 최대 90개입니다. add는 넘으면 거절하고, pick은 90개까지만 넣습니다
 
   EPS·PER: EPS는 네이버 증권에서 받은 최근 결산 기준, PER은 현재가 ÷ EPS (적자면 -)
   RSI(14)·RSI(30): 일봉 종가 14·30일 RSI (Wilder), 오늘 종가 자리에 현재가를 넣어 실시간 계산.
@@ -405,13 +408,16 @@ pub fn run_local(cmd: &Cmd, m: Market) -> Result<bool> {
         Cmd::Pick { .. } => return Ok(false),
         Cmd::Add(codes) => {
             let list = load_market(m)?;
-            if list.len() + codes.len() > MAX_WATCH {
-                let (after, _) = add_codes(&list, codes);
-                if after.len() > MAX_WATCH {
-                    bail!("관심종목은 최대 {MAX_WATCH}개까지 저장할 수 있습니다");
-                }
+            let other = load_market(m.other())?.len();
+            let (after, added) = add_codes(&list, codes);
+            if !added.is_empty() && after.len() + other > MAX_TOTAL {
+                bail!(
+                    "관심종목은 국내·미국을 합쳐 최대 {MAX_TOTAL}개입니다 (지금 {}개, 추가하려는 종목 {}개). `watch rm`으로 줄인 뒤 다시 추가하세요",
+                    list.len() + other,
+                    added.len()
+                );
             }
-            let (list, added) = add_codes(&list, codes);
+            let list = after;
             let path = save(m, &list)?;
             picks::note_user_edit(m, |s| s.user_added(codes))?;
             if added.is_empty() {
