@@ -49,8 +49,9 @@ pub const BOLD: &str = "\x1b[1m";
 pub const DIM: &str = "\x1b[2m";
 pub const RST: &str = "\x1b[0m";
 
+/// 소문자만 명령. 대문자는 종목 티커로 본다
 pub fn is_cmd(a: &str) -> bool {
-    a.strip_prefix("--").unwrap_or(a).eq_ignore_ascii_case("cash")
+    matches!(a, "cash" | "--cash")
 }
 
 #[derive(Debug, PartialEq)]
@@ -263,21 +264,32 @@ pub fn yahoo_symbols(code: &str, kosdaq: bool) -> Vec<String> {
     vec![format!("{code}.{first}"), format!("{code}.{second}")]
 }
 
-async fn fetch_statement(http: &reqwest::Client, code: &str, kosdaq: bool) -> Result<Statement> {
-    let types: Vec<String> = ["annual", "quarterly", "trailing"]
-        .iter()
-        .flat_map(|p| FIELDS.iter().map(move |(name, _)| format!("{p}{name}")))
-        .collect();
-    let types = types.join(",");
+/// `cash`·`cpx`·`np`·`rev`가 쓰는 야후 항목 이름 (쉼표로 이음)
+fn flow_types() -> String {
+    series_types(&["annual", "quarterly", "trailing"], FIELDS.iter().map(|(name, _)| *name))
+}
+
+/// 기간 종류 × 항목 이름 → 야후 `type` 인자
+pub fn series_types<'a>(periods: &[&str], names: impl Iterator<Item = &'a str> + Clone) -> String {
+    let all: Vec<String> = periods.iter().flat_map(|p| names.clone().map(move |n| format!("{p}{n}"))).collect();
+    all.join(",")
+}
+
+async fn fetch_series<T>(
+    http: &reqwest::Client,
+    code: &str,
+    kosdaq: bool,
+    types: &str,
+    parse: impl Fn(&Value) -> Option<T>,
+) -> Result<T> {
     // 끝 시각이 너무 먼 미래(2100년 등)면 야후가 오류 없이 빈 자료를 준다 → 내일까지
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let until = (now + 86_400).to_string();
     for sym in yahoo_symbols(code, kosdaq) {
         let url = format!("https://query1.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/{sym}");
-        let query =
-            [("symbol", sym.as_str()), ("type", &types), ("period1", "1262304000"), ("period2", until.as_str())];
+        let query = [("symbol", sym.as_str()), ("type", types), ("period1", "1262304000"), ("period2", until.as_str())];
         let v = get_public(http, Provider::Yahoo, &url, &query, Retry::READ).await?;
-        if let Some(s) = parse_statement(&v) {
+        if let Some(s) = parse(&v) {
             return Ok(s);
         }
     }
@@ -309,6 +321,11 @@ impl Unit {
             _ => (1e6, 1, "백만"),
         };
         Unit { div, decimals, label: format!("{name}{cur}") }
+    }
+
+    /// 단위 하나의 크기 (조원이면 1e12)
+    pub fn scale(&self) -> f64 {
+        self.div
     }
 
     pub fn num(&self, v: f64) -> String {
@@ -511,15 +528,25 @@ pub async fn run(o: Opts) -> Result<()> {
     show(&o.symbols, |code, info, s, color| render(code, info, s, o.quarter, color)).await
 }
 
-/// 종목마다 자료를 받아 `render` 결과를 입력 순서대로 출력 (`cpx`·`np`도 같이 씀)
+/// 종목마다 현금흐름·손익 자료를 받아 `render` 결과를 출력 (`cpx`·`np`·`rev`도 같이 씀)
 pub async fn show(symbols: &[String], render: impl Fn(&str, &Info, &Statement, bool) -> Result<String>) -> Result<()> {
+    show_with(symbols, &flow_types(), parse_statement, render).await
+}
+
+/// 종목마다 야후 `types` 항목을 받아 `render` 결과를 입력 순서대로 출력
+pub async fn show_with<T>(
+    symbols: &[String],
+    types: &str,
+    parse: impl Fn(&Value) -> Option<T> + Copy,
+    render: impl Fn(&str, &Info, &T, bool) -> Result<String>,
+) -> Result<()> {
     let http = toss_ticker::http::client(toss_ticker::http::READ_TIMEOUT)?;
     let http = &http;
     let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     let mut results = stream::iter(symbols.iter())
         .map(|c| async move {
             let info = fetch_info(http, c).await;
-            let s = fetch_statement(http, c, info.kosdaq).await;
+            let s = fetch_series(http, c, info.kosdaq, types, parse).await;
             (c, info, s)
         })
         .buffered(CONCURRENCY);
@@ -586,7 +613,7 @@ mod tests {
 
     #[test]
     fn args_and_symbols() {
-        assert!(is_cmd("cash") && is_cmd("--cash") && !is_cmd("cov"));
+        assert!(is_cmd("cash") && is_cmd("--cash") && !is_cmd("CASH") && !is_cmd("cov"));
         let o = parse_args(&a(&["cash", "005930,nvda", "-q", "NVDA"])).unwrap().unwrap();
         assert_eq!(o, Opts { symbols: a(&["005930", "NVDA"]), quarter: true });
         assert!(parse_args(&a(&["cash"])).unwrap().is_none());

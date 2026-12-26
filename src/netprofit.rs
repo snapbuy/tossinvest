@@ -32,8 +32,9 @@ pub const USAGE: &str = "\
 /// 막대 최대 칸 수 (적자가 있으면 왼쪽·오른쪽이 나눠 씀)
 const BAR: usize = 40;
 
+/// 소문자만 명령. 대문자는 종목 티커로 본다
 pub fn is_cmd(a: &str) -> bool {
-    a.strip_prefix("--").unwrap_or(a).eq_ignore_ascii_case("np")
+    matches!(a, "np" | "--np")
 }
 
 /// 앞 기간 대비 변화. 적자가 끼면 비율에 뜻이 없어 말로 쓴다
@@ -262,7 +263,7 @@ mod tests {
 
     #[test]
     fn command_and_change() {
-        assert!(is_cmd("np") && is_cmd("--np") && !is_cmd("npx"));
+        assert!(is_cmd("np") && is_cmd("--np") && !is_cmd("NP") && !is_cmd("npx"));
         assert_eq!(change(100.0, 150.0), Change { text: "+50.0%".into(), better: true });
         assert_eq!(change(-1.0, 1.0).text, "흑자전환");
         assert_eq!(change(1.0, -1.0), Change { text: "적자전환".into(), better: false });
