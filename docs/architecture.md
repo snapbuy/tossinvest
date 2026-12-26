@@ -2,7 +2,7 @@
 
 [← README](../README.md)
 
-크레이트를 하나씩 나누는 중입니다. 지금은 `crates/`의 `core`, `brokers`, `analytics`가 나뉘어 있고, 나머지는 루트 패키지 `toss-ticker` 안에 있습니다.
+크레이트를 하나씩 나누는 중입니다. 지금은 `crates/`에 `core`, `brokers`, `analytics`, `tui`가 있고, 루트 패키지 `toss-ticker`에는 실행 파일과 임시 재내보내기만 남아 있습니다.
 단계를 마칠 때마다 아래 [순서](#순서)를 갱신합니다.
 
 ## 경계
@@ -16,12 +16,13 @@
 | 크레이트 | 맡는 일 | 쓸 수 있는 것 | 넣지 않는 것 |
 |---|---|---|---|
 | `tossinvest-core` | 공통 자료형과 규칙: 일봉, 종목코드, 호가 단위, 날짜, HTTP 공통 계층, 주문 안전 규칙, 관심종목 | 없음 | 특정 증권사 주소·응답 형식 |
-| `tossinvest-brokers` | 바깥에서 데이터를 가져오고 주문을 보내는 일: 토스, 키움, 공개 시세·재무(네이버·야후) | core | 계산, 화면 |
-| `tossinvest-analytics` | 입력이 같으면 결과가 같은 계산 | core | 네트워크, 터미널 |
+| `tossinvest-brokers` | 바깥에서 데이터를 가져오고 주문을 보내는 일: 토스, 키움, 공개 시세·재무(네이버·야후) | core | `symbol`, `price`, `value`, `file`, `date`, `http`, `watchlist`, `order_safety`, `order_lookup`, `candle`, `finance`(재무 자료형), `quotes`(상태만) |
+| `tossinvest-analytics` | 입력이 같으면 결과가 같은 계산 | core | `symbol`, `price`, `value`, `file`, `date`, `http`, `watchlist`, `order_safety`, `order_lookup`, `candle`, `finance`(재무 자료형), `quotes`(상태만) |
 | `tossinvest-tui` | 표·차트·호가 상자를 문자열로 만들기, 화면 갱신, 키 입력 | core, analytics | 네트워크 |
 
 - `brokers`와 `analytics`·`tui`는 서로를 모릅니다. 가져와서 계산하고 그리는 연결은 실행 파일이 합니다.
 - 규칙은 각 크레이트의 `Cargo.toml` 의존성으로 지킵니다. 어기면 컴파일되지 않습니다.
+- 예외로 `tui`의 테스트만 `brokers`를 씁니다(`dev-dependencies`). 실제 응답 모양을 해석해 그린 표를 확인하기 위해서이고, 배포되는 코드에는 들어가지 않습니다.
 - 네이버·야후는 증권사가 아니지만 "바깥에서 가져오기"라는 책임이 같아 `brokers::public`에 둡니다. 크레이트를 하나 더 만들 만큼 크지 않습니다.
 - 이름에 `tossinvest-`를 붙이는 것은 `core`가 Rust 표준 크레이트와 겹치기 때문입니다.
 - 실행 파일은 루트 패키지에 그대로 둡니다. 실행 파일 이름과 `target/release` 경로가 바뀌지 않습니다.
@@ -33,8 +34,8 @@
 | core | `symbol`, `price`, `value`, `file`, `date`, `http`, `watchlist`, `order_safety`, `order_lookup`, `candle`, `finance`(재무 자료형), `quotes`(상태만) |
 | brokers | `auth`, `ws`, `live`, `hub`, `toss`, `candles`, `kiwoom`, `kiwoom_rest`, `public::{naver, yahoo, marketcap, quotes}` |
 | analytics | `sigma`, `strategy`, `bollinger`, `prob`, `sml`, `returns`(공통 거래일 수익률·상관), `cluster`, `lasso`, `frontier`, `histo`, `tech`(RSI·이동평균) |
-| tui | `text`, `cli`, `book_box`, `sml::render`, `sml::keys`, `chart::render`, `watch::table`, `quotes::render`, `prob`·`ma`·`bollinger`·`sd`·`sml`의 옵션과 표, 재무 명령의 표 |
-| 실행 파일 | 한 프로그램만 쓰는 인자 해석, `*_toss.rs`, `watch`·`chart`의 실행 흐름, `toss-order`·`kiwoom-order`·`toss-mcp` |
+| tui | `text`, `cli`, `book_box`, `quotes`(그리기), `sml`, `chart`(그리기), `watch`(표), `finance`(재무 명령), 그리고 `prob`·`ma`·`bollinger`·`sd`·`covcorl`·`frontier`·`cluster`·`lasso`·`histo`·`rsi`·`alpha`·`valuation`의 옵션과 표 |
+| 실행 파일 | 가져와서 계산하고 출력하는 실행 흐름: `*_toss.rs`, `finance.rs`, `alpha`, `chart`, `watch`, `rank`, 그리고 `toss-order`·`kiwoom-order`·`toss-mcp`·`kiwoom-ticker` |
 
 ## 먼저 푼 것
 
@@ -55,7 +56,7 @@
 2. [x] 워크스페이스로 바꾸고 `core` 분리
 3. [x] `brokers` 분리
 4. [x] `analytics` 분리
-5. [ ] `tui` 분리
+5. [x] `tui` 분리
 6. [ ] 루트 `src/lib.rs`의 재내보내기 제거
 
 2~5단계에서는 루트 `src/lib.rs`가 옮긴 모듈을 다시 내보내서 `toss_ticker::…` 경로가 그대로 동작합니다. 그래서 한 단계에서

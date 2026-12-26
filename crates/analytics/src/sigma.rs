@@ -7,7 +7,6 @@
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
-
 use tossinvest_core::candle::Candle;
 
 use crate::prob;

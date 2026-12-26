@@ -1,5 +1,7 @@
 //! 재무 자료형: 현금흐름표, 종목 정보, EPS. 받아 오기는 `tossinvest-brokers`의 `public`에서 한다
 
+use std::collections::BTreeMap;
+
 /// 한 기간의 현금흐름 (원 통화 그대로). 야후에 없는 칸은 None
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Flow {
@@ -61,4 +63,57 @@ pub struct Snapshot {
     pub eps: Option<f64>,
     /// 추정 EPS (국내 컨센서스, 해외는 없음)
     pub cns_eps: Option<f64>,
+}
+
+/// 한 기간의 항목들 (야후 항목 이름 → 원 통화 금액)
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Period {
+    pub date: String,
+    /// "2025-12" 또는 "최근4분기"
+    pub label: String,
+    pub values: BTreeMap<String, f64>,
+}
+
+impl Period {
+    pub fn get(&self, name: &str) -> Option<f64> {
+        self.values.get(name).copied()
+    }
+
+    /// `names` 항목을 다른 기간의 값으로 채운다
+    pub fn fill_from(&mut self, other: &Period, names: &[&str]) {
+        for n in names {
+            if let Some(v) = other.get(n) {
+                self.values.insert(n.to_string(), v);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Items {
+    pub currency: String,
+    /// 오래된 순, 최근 4년
+    pub annual: Vec<Period>,
+    /// 오래된 순, 최근 5분기
+    pub quarterly: Vec<Period>,
+    /// 최근 4분기 합. 마지막 연도보다 새로울 때만
+    pub trailing: Option<Period>,
+}
+
+/// PER = 현재가 ÷ EPS. EPS가 0 이하(적자)면 의미가 없어 None
+pub fn per(price: Option<f64>, eps: Option<f64>) -> Option<f64> {
+    let (p, e) = (price?, eps?);
+    (e > 0.0).then_some(p / e)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_from_price_and_eps() {
+        assert!((per(Some(174800.0), Some(31809.0)).unwrap() - 5.495).abs() < 0.01);
+        assert_eq!(per(Some(100.0), Some(-3.0)), None);
+        assert_eq!(per(None, Some(3.0)), None);
+    }
 }

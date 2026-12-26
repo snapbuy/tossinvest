@@ -1,0 +1,17 @@
+[package]
+name = "tossinvest-tui"
+description = "표·차트·호가 상자 그리기, 명령 옵션, 터미널 화면 갱신과 키 입력"
+version = "0.0.0" # 배포 버전은 루트 Cargo.toml에만 둔다
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+tossinvest-analytics.workspace = true
+tossinvest-core.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tossinvest-brokers.workspace = true # 테스트에서만: 실제 응답 모양을 해석해 그린 표를 확인
+serde_json.workspace = true

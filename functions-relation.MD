@@ -16,11 +16,11 @@ flowchart TD
         BV --> R[render / screen]
         D -->|--rank| RR[rank::parse_args → rank::run]
         D -->|chart| CR[chart::parse_args → chart::run]
-        D -->|histo| HR[histo::parse_args → histo::run]
+        D -->|histo| HR[histo::parse_args → histo_toss::run]
         D -->|prob| PR[prob_toss::parse_args → prob_toss::run]
         D -->|sml| SR[sml_toss::parse_args → sml_toss::run]
-        D -->|frontier| FR[covcorl::parse_args → covcorl::run → frontier::render]
-        D -->|lasso| LS[lasso::parse_args → lasso::run → lasso::report]
+        D -->|frontier| FR[covcorl::parse_args → covcorl_toss::run → frontier::render]
+        D -->|lasso| LS[lasso::parse_args → lasso_toss::run → lasso::report]
         D -->|bol| BOL[bol_toss::parse_args → bol_toss::run]
         D -->|sd| SDV[sd_toss::parse_args → sd_toss::run]
         D -->|watch| WR[watch::split_market → parse_args]
@@ -112,7 +112,7 @@ flowchart LR
 | 기본 실시간 시세 | `main → seed_quotes → api_get / candles::fetch_daily → hub::connect → run_session` | 웹소켓 메시지를 `apply_message`로 반영하고 `box_view → book_box::book_box → screen / render → book_box::draw`로 터미널에 표시한다. 연결이 끊기면 토큰 갱신 여부를 판단하고 재연결한다. |
 | 랭킹 | `main → rank::parse_args → rank::run → api_get` | 이름 보충은 `fill_names → fetch_all`, 출력은 `render`가 맡는다. 반복 모드에서는 이전 스냅샷과 `same_snapshot`을 비교한다. |
 | 차트 | `main → chart::parse_args → chart::run → fetch / fetch_name` | 초기 일봉·분봉을 불러오고, 실시간 모드에서는 웹소켓 체결을 `apply_trade`로 봉에 반영한다. REST 재동기화와 `render`로 화면을 갱신한다. |
-| 수익률 히스토그램 | `main → histo::parse_args → histo::run → candles::fetch_daily` | `daily_returns → render`가 수익률 표본을 요약해 표시한다. |
+| 수익률 히스토그램 | `main → histo::parse_args → histo_toss::run → candles::fetch_daily` | `daily_returns → render`가 수익률 표본을 요약해 표시한다. |
 | 목표 수익 확률 | `main → prob_toss::parse_args → prob_toss::run → candles::fetch_daily` | `prob` 모듈의 통계·표시 함수로 계산한다. 실시간 모드에서는 `connect_ws → apply_trade → screen`을 사용한다. |
 | 증권시장선 | `main → sml_toss::parse_args → sml_toss::run` | `pick_symbols → fetch_names → load_all → load_group → fetch_all`로 종목·시장 자료를 준비하고 `build / build_at → render`한다. 실시간 체결은 `parse_trade`와 `apply_live`를 거쳐 화면을 갱신한다. |
 | 관심종목 | `main → split_market → parse_args → run_local` | 목록 편집·조회는 로컬 경로에서 완료할 수 있다. 화면 조회는 `watch::run → Fetcher::rows`로 자료를 모으고 `build_row → sort_rows → render_table`한다. 실시간 체결은 `apply_trade`, REST 보충은 `merge_rest`가 반영한다. |
@@ -123,11 +123,11 @@ flowchart LR
 
 | 모듈 | 본체에 남는 것 | 하위 파일 |
 | --- | --- | --- |
-| `src/sml.rs` | 옵션, 조회 결과 모으기, 화면 조립 | `render` 그래프·표, `keys` 키 입력. β·알파·궤적 계산은 `crates/analytics/src/sml.rs` |
-| `src/watch.rs` | 목록 파일, 옵션, 시세 조회(`Fetcher`), 실행 루프 | `row` 응답 → 행·체결 반영, `table` 표 그리기. RSI·이동평균 계산은 `crates/analytics/src/tech.rs` |
-| `src/chart.rs` | 옵션, 봉 조회, 체결 반영, 실행 루프 | `render` 캔들·선·거래량·시간 축 그리기 |
-| `src/quotes.rs` | 시세 상자의 상태(`Board`) | `render` 상자 그리기. 네이버·야후 조회와 응답 해석은 `crates/brokers/src/public/quotes.rs` |
-| `src/prob.rs`, `src/bollinger.rs` | 옵션 | `render` 표 그리기. 계산은 `crates/analytics/src/`의 `prob.rs`, `bollinger.rs` |
+| `crates/tui/src/sml.rs` | 옵션, 조회 결과 모으기, 화면 조립 | `render` 그래프·표, `keys` 키 입력. β·알파·궤적 계산은 `crates/analytics/src/sml.rs` |
+| `src/watch.rs` | 목록 파일, 옵션, 시세 조회(`Fetcher`), 실행 루프 | `row` 응답 → 행·체결 반영, `crates/tui/src/watch.rs` 표 그리기. RSI·이동평균 계산은 `crates/analytics/src/tech.rs` |
+| `src/chart.rs` | 옵션, 봉 조회, 체결 반영, 실행 루프 | `crates/tui/src/chart.rs` 캔들·선·거래량·시간 축 그리기 |
+| `crates/tui/src/quotes.rs` | 없음 (상태 `Board`는 `crates/core/src/quotes.rs`) | `render` 상자 그리기. 네이버·야후 조회와 응답 해석은 `crates/brokers/src/public/quotes.rs` |
+| `crates/tui/src/`의 `prob.rs`, `bollinger.rs` | 옵션 | `render` 표 그리기. 계산은 `crates/analytics/src/`의 `prob.rs`, `bollinger.rs` |
 
 ## toss-order 주문 흐름
 

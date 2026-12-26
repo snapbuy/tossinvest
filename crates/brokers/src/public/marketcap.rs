@@ -14,7 +14,6 @@ use tossinvest_core::watchlist::{valid_code, Market, KR_TOP30, US_TOP30};
 
 use super::naver::get_json;
 
-pub const MAX_TOP: usize = 100;
 /// 한 번에 받을 수 있는 최대 종목 수
 const PAGE: usize = 60;
 

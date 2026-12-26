@@ -85,6 +85,20 @@ pub fn session_left(kr: bool, now: i64) -> Option<f64> {
     (open..close).contains(&t).then(|| (close - t) as f64 / (close - open) as f64)
 }
 
+/// 두 기간 끝 날짜 사이의 개월 수 ("2026-06-30", "2026-09-30" → 3)
+pub fn months_apart(from: &str, to: &str) -> Option<i32> {
+    let months = |date: &str| {
+        let mut it = date.split('-').map(|x| x.parse::<i32>().ok());
+        Some(it.next()?? * 12 + it.next()??)
+    };
+    Some(months(to)? - months(from)?)
+}
+
+/// "2026-09-30" → "2026-09"
+pub fn month(date: &str) -> &str {
+    date.get(..7).unwrap_or(date)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

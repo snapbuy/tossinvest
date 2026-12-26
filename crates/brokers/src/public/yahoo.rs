@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 
 use anyhow::{anyhow, Result};
 use serde_json::Value;
-use tossinvest_core::finance::{Flow, Statement};
+use tossinvest_core::date::month;
+use tossinvest_core::finance::{Flow, Items, Period, Statement};
 use tossinvest_core::http::{get_public, Provider, Retry};
 use tossinvest_core::symbol::is_kr;
 
@@ -64,6 +65,48 @@ pub fn parse_statement(v: &Value) -> Option<Statement> {
         return None;
     }
     Some(Statement { currency, annual, quarterly, trailing })
+}
+
+/// 야후 응답 → Items. `key` 항목이 있는 기간만 남기고, 하나도 없으면(ETF·없는 종목) None
+pub fn parse_items(v: &Value, key: &str) -> Option<Items> {
+    let mut by: [BTreeMap<String, Period>; 3] = Default::default();
+    let mut currency = String::new();
+    for series in v["timeseries"]["result"].as_array()? {
+        let Some(kind) = series["meta"]["type"][0].as_str() else { continue };
+        let Some((i, name)) =
+            ["annual", "quarterly", "trailing"].iter().enumerate().find_map(|(i, p)| Some((i, kind.strip_prefix(p)?)))
+        else {
+            continue;
+        };
+        // 값이 없는 해는 배열에 null로 들어온다
+        for p in series[kind].as_array().into_iter().flatten() {
+            let (Some(date), Some(raw)) = (p["asOfDate"].as_str(), p["reportedValue"]["raw"].as_f64()) else {
+                continue;
+            };
+            if let (true, Some(c)) = (currency.is_empty(), p["currencyCode"].as_str()) {
+                currency = c.to_string();
+            }
+            let period = by[i].entry(date.to_string()).or_insert_with(|| Period {
+                date: date.to_string(),
+                label: month(date).to_string(),
+                ..Default::default()
+            });
+            period.values.insert(name.to_string(), raw);
+        }
+    }
+    let recent = |m: &BTreeMap<String, Period>, n: usize| {
+        let all: Vec<Period> = m.values().filter(|p| p.get(key).is_some()).cloned().collect();
+        all[all.len().saturating_sub(n)..].to_vec()
+    };
+    let (annual, quarterly) = (recent(&by[0], 4), recent(&by[1], 5));
+    if annual.is_empty() && quarterly.is_empty() {
+        return None;
+    }
+    let trailing = recent(&by[2], 1)
+        .pop()
+        .filter(|t| annual.last().is_none_or(|a| t.date > a.date))
+        .map(|t| Period { label: "최근4분기".into(), ..t });
+    Some(Items { currency, annual, quarterly, trailing })
 }
 
 /// 야후에서 차례로 시도할 심볼

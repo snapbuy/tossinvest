@@ -1217,6 +1217,7 @@ dependencies = [
  "tossinvest-analytics",
  "tossinvest-brokers",
  "tossinvest-core",
+ "tossinvest-tui",
 ]
 
 [[package]]
@@ -1253,6 +1254,18 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "tossinvest-tui"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "serde_json",
+ "tokio",
+ "tossinvest-analytics",
+ "tossinvest-brokers",
+ "tossinvest-core",
 ]
 
 [[package]]

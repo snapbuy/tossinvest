@@ -18,9 +18,8 @@ use toss_ticker::{is_kr, normalize_code, trade_declaration, TokenCache};
 
 use toss_ticker::api_get;
 
-mod render;
-pub use render::{render, View};
-use render::{DIM, RST, VOL_ROWS};
+pub use tossinvest_tui::chart::{render, View};
+use tossinvest_tui::chart::{DIM, RST, VOL_ROWS};
 
 const MAX_COUNT: usize = 1000;
 use toss_ticker::candles::PAGE;
@@ -156,7 +155,6 @@ fn before_arg(s: &str) -> String {
 // ───────────────────────── 데이터 ─────────────────────────
 
 pub use toss_ticker::candles::{parse_candles, Candle};
-pub use toss_ticker::symbol::fmt_price;
 
 /// count개까지 페이지를 넘기며 받는다. 반환은 오래된 봉이 먼저. (봉, 통화)
 async fn fetch(
@@ -453,13 +451,6 @@ mod tests {
         assert_eq!(cs.len(), 1);
         assert_eq!((cs[0].c, cs[0].l, cs[0].v), (9.0, 9.0, 103.0));
         assert!(!apply_trade(&mut Vec::new(), 1.0, 1.0, "2026-12-11T00:30:00+09:00", false, 5));
-    }
-
-    #[test]
-    fn prices_format_by_currency() {
-        assert_eq!(fmt_price(71234.4, true), "71,234");
-        assert_eq!(fmt_price(1234.567, false), "1,234.57");
-        assert_eq!(fmt_price(0.12345, false), "0.1235");
     }
 
     #[test]
