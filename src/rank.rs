@@ -12,6 +12,8 @@ use std::{
 use anyhow::{anyhow, bail, Result};
 use serde_json::Value;
 use tokio::time::sleep;
+use toss_ticker::text::{pad, rpad};
+use toss_ticker::value::num;
 use toss_ticker::{api_get, normalize_code, TokenCache};
 
 const RANKING_DURATIONS: &[&str] = &["realtime", "1d", "1w", "1mo", "3mo", "6mo", "1y"];
@@ -143,10 +145,6 @@ fn store_names(names: &mut HashMap<String, String>, missing: &[String], list: &V
 
 // ───────────────────────── 화면 ─────────────────────────
 
-fn num(v: &Value) -> Option<f64> {
-    v.as_str().and_then(|s| s.parse().ok()).or_else(|| v.as_f64()).filter(|n| n.is_finite())
-}
-
 /// 천 단위 쉼표 (반올림한 정수, 음수면 앞에 -). NaN·무한대는 "-"
 fn commas(n: f64) -> String {
     if !n.is_finite() {
@@ -212,19 +210,6 @@ fn label(kind: &str) -> &'static str {
     }
 }
 
-/// 터미널 표시 폭: 한글 등 ASCII가 아닌 문자는 2칸 (▲▼는 1칸)
-fn width(s: &str) -> usize {
-    s.chars().map(|c| if c.is_ascii() || matches!(c, '▲' | '▼') { 1 } else { 2 }).sum()
-}
-
-fn right(s: &str, n: usize) -> String {
-    format!("{}{s}", " ".repeat(n.saturating_sub(width(s))))
-}
-
-fn left(s: &str, n: usize) -> String {
-    format!("{s}{}", " ".repeat(n.saturating_sub(width(s))))
-}
-
 /// 응답의 순위표: 종목 → 순위
 fn ranks(result: &Value) -> HashMap<String, u64> {
     result["rankings"]
@@ -271,13 +256,13 @@ fn render(
     // 한글은 터미널에서 2칸이라 format! 폭 지정이 어긋남 → 모든 칸을 표시 폭 기준으로 직접 채움
     out += &format!(
         "{}  {}  {} {} {} {} {}  종목명\n",
-        right("순위", 4),
-        right("변동", 4),
-        left("종목", 8),
-        right("현재가", 12),
-        right("등락률", 9),
-        right("거래량", 14),
-        right("거래대금", 10)
+        rpad("순위", 4),
+        rpad("변동", 4),
+        pad("종목", 8),
+        rpad("현재가", 12),
+        rpad("등락률", 9),
+        rpad("거래량", 14),
+        rpad("거래대금", 10)
     );
     out += &"-".repeat(84);
     out += "\n";
@@ -294,9 +279,9 @@ fn render(
         };
         let moved = match (rank, prev_rank.get(&sym)) {
             _ if prev_rank.is_empty() => String::new(),
-            (_, None) => paint(bold, left("NEW", 4)),
-            (Some(n), Some(&p)) if p > n => paint(red, left(&format!("▲{}", p - n), 4)),
-            (Some(n), Some(&p)) if p < n => paint(blue, left(&format!("▼{}", n - p), 4)),
+            (_, None) => paint(bold, pad("NEW", 4)),
+            (Some(n), Some(&p)) if p > n => paint(red, pad(&format!("▲{}", p - n), 4)),
+            (Some(n), Some(&p)) if p < n => paint(blue, pad(&format!("▼{}", n - p), 4)),
             _ => "  - ".into(),
         };
         let moved = if moved.is_empty() { " ".repeat(4) } else { moved };
@@ -305,12 +290,12 @@ fn render(
         let name = names.get(&sym).map(String::as_str).unwrap_or("");
         out += &format!(
             "{}  {moved}  {} {} {} {} {}  {name}\n",
-            right(&rank.map_or("-".into(), |n| n.to_string()), 4),
-            left(&sym, 8),
-            right(&price_str(&r["price"]["lastPrice"], usd), 12),
-            paint(rate_color, right(&rate, 9)),
-            right(&vol, 14),
-            right(&amt, 10),
+            rpad(&rank.map_or("-".into(), |n| n.to_string()), 4),
+            pad(&sym, 8),
+            rpad(&price_str(&r["price"]["lastPrice"], usd), 12),
+            paint(rate_color, rpad(&rate, 9)),
+            rpad(&vol, 14),
+            rpad(&amt, 10),
         );
     }
     out
@@ -389,6 +374,7 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use toss_ticker::text::vis_w;
 
     fn args(s: &str) -> Result<Option<Opts>> {
         parse_args(&s.split_whitespace().map(String::from).collect::<Vec<_>>())
@@ -505,11 +491,11 @@ mod tests {
         let rows = &lines[4..];
         assert_eq!(rows.len(), 3);
         // 종목명은 모든 줄에서 같은 칸에서 시작
-        let name_col = width(&header[..header.find("종목명").unwrap()]);
+        let name_col = vis_w(&header[..header.find("종목명").unwrap()]);
         for (row, name) in rows.iter().zip(["삼성전자", "SK하이닉스"]) {
-            assert_eq!(width(&row[..row.find(name).unwrap()]), name_col, "{row}");
+            assert_eq!(vis_w(&row[..row.find(name).unwrap()]), name_col, "{row}");
         }
-        assert_eq!(width(rows[2].trim_end()), name_col - 2, "{}", rows[2]);
+        assert_eq!(vis_w(rows[2].trim_end()), name_col - 2, "{}", rows[2]);
         assert!(rows[0].contains("1,234억") && rows[1].contains("12.34조") && rows[2].contains(" -  "));
         assert!(rows[0].contains("+1.23%") && rows[1].contains("-2.00%"));
         assert!(rows[2].contains(" 0.00%") && !rows[2].contains("+0.00%"));

@@ -7,9 +7,9 @@
 
 use anyhow::{anyhow, bail, Result};
 
-use crate::book_box::{fmt_num, pad, rpad};
+use crate::book_box::fmt_num;
 use crate::candles::Candle;
-use crate::sd::short;
+use crate::text::{pad, rpad, short};
 
 pub const PERIOD: usize = 20;
 pub const MAX_PERIOD: usize = 500;

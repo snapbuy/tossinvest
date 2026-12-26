@@ -4,8 +4,7 @@
 //! 가장 높은 두 묶음을 [`MIN_CORR`] 밑으로 내려갈 때까지 합친다. 난수를 쓰지 않아 같은 입력이면 결과가 늘 같다.
 
 use std::collections::HashMap;
-
-use toss_ticker::sml::render::padr;
+use toss_ticker::text::vis_w;
 
 /// 두 묶음을 합치는 평균 상관계수의 하한
 pub const MIN_CORR: f64 = 0.5;
@@ -76,25 +75,18 @@ pub fn render(
     out
 }
 
-/// 터미널에서 차지하는 칸 수 (한글은 2칸)
-fn cells(s: &str) -> usize {
-    // padr는 모자란 만큼만 공백을 붙이므로, 넉넉한 폭에서 붙은 공백 수를 빼면 표시 폭이 된다
-    let full = s.len() + 1;
-    full - (padr(s, full).len() - s.len())
-}
-
 /// 머리말 뒤에 이름들을 쉼표로 잇고, 폭을 넘으면 머리말 너비만큼 들여 다음 줄로 넘긴다
 fn wrap(head: &str, labels: &[&str], width: usize) -> String {
-    let indent = cells(head);
+    let indent = vis_w(head);
     let (mut out, mut used) = (head.to_string(), indent);
     for (k, l) in labels.iter().enumerate() {
         let item = if k + 1 < labels.len() { format!("{l}, ") } else { l.to_string() };
-        let w = cells(item.trim_end());
+        let w = vis_w(item.trim_end());
         if k > 0 && used + w > width {
             out = out.trim_end().to_string() + "\n" + &" ".repeat(indent);
             used = indent;
         }
-        used += cells(&item);
+        used += vis_w(&item);
         out += &item;
     }
     out + "\n"

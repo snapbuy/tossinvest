@@ -13,10 +13,11 @@ use anyhow::{anyhow, bail, Result};
 use futures_util::{stream, StreamExt};
 use serde_json::Value;
 use toss_ticker::http::{get_public, Provider, Retry};
+use toss_ticker::text::{pad, rpad};
 use toss_ticker::{is_kr, with_commas};
 
 use crate::fundamentals::{find_info_str, get_json, us_candidates};
-use crate::watch::{self, left, right};
+use crate::watch;
 
 pub const USAGE: &str = "\
 사용법: toss-ticker cash <종목...> [-q]
@@ -381,17 +382,17 @@ pub fn month(date: &str) -> &str {
 }
 
 fn table(rows: &[(String, Flow)], first: &str, u: &Unit, color: bool) -> String {
-    let mut out = left(first, 11);
+    let mut out = pad(first, 11);
     for h in ["영업", "투자", "재무", "설비투자", "FCF", "순이익"] {
-        out += &right(h, 11);
+        out += &rpad(h, 11);
     }
     out += "\n";
     out += &"-".repeat(77);
     out += "\n";
     for (label, f) in rows {
-        out += &left(label, 11);
+        out += &pad(label, 11);
         for (k, v) in [f.operating, f.investing, f.financing, f.capex, f.free, f.net_income].into_iter().enumerate() {
-            let cell = right(&v.map_or("-".into(), |x| u.num(x)), 11);
+            let cell = rpad(&v.map_or("-".into(), |x| u.num(x)), 11);
             // 설비투자는 늘 음수라 색을 빼서 영업·투자·재무·FCF가 눈에 띄게
             out += &if k == 3 { cell } else { paint(&cell, v, color) };
         }
@@ -407,8 +408,8 @@ fn bars(rows: &[(String, Flow)], u: &Unit, color: bool) -> String {
     let mut out = String::new();
     for (label, f) in rows {
         for (k, (name, v)) in items(f).into_iter().enumerate() {
-            out += &left(if k == 0 { label } else { "" }, 11);
-            out += &left(name, 5);
+            out += &pad(if k == 0 { label } else { "" }, 11);
+            out += &pad(name, 5);
             let Some(x) = v else {
                 out += &format!("{}│ -\n", " ".repeat(BAR));
                 continue;

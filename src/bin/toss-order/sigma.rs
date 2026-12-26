@@ -12,6 +12,7 @@
 use anyhow::{anyhow, bail, Result};
 use reqwest::Method;
 use toss_ticker::order_safety::{Action, Intent};
+use toss_ticker::value::num;
 use toss_ticker::{is_kr, normalize_code};
 
 use std::time::Duration;
@@ -153,10 +154,6 @@ pub fn fill_state(o: &Value) -> (f64, bool) {
         || ["CANCEL", "REJECT", "EXPIRE", "FAIL", "CLOSED"].iter().any(|w| status.contains(w))
         || (status.contains("FILLED") && !status.contains("PARTIAL"));
     (filled, done)
-}
-
-fn num(v: &Value) -> Option<f64> {
-    v.as_str().and_then(|s| s.replace(',', "").parse::<f64>().ok())
 }
 
 /// `sdma <종목> [수량|all]`: 시장가로 (기본 매수가능 금액 전부) 사고, 체결되면 보유수량 전부를

@@ -7,9 +7,10 @@
 use std::collections::HashMap;
 
 use toss_ticker::book_box;
-use toss_ticker::sml::render::{line_cells, line_char, marker, nice_step, padl, padr, solid_links};
+use toss_ticker::sml::render::{line_cells, line_char, marker, nice_step, solid_links};
+use toss_ticker::text::{clip, pad, rpad};
 
-use crate::covcorl::{clip, covariance};
+use crate::covcorl::covariance;
 
 pub const USAGE: &str = "\
 사용법: toss-ticker frontier [기간] <종목1> <종목2> [종목...]
@@ -252,8 +253,8 @@ pub fn render(
     // 축: 가로는 0부터(rf가 0에 놓임), 세로는 모든 종목이 들어가게
     let xmax = vol.iter().copied().fold(0.0_f64, f64::max).max(1.0) * 1.05;
     let (lo, hi) = mu.iter().fold((rf.min(0.0), rf.max(0.0)), |(a, z), &y| (a.min(y), z.max(y)));
-    let pad = ((hi - lo) * 0.05).max(1.0);
-    let (ylo, yhi) = (lo - pad, hi + pad);
+    let margin = ((hi - lo) * 0.05).max(1.0);
+    let (ylo, yhi) = (lo - margin, hi + margin);
     // 그래프 밖의 줄: 제목, 축 3줄, 범례, 빈 줄, 표 머리, 종목들, 조합 3줄, 각주
     let ph = height.unwrap_or_else(|| book_box::term_size().1.saturating_sub(n + 12).clamp(16, 32));
     let step = nice_step(yhi - ylo, (ph / 3).max(2));
@@ -312,7 +313,7 @@ pub fn render(
     let ylabels: HashMap<usize, String> = ticks(ylo, yhi, step).map(|y| (at(0.0, y).1, label(y, step))).collect();
     out += &format!("{d}연 수익률{r}\n");
     for (y, row) in grid.iter().enumerate() {
-        let mut line = format!("{d}{} ┤{r}", padl(ylabels.get(&y).map_or("", |s| s), lw));
+        let mut line = format!("{d}{} ┤{r}", rpad(ylabels.get(&y).map_or("", |s| s), lw));
         for &(ch, c) in row {
             if color && !c.is_empty() {
                 line += &format!("{c}{ch}{RST}");
@@ -333,7 +334,7 @@ pub fn render(
             axis = format!("{axis:<start$}{lab}");
         }
     }
-    out += &format!("{d}{}  {axis}{r}\n{d}{}{r}\n", " ".repeat(lw), padl("연 변동성(위험)", lw + 2 + pw));
+    out += &format!("{d}{}  {axis}{r}\n{d}{}{r}\n", " ".repeat(lw), rpad("연 변동성(위험)", lw + 2 + pw));
     let (g, y) = (col(GREEN), col(YELLOW));
     out += &format!(
         "{g}─{r} 효율적 투자선   {y}★{r} 최대샤프   {y}▲{r} 최소위험   {y}◇{r} 동일비중   {y}◆{r} rf {rf:.1}%   {y}·{r} 자본시장선   {}●{r}/{}●{r} 종목 (수익률 +/−)\n\n",
@@ -342,25 +343,25 @@ pub fn render(
     );
 
     // 표
-    let head: String = ["수익률", "변동성", "샤프", "★ 비중", "▲ 비중"].iter().map(|h| padl(h, NUM_W)).collect();
-    out += &format!("{b}   {}{}{head}{r}\n", padr("종목", NAME_W), padr("코드", CODE_W));
+    let head: String = ["수익률", "변동성", "샤프", "★ 비중", "▲ 비중"].iter().map(|h| rpad(h, NUM_W)).collect();
+    out += &format!("{b}   {}{}{head}{r}\n", pad("종목", NAME_W), pad("코드", CODE_W));
     // 한국식: 0 이상 빨강, 음수 파랑
-    let signed = |text: String, v: f64| format!("{}{}{r}", col(if v < 0.0 { BLUE } else { RED }), padl(&text, NUM_W));
+    let signed = |text: String, v: f64| format!("{}{}{r}", col(if v < 0.0 { BLUE } else { RED }), rpad(&text, NUM_W));
     let nums = |ret: f64, vol: f64| {
         let s = sharpe(ret, vol, rf);
-        signed(format!("{ret:+.1}%"), ret) + &padl(&format!("{vol:.1}%"), NUM_W) + &signed(format!("{s:.2}"), s)
+        signed(format!("{ret:+.1}%"), ret) + &rpad(&format!("{vol:.1}%"), NUM_W) + &signed(format!("{s:.2}"), s)
     };
     let weight = |p: Option<&Port>, i: usize| match p.map(|p| p.w[i] * 100.0) {
-        Some(w) if w >= 0.05 => padl(&format!("{w:.1}%"), NUM_W),
-        _ => format!("{d}{}{r}", padl("-", NUM_W)),
+        Some(w) if w >= 0.05 => rpad(&format!("{w:.1}%"), NUM_W),
+        _ => format!("{d}{}{r}", rpad("-", NUM_W)),
     };
     for (i, code) in codes.iter().enumerate() {
         let name = clip(names.get(*code).map_or("", |s| s.trim()), NAME_W - 1);
         out += &format!(
             "{}  {}{}{}{}{}\n",
             marker(i),
-            padr(&name, NAME_W),
-            padr(code, CODE_W),
+            pad(&name, NAME_W),
+            pad(code, CODE_W),
             nums(mu[i], vol[i]),
             weight(best.as_ref(), i),
             weight(Some(&min), i),
@@ -372,7 +373,7 @@ pub fn render(
         ('◇', "동일비중 조합", Some(&equal)),
     ] {
         if let Some(p) = p {
-            out += &format!("{y}{ch}{r}  {b}{}{r}{}\n", padr(name, NAME_W + CODE_W), nums(p.ret, p.vol));
+            out += &format!("{y}{ch}{r}  {b}{}{r}{}\n", pad(name, NAME_W + CODE_W), nums(p.ret, p.vol));
         }
     }
     if best.is_none() {
@@ -478,8 +479,8 @@ mod tests {
         let up = [[0.51, -0.49].repeat(30), [1.5, -0.5].repeat(30)];
         let s = render(&codes[..2], &names, &up, 3.6, 80, Some(16), true);
         let row = |code: &str| s.lines().find(|l| l.contains(code)).unwrap().to_string();
-        assert!(row("AAA").contains(&format!("{RED}{}", padl("+2.5%", NUM_W))), "{s}");
-        assert!(row("AAA").contains(&format!("{BLUE}{}", padl("-0.13", NUM_W))), "{s}");
+        assert!(row("AAA").contains(&format!("{RED}{}", rpad("+2.5%", NUM_W))), "{s}");
+        assert!(row("AAA").contains(&format!("{BLUE}{}", rpad("-0.13", NUM_W))), "{s}");
         assert_eq!((row("BBB").matches(RED).count(), row("BBB").matches(BLUE).count()), (2, 0), "{s}");
         // 짧은 기간은 연율화 주의를 붙인다
         assert!(!s.contains("1년치로 늘린"));

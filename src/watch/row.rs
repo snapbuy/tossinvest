@@ -1,6 +1,7 @@
 //! 워치리스트 한 줄의 값: API 응답(JSON) → 행, 정렬, 체결·REST 결과 합치기. 통신은 하지 않는다
 
 use serde_json::Value;
+use toss_ticker::value::num;
 use toss_ticker::{is_kr, normalize_code};
 
 use super::{Sort, Tech};
@@ -63,10 +64,6 @@ impl Row {
             0
         })
     }
-}
-
-fn num(v: &Value) -> Option<f64> {
-    v.as_str().and_then(|s| s.parse().ok()).or_else(|| v.as_f64())
 }
 
 /// 일봉(최신이 먼저)에서 얻는 값: 최근 종가·시각, 그 직전 거래일 종가, RSI·200일선 상태

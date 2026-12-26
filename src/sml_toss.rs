@@ -17,6 +17,7 @@ use toss_ticker::sml::{
     self, apply_key, collect_results, draw, pick_symbols, screen, specs, Group, Notes, Opts, Spec, TtyKeys, Window,
     FRAME_MS,
 };
+use toss_ticker::value::num;
 use toss_ticker::{api_get, fetch_all, is_kr, normalize_code, trade_declaration, TokenCache, MAX_SUBS_PER_CONN};
 
 use crate::{chart::term_size, quotes, watch};
@@ -432,7 +433,7 @@ pub fn parse_trade(topic: &str, data: &Value) -> Option<(String, f64, String)> {
         return None;
     }
     let code = normalize_code(parts.nth(1)?);
-    let price = data["price"].as_str().and_then(|s| s.parse().ok()).or_else(|| data["price"].as_f64())?;
+    let price = num(&data["price"])?;
     let ts = data["timestamp"].as_str()?.to_string();
     Some((code, price, ts))
 }

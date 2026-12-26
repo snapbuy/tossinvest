@@ -942,7 +942,7 @@ mod tests {
         let lines = book_box::book_box(&b.view(), 5);
         assert_eq!(lines.len(), 5 * 2 + 6);
         for l in &lines {
-            assert_eq!(book_box::vis_w(l), book_box::BOX_W, "{:?}", plain(l));
+            assert_eq!(toss_ticker::text::vis_w(l), book_box::BOX_W, "{:?}", plain(l));
         }
         let all = lines.iter().map(|l| plain(l)).collect::<Vec<_>>().join("\n");
         assert!(all.contains("삼성전자(005930)"), "{all}");
