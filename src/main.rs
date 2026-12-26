@@ -48,6 +48,8 @@
 //!   (기업의 설비투자 추이와 매출·영업현금·감가상각 대비 비율. 토스 자격증명 없이 됨. 자세한 옵션은 toss-ticker cpx --help)
 //! 순이익: toss-ticker np <종목...>
 //!   (기업의 순이익 추이와 매출·영업이익·이익률. 토스 자격증명 없이 됨. 자세한 옵션은 toss-ticker np --help)
+//! 매출 성장: toss-ticker rev <종목...>
+//!   (기업의 매출 추이와 성장률·연평균 성장률. 토스 자격증명 없이 됨. 자세한 옵션은 toss-ticker rev --help)
 //!
 //! 관심종목: toss-ticker watch [kr|us] [add|rm|list|clear] [종목...] [-s rate] [--once]
 //!   (자세한 옵션은 toss-ticker watch --help)
@@ -68,6 +70,7 @@ mod marketcap;
 mod netprofit;
 mod prob_toss;
 mod rank;
+mod revenue;
 mod rsi;
 mod sd_toss;
 mod sml_toss;
@@ -516,6 +519,17 @@ async fn main() -> Result<()> {
         };
     }
 
+    if args.first().is_some_and(|a| revenue::is_cmd(a)) {
+        let Some(symbols) = cashflow::parse_symbols(&args[1..], revenue::USAGE)? else {
+            println!("{}", revenue::USAGE);
+            return Ok(());
+        };
+        return tokio::select! {
+            r = revenue::run(symbols) => r,
+            _ = tokio::signal::ctrl_c() => { println!("\n종료합니다."); Ok(()) }
+        };
+    }
+
     if args.first().is_some_and(|a| cashflow::is_cmd(a)) {
         let Some(opts) = cashflow::parse_args(&args)? else {
             println!("{}", cashflow::USAGE);
@@ -595,7 +609,7 @@ async fn main() -> Result<()> {
     let mut codes: Vec<String> = Vec::new();
     for c in args.iter().flat_map(|a| watch::split_codes(a)) {
         if !watch::valid_code(&c) || c.starts_with('-') {
-            bail!("알 수 없는 종목코드·옵션: {c}\n\n사용법: toss-ticker [종목...]  (chart, histo, prob, rsi, ma, bol, per, eps, cash, cpx, np, sml, alpha, cov, corl, frontier, lasso, watch, --rank 는 각 --help 참고)");
+            bail!("알 수 없는 종목코드·옵션: {c}\n\n사용법: toss-ticker [종목...]  (chart, histo, prob, rsi, ma, bol, per, eps, cash, cpx, np, rev, sml, alpha, cov, corl, frontier, lasso, watch, --rank 는 각 --help 참고)");
         }
         if !codes.contains(&c) {
             codes.push(c);
