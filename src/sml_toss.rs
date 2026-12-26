@@ -260,7 +260,7 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
     let quote_http = if board.is_some() { Some(quotes::client()?) } else { None };
     let mut fx_at = Instant::now();
     if let (Some(h), Some((_, b))) = (&quote_http, board.as_mut()) {
-        b.refresh(h).await;
+        quotes::refresh(b, h).await;
         if b.fx.is_some() {
             b.set_fx(fetch_fx(&http, &mut auth).await);
         }
@@ -374,7 +374,7 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
                 match e {
                     Some(KwEv::Real(r)) => {
                         if let Some((_, b)) = board.as_mut() {
-                            dirty |= b.apply_kiwoom(&r.kind, &r.item, &r.values);
+                            dirty |= quotes::apply_kiwoom(b, &r.kind, &r.item, &r.values);
                         }
                     }
                     Some(KwEv::Status { text, off }) => {
@@ -391,7 +391,7 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
             }
             _ = quote_tick.tick(), if quote_http.is_some() => {
                 if let (Some(h), Some((_, b))) = (&quote_http, board.as_mut()) {
-                    dirty |= b.refresh(h).await;
+                    dirty |= quotes::refresh(b, h).await;
                     if b.fx.is_some() && fx_at.elapsed() >= Duration::from_secs(quotes::FX_POLL_SECS) {
                         // 재동기화가 토큰 캐시를 빌려 갔으면 다음 차례에
                         if let Some(auth) = rest.state() {

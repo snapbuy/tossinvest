@@ -16,6 +16,7 @@ use std::{collections::HashMap, io::Write};
 use anyhow::{anyhow, bail, Result};
 
 use crate::candles::Candle;
+use crate::text::fit_screen;
 use crate::{is_kr, quotes, watchlist as watch};
 
 pub mod calc;
@@ -292,7 +293,8 @@ pub fn screen(
         let reserve = 9 + s.points.len() + s.skipped.len();
         let mut h = o.height.unwrap_or_else(|| avail.saturating_sub(reserve).clamp(8, 30));
         let w = tw.min(140);
-        let bx = board.filter(|(m, _)| (*m == watch::Market::Kr) == is_kr(&g.mcode)).map(|(_, b)| b.render(color));
+        let bx =
+            board.filter(|(m, _)| (*m == watch::Market::Kr) == is_kr(&g.mcode)).map(|(_, b)| quotes::render(b, color));
         let (mut graph, mut table) = render_parts(&s, w, h, color, sel);
         if let Some(bx) = bx {
             let pair = 1 + s.points.len() + s.skipped.len();
@@ -330,7 +332,7 @@ pub fn specs(o: &Opts, symbols: &[String]) -> Vec<Spec> {
 /// 한 프레임을 덮어써 그린다. 터미널보다 넓거나 긴 줄은 잘라 스크롤·자동 줄바꿈이 없게 한다.
 /// 동기화 출력(?2026)을 지원하는 터미널은 한 프레임을 다 받은 뒤 한 번에 그림 (모르면 무시)
 pub fn draw(scr: &str, size: (usize, usize)) {
-    let body = quotes::fit_screen(scr, size.0, size.1);
+    let body = fit_screen(scr, size.0, size.1);
     let mut out = std::io::stdout().lock();
     let _ = write!(out, "\x1b[?2026h\x1b[H{body}\x1b[J\x1b[?2026l");
     let _ = out.flush();

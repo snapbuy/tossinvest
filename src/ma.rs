@@ -6,6 +6,7 @@
 use anyhow::{anyhow, bail, Result};
 
 use crate::book_box::fmt_num;
+use crate::strategy::sma_at;
 use crate::text::{pad, rpad, short};
 
 pub const MAX_PERIOD: usize = 500;
@@ -97,15 +98,6 @@ pub fn parse_args(args: &[String], cmd: &Cmd) -> Result<Option<Opts>> {
     Ok(Some(Opts { periods, symbols }))
 }
 
-/// 종가(오래된 것이 먼저)의 마지막 값을 현재가로 바꿔 본 N일 단순 이동평균. 종가가 N개 미만이면 None
-pub fn sma(closes: &[f64], price: f64, n: usize) -> Option<f64> {
-    if n == 0 || closes.len() < n {
-        return None;
-    }
-    let hist = &closes[closes.len() - n..closes.len() - 1];
-    Some((hist.iter().sum::<f64>() + price) / n as f64)
-}
-
 pub struct Line {
     pub code: String,
     pub name: String,
@@ -122,7 +114,7 @@ impl Line {
     pub fn fill(&mut self, closes: &[f64], periods: &[usize]) {
         self.price = self.price.or(closes.last().copied());
         if let Some(p) = self.price {
-            self.mas = periods.iter().map(|&n| sma(closes, p, n)).collect();
+            self.mas = periods.iter().map(|&n| sma_at(closes, p, n)).collect();
         }
         if let Some((n, _)) = periods.iter().zip(&self.mas).find(|(_, m)| m.is_none()) {
             self.err = Some(format!("일봉 {}개로는 {n}일선 계산 불가", closes.len()));
@@ -202,16 +194,6 @@ mod tests {
         assert!(parse_args(&a(&["ma", "501", "AAPL"])).is_err());
         assert!(parse_args(&a(&["ma", "30", "AAPL", "60"])).is_err());
         assert!(parse_args(&a(&["ma", "30", "-x"])).is_err());
-    }
-
-    #[test]
-    fn sma_replaces_last_close_with_price() {
-        let closes = [1.0, 2.0, 3.0, 4.0, 5.0];
-        assert_eq!(sma(&closes, 5.0, 5), Some(3.0));
-        assert_eq!(sma(&closes, 5.0, 2), Some(4.5));
-        assert_eq!(sma(&closes, 7.0, 3), Some((3.0 + 4.0 + 7.0) / 3.0));
-        assert_eq!(sma(&closes, 5.0, 6), None);
-        assert_eq!(sma(&closes, 5.0, 0), None);
     }
 
     #[test]

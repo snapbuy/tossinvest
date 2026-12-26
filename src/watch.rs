@@ -34,7 +34,7 @@ pub use tech::{Tech, LONG_RSI_PERIOD, MA_PERIOD, RSI_PERIOD, SHORT_MAS};
 
 use crate::chart::term_size;
 use crate::fundamentals;
-use crate::quotes::fit_screen;
+use toss_ticker::text::fit_screen;
 use toss_ticker::{api_get, api_get_token, fetch_all};
 
 const MAX_PRICE_SYMBOLS: usize = 200; // GET /api/v1/prices 다건 조회 한도

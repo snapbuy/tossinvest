@@ -83,6 +83,11 @@ pub fn fee_pct(fee: Option<&str>, kr: bool) -> Result<f64> {
     Ok(r)
 }
 
+/// 익절 수익률(%) = (1+비용)(1+kσ) - 1
+pub fn tp_rate(std: f64, k: f64, fee: f64) -> f64 {
+    (prob::multiple(k * std, fee) - 1.0) * 100.0
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SigmaTp {
     pub k: f64,
@@ -99,7 +104,7 @@ pub struct SigmaTp {
 impl SigmaTp {
     /// 기준가 대비 감시가 수익률(%) = (1+비용)(1+kσ) - 1
     pub fn rate(&self) -> f64 {
-        (prob::multiple(self.k * self.std, self.fee) - 1.0) * 100.0
+        tp_rate(self.std, self.k, self.fee)
     }
 
     /// 확인 화면용 한 줄: "+1.85% (250일 σ 1.62% + 비용 0.23%)"

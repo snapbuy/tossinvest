@@ -6,8 +6,7 @@ use anyhow::{anyhow, bail, Result};
 
 use crate::book_box::fmt_num;
 use crate::candles::Candle;
-use crate::prob;
-use crate::sigma::{daily_sigma, DailySigma, MIN_RETURNS, SIGMA_DAYS, SIGMA_DAYS_RANGE};
+use crate::sigma::{daily_sigma, tp_rate, DailySigma, MIN_RETURNS, SIGMA_DAYS, SIGMA_DAYS_RANGE};
 use crate::text::{pad, rpad, short};
 
 #[derive(Debug, PartialEq)]
@@ -123,11 +122,6 @@ pub fn parse_args(args: &[String], cmd: &Cmd) -> Result<Option<Opts>> {
         bail!("σ 산출기간은 {}~{}거래일로 지정하세요: {days}", SIGMA_DAYS_RANGE.start(), SIGMA_DAYS_RANGE.end());
     }
     Ok(Some(Opts { days, k, fee, symbols }))
-}
-
-/// 익절 수익률(%) = (1+비용)(1+kσ) - 1
-pub fn tp_rate(std: f64, k: f64, fee: f64) -> f64 {
-    (prob::multiple(k * std, fee) - 1.0) * 100.0
 }
 
 pub struct Line {

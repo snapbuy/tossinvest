@@ -9,10 +9,11 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use crate::{chart::term_size, quotes::fit_screen};
+use crate::chart::term_size;
 use anyhow::{anyhow, Result};
 use serde_json::Value;
 use tokio::time::interval;
+use toss_ticker::text::fit_screen;
 use toss_ticker::value::num;
 use toss_ticker::{
     candles::{fetch_daily_many, Candle},
