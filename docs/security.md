@@ -7,7 +7,6 @@ CI의 `Security` 워크플로가 PR과 main 푸시, 매주 월요일 09:00에 �
 | 검사 | 도구와 설정 | 실패하면 |
 |---|---|---|
 | Cargo 취약점·회수된 버전·라이선스·출처 | cargo-deny, `deny.toml` | `cargo update -p <패키지>`로 올립니다. 새 라이선스는 확인한 뒤 `allow`에 추가합니다 |
-| npm 취약점·라이선스·출처 | `npm audit`, `scripts/check-npm-lock.mjs` | 위와 같습니다 |
 | Git에 들어간 자격증명·토큰·캐시 파일 | `scripts/check-secret-files.sh` | 아래 "키를 푸시했다면"을 따릅니다 |
 | 커밋 내용의 키·토큰 (지난 커밋 포함) | gitleaks, `.gitleaks.toml` | 오탐이면 그 줄에 `gitleaks:allow` 주석을 답니다 |
 

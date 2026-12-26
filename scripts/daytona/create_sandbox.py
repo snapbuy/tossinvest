@@ -1,5 +1,5 @@
 # Daytona 샌드박스를 만들고 Hello World 실행
-# 실행: uv run --with 'daytona[v0-sdk]' py/daytona_create_sandbox.py
+# 실행: uv run --with 'daytona[v0-sdk]' scripts/daytona/create_sandbox.py
 #   (SDK 2.x는 daytona.v0.* 사용에 v0-sdk extra가 필요)
 
 # Import the Daytona SDK

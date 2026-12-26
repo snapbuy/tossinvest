@@ -190,7 +190,7 @@ cargo test                     # 단위 테스트 + 로컬 모의 서버 통합 
 - 버전 올리기, 변경 기록, 태그 배포: [릴리스](docs/release.md)
 - 의존성·비밀정보 점검과 커밋 전 훅: [보안 점검](docs/security.md)
 - 모듈별 호출 흐름: [함수 호출 관계](functions-relation.MD)
-- 루트의 `package.json`은 Rust 프로그램과 무관한 로컬 개발 도구(Claude Code CLI)용입니다. 필요하면 `npm ci`로 설치합니다.
+- 크레이트를 나눌 경계와 순서: [구조](docs/architecture.md)
 
 ## 커피 한 잔 후원하기 ☕
 

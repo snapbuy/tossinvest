@@ -1,10 +1,12 @@
-"""토큰 스크립트가 비밀값을 화면에 내보내지 않고, 토큰 파일을 소유자만 읽게 만드는지 확인한다.
+"""토큰 스크립트가 비밀값을 화면에 내보내지 않고, 토큰 파일을 소유자만 읽게 만들며, 발급할 때 잠금을 잡는지 확인한다.
 
 실행: python3 -m unittest discover -s py -p 'test_*.py'   (네트워크·추가 패키지 없음)
 """
 
 import contextlib
+import fcntl
 import io
+import json
 import os
 import stat
 import tempfile
@@ -14,7 +16,6 @@ import urllib.error
 from pathlib import Path
 from unittest import mock
 
-import refresh_token
 import token_manager
 
 ENV = {"TOSS_CLIENT_ID": "test-client-id", "TOSS_CLIENT_SECRET": "test-client-secret"}
@@ -37,9 +38,6 @@ class SecretsTest(unittest.TestCase):
                 META_FILE=self.dir / "token_meta.json",
                 LOCK_FILE=self.dir / "token.lock",
             ),
-            mock.patch.multiple(
-                refresh_token, TOKEN_FILE=self.dir / "access_token", META_FILE=self.dir / "token_meta.json"
-            ),
         ):
             p.start()
             self.addCleanup(p.stop)
@@ -56,36 +54,55 @@ class SecretsTest(unittest.TestCase):
         return out.getvalue()
 
     def test_error_body_is_redacted(self):
-        for func in (token_manager.issue_token, refresh_token.request_new_token):
-            err = urllib.error.HTTPError("https://example.invalid", 401, "no", {}, io.BytesIO(ECHO))
-            text = self.issue(func, side_effect=err)
-            self.assertIn("401", text)
-            for secret in ENV.values():
-                self.assertNotIn(secret, text)
+        err = urllib.error.HTTPError("https://example.invalid", 401, "no", {}, io.BytesIO(ECHO))
+        text = self.issue(token_manager.issue_token, side_effect=err)
+        self.assertIn("401", text)
+        for secret in ENV.values():
+            self.assertNotIn(secret, text)
 
     def test_unexpected_payload_is_not_dumped(self):
-        text = self.issue(
-            refresh_token.request_new_token,
-            return_value=io.BytesIO(b'{"accessToken": "issued-token", "expires_in": 60}'),
-        )
+        reply = io.BytesIO(b'{"accessToken": "issued-token", "expires_in": 60}')
+        text = self.issue(token_manager.issue_token, return_value=reply)
         self.assertIn("accessToken", text)
         self.assertNotIn("issued-token", text)
 
     def test_token_files_are_private_from_the_start(self):
-        for func in (token_manager.issue_token, refresh_token.request_new_token):
-            modes = []
-            replace = os.replace
+        modes = []
+        replace = os.replace
 
-            def spy(src, dst):
-                modes.append(stat.S_IMODE(os.stat(src).st_mode))
-                replace(src, dst)
+        def spy(src, dst):
+            modes.append(stat.S_IMODE(os.stat(src).st_mode))
+            replace(src, dst)
 
-            reply = io.BytesIO(b'{"access_token": "issued-token", "expires_in": 60}')
-            with mock.patch("os.replace", spy), mock.patch.object(Path, "chmod"):
-                text = self.issue(func, return_value=reply)
-            self.assertNotIn("issued-token", text)
-            self.assertEqual(modes, [0o600, 0o600])
-            self.assertEqual((self.dir / "access_token").read_text().strip(), "issued-token")
+        with mock.patch("os.replace", spy), mock.patch.object(Path, "chmod"):
+            text = self.issue(token_manager.issue_token, return_value=self.reply())
+        self.assertNotIn("issued-token", text)
+        self.assertEqual(modes, [0o600, 0o600])
+        self.assertEqual((self.dir / "access_token").read_text().strip(), "issued-token")
+
+    def test_valid_token_is_reused_unless_forced(self):
+        with mock.patch("urllib.request.urlopen", return_value=self.reply(3600)) as urlopen:
+            for _ in range(2):
+                self.assertEqual(token_manager.get_access_token(), "issued-token")
+            self.assertEqual(urlopen.call_count, 1)
+            urlopen.return_value = self.reply(3600)
+            token_manager.get_access_token(force=True)
+            self.assertEqual(urlopen.call_count, 2)
+
+    def test_issue_holds_the_shared_lock(self):
+        """다른 프로그램과 동시에 발급해 서로의 토큰을 끊지 않게, --force도 잠금을 잡는다"""
+
+        def urlopen(*_, **__):
+            with token_manager.LOCK_FILE.open("a") as other, self.assertRaises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return self.reply(3600)
+
+        with mock.patch("urllib.request.urlopen", side_effect=urlopen):
+            token_manager.get_access_token(force=True)
+
+    @staticmethod
+    def reply(expires_in=60):
+        return io.BytesIO(json.dumps({"access_token": "issued-token", "expires_in": expires_in}).encode())
 
 
 if __name__ == "__main__":
