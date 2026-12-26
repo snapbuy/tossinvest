@@ -13,7 +13,7 @@ use toss_ticker::sml::{DEFAULT_RF_KR, DEFAULT_RF_US};
 use toss_ticker::watchlist::Market;
 use toss_ticker::{book_box, is_kr, normalize_code, TokenCache};
 
-use crate::{frontier, marketcap, watch};
+use crate::{cluster, frontier, marketcap, watch};
 
 const DEFAULT_DAYS: usize = 250;
 const MIN_DAYS: usize = 10;
@@ -32,6 +32,8 @@ pub const USAGE: &str = "\
   전일 대비 종가 수익률로 종목들 간의 공분산(cov)·상관계수(corl)를 계산합니다.
     cov   단위는 %² (수익률을 %로 계산. 소수 수익률 기준 값은 ÷10,000). 대각선은 그 종목의 분산(σ²)
     corl  -1~+1. +1에 가까울수록 같이 움직이고, 0이면 무관, -면 반대로 움직입니다
+          3종목 이상이면 같이 움직이는 종목끼리 묶어, 표를 묶음 순서로 놓고 아래에 묶음 목록을 적습니다
+          (묶음 사이 상관계수 평균이 0.5 이상이면 합치는 계층적 군집화. 지난 기간의 관계일 뿐 업종 분류가 아닙니다)
     기간  최근 N거래일 (10~1000, 기본 250). corl 20 005930 000660 = 최근 20거래일 (20일, -n 20도 같음)
           여러 개 적으면 기간마다 표를 하나씩 보여 줍니다 (corl 10 20 60 …)
     종목  국내 6자리 코드(005930) 또는 해외 티커(NVDA) 2개 이상. 쉼표나 공백으로 구분
@@ -314,9 +316,18 @@ fn report(
         }
         Kind::Corl => {
             let text = |v: &Option<f64>| v.map(|v| (format!("{v:.3}"), v));
-            let m = correlation(&covariance(&rets.series));
-            let m: Vec<Vec<_>> = m.iter().map(|r| r.iter().map(text).collect()).collect();
-            head("일간 수익률 상관계수", "") + &matrix(&codes, names, &m, width, color)
+            let corr = correlation(&covariance(&rets.series));
+            // 같이 움직이는 종목이 표에서 붙어 있게 묶음 순서로 늘어놓는다. 2종목이면 묶을 것이 없다
+            let groups = if codes.len() > 2 { cluster::groups(&corr) } else { vec![vec![0, 1]] };
+            let order = groups.concat();
+            let sorted: Vec<&str> = order.iter().map(|&i| codes[i]).collect();
+            let m: Vec<Vec<_>> = order.iter().map(|&i| order.iter().map(|&j| text(&corr[i][j])).collect()).collect();
+            let table = head("일간 수익률 상관계수", "") + &matrix(&sorted, names, &m, width, color);
+            if codes.len() > 2 {
+                table + &cluster::render(&groups, &corr, &codes, names, width, color)
+            } else {
+                table
+            }
         }
         Kind::Frontier(p) => {
             let default = if codes.iter().any(|c| is_kr(c)) { DEFAULT_RF_KR } else { DEFAULT_RF_US };
@@ -511,6 +522,27 @@ mod tests {
         assert!(!t.contains('\x1b'));
         assert!(report(Kind::Cov, 12, &stocks, &names, &[], 200, true).unwrap().contains("\x1b[34m"));
         assert!(report(Kind::Cov, 12, &stocks[..1], &names, &skipped, 200, false).is_err());
+    }
+
+    #[test]
+    fn corl_puts_groups_together() {
+        let up: Vec<f64> = R.iter().map(|r| r * 1.5).collect();
+        let other = [0.3, 0.2, -1.0, 0.4, 0.1, 1.0, -0.6, 0.8, -0.2, 0.5, -0.9, 0.3];
+        let stocks: Vec<Stock> =
+            [("AAA", &R[..]), ("ZZZ", &other), ("BBB", &up)].map(|(c, r)| (c.to_string(), path(r))).to_vec();
+        let t = report(Kind::Corl, 12, &stocks, &HashMap::new(), &[], 200, false).unwrap();
+        let row = |c: &str| t.lines().position(|l| l.trim_start().starts_with(c)).unwrap();
+        assert!(row("AAA") < row("BBB") && row("BBB") < row("ZZZ"), "{t}");
+        assert!(t.contains("1. (1.00) AAA, BBB") && t.contains("묶이지 않음: ZZZ"), "{t}");
+        // 열도 같은 순서라 대각선은 늘 1
+        assert!(t.lines().nth(row("BBB")).unwrap().split_whitespace().nth(2) == Some("1.000"), "{t}");
+        // 공분산 표는 입력 순서 그대로, 2종목이면 묶음 목록이 없다
+        let cov = report(Kind::Cov, 12, &stocks, &HashMap::new(), &[], 200, false).unwrap();
+        assert!(
+            cov.find("\n                 ZZZ") < cov.find("\n                 BBB") && !cov.contains("묶음"),
+            "{cov}"
+        );
+        assert!(!report(Kind::Corl, 12, &stocks[..2], &HashMap::new(), &[], 200, false).unwrap().contains("묶음"));
     }
 
     #[test]

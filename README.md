@@ -78,7 +78,7 @@ macOS 기준이며 Rust 1.89 이상이 필요합니다(윈도우도 가능합니
 | `toss-ticker rev 005930`, `inc 005930`, `bal 005930` | 매출 성장, 손익계산서 추이, 대차대조표 요약 (토스 키 불필요) |
 | `toss-ticker fds 005930` | 위 재무 명령들의 핵심을 한 화면에 요약 (토스 키 불필요) |
 | `toss-ticker sml 005930 AAPL`, `alpha kr` | 증권시장선, 젠센 알파 |
-| `toss-ticker cov 005930 000660`, `corl --kr --top 20` | 공분산, 상관계수 |
+| `toss-ticker cov 005930 000660`, `corl --kr --top 20` | 공분산, 상관계수 (`corl`은 같이 움직이는 종목끼리 묶어 보여 줌) |
 | `toss-ticker frontier --us --top 20` | 효율적 투자선과 비중 |
 | `toss-ticker lasso 005930` | 등락을 설명하는 종목 고르기 ([사용법](#lasso-종목의-등락을-설명하는-종목-고르기)) |
 

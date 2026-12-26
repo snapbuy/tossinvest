@@ -69,6 +69,7 @@ mod bol_toss;
 mod capex;
 mod cashflow;
 mod chart;
+mod cluster;
 mod covcorl;
 mod frontier;
 mod fundamentals;
