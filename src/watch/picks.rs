@@ -1,34 +1,66 @@
-//! `watch pick`: 증권사 추천 종목을 받아 관심종목을 자동으로 고친다. 토스 자격증명은 필요 없다
+//! `watch pick`: 증권사 추천 종목을 받아 관심종목을 자동으로 고친다. 실시간 갱신 말고는 토스 자격증명이 필요 없다
 
 use std::io::IsTerminal;
 
 use anyhow::{bail, Context, Result};
+use tossinvest_brokers::auth::TokenCache;
 use tossinvest_brokers::public::analyst;
 use tossinvest_core::http;
-use tossinvest_core::picks::{merge, state_path, State};
+use tossinvest_core::picks::{merge, state_path, Pick, State};
 use tossinvest_tui::picks::render;
 
-use super::{load_market, save, Market, MAX_TOTAL};
+use super::{load_market, pick_live, save, Market, MAX_TOTAL};
 
-/// 목록마다 추천 종목을 반영. 한 목록이 실패해도 나머지는 한다
-pub async fn run(markets: &[Market], top: usize, dry_run: bool) -> Result<()> {
+/// 목록 하나의 반영 결과: 추천 표와 그 앞뒤 안내
+#[derive(Debug, Default)]
+pub struct Section {
+    pub title: String,
+    pub picks: Vec<Pick>,
+    pub added: Vec<String>,
+    pub skipped: Vec<String>,
+    pub notes: String,
+    /// 바뀐 목록의 종목 수
+    pub count: usize,
+}
+
+impl Section {
+    pub fn text(&self, color: bool) -> String {
+        format!("{}\n{}{}", self.title, render(&self.picks, &self.added, &self.skipped, color), self.notes)
+    }
+}
+
+/// 목록마다 추천 종목을 반영하고 표를 보여 준다. 한 목록이 실패해도 나머지는 한다.
+/// `auth`가 있으면 표를 띄워 둔 채 현재가를 실시간으로 갱신하고, 없으면 한 번 출력하고 끝낸다
+pub async fn run(markets: &[Market], top: usize, dry_run: bool, auth: Option<TokenCache>) -> Result<()> {
     let client = http::client(http::READ_TIMEOUT)?;
-    let mut failed = 0;
-    let mut planned = None; // 앞 목록의 바뀐 종목 수 (미리 보기는 저장하지 않으므로 넘겨 줘야 한다)
+    let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    let mut errors = Vec::new();
+    let mut sections: Vec<Section> = Vec::new();
+    if auth.is_some() {
+        eprintln!("증권사 추천 종목을 조회하는 중...");
+    }
     for (i, &m) in markets.iter().enumerate() {
-        if i > 0 {
-            println!();
-        }
+        // 미리 보기는 저장하지 않으므로 앞 목록의 바뀐 종목 수를 넘겨 줘야 한다
+        let planned = sections.last().map(|s| s.count);
         match update(&client, m, top, dry_run, planned).await {
-            Ok(n) => planned = Some(n),
+            Ok(s) => {
+                if auth.is_none() {
+                    print!("{}{}", if i > 0 { "\n" } else { "" }, s.text(color));
+                }
+                sections.push(s);
+            }
             Err(e) => {
-                eprintln!("{} 추천 종목 반영 실패, 관심종목은 그대로입니다: {e:#}", label(m));
-                failed += 1;
+                let msg = format!("{} 추천 종목 반영 실패, 관심종목은 그대로입니다: {e:#}", label(m));
+                eprintln!("{msg}");
+                errors.push(msg);
             }
         }
     }
-    if failed > 0 {
-        bail!("목록 {}개 중 {failed}개를 반영하지 못했습니다", markets.len());
+    if let Some(auth) = auth.filter(|_| !sections.is_empty()) {
+        return pick_live::run(sections, errors, auth).await;
+    }
+    if !errors.is_empty() {
+        bail!("목록 {}개 중 {}개를 반영하지 못했습니다", markets.len(), errors.len());
     }
     Ok(())
 }
@@ -40,8 +72,14 @@ fn label(m: Market) -> &'static str {
     }
 }
 
-/// 바뀐 목록의 종목 수를 돌려준다. `other`: 다른 목록의 종목 수 (None이면 저장된 목록에서 읽음)
-async fn update(client: &reqwest::Client, m: Market, top: usize, dry_run: bool, other: Option<usize>) -> Result<usize> {
+/// 추천을 받아 관심종목에 반영한다. `other`: 다른 목록의 종목 수 (None이면 저장된 목록에서 읽음)
+async fn update(
+    client: &reqwest::Client,
+    m: Market,
+    top: usize,
+    dry_run: bool,
+    other: Option<usize>,
+) -> Result<Section> {
     let got = analyst::fetch(client, m, top).await?;
     if got.picks.is_empty() {
         // 응답 모양이 바뀌어도 이렇게 보이므로, 넣어 둔 종목을 모두 빼지 않는다
@@ -63,27 +101,27 @@ async fn update(client: &reqwest::Client, m: Market, top: usize, dry_run: bool, 
             format!("시가총액 상위 {} 중 월가 평균 의견 {:.1}점 이상", analyst::US_UNIVERSE, analyst::US_MIN_SCORE)
         }
     };
-    println!("{} 증권사 추천 ({rule}, 목표가 여력 {:.0}% 이상)", label(m), analyst::MIN_UPSIDE * 100.0);
-    print!("{}", render(&got.picks, &c.added, &c.state.skip, std::io::stdout().is_terminal()));
+    let title = format!("{} 증권사 추천 ({rule}, 목표가 여력 {:.0}% 이상)", label(m), analyst::MIN_UPSIDE * 100.0);
+    let mut notes = String::new();
     if !got.unknown.is_empty() {
-        println!("의견을 조회하지 못한 종목: {}", got.unknown.join(", "));
+        notes += &format!("의견을 조회하지 못한 종목: {}\n", got.unknown.join(", "));
     }
     let join = |v: &[String]| if v.is_empty() { "없음".to_string() } else { v.join(", ") };
-    println!("추가: {}", join(&c.added));
-    println!("삭제(추천에서 빠짐): {}", join(&c.removed));
+    notes += &format!("추가: {}\n삭제(추천에서 빠짐): {}\n", join(&c.added), join(&c.removed));
     let full: Vec<String> =
         codes.iter().filter(|c1| !c.list.contains(c1) && !c.state.skip.contains(c1)).cloned().collect();
     if !full.is_empty() {
-        println!("합계 한도 {MAX_TOTAL}개가 차서 넣지 않음: {}", full.join(", "));
+        notes += &format!("합계 한도 {MAX_TOTAL}개가 차서 넣지 않음: {}\n", full.join(", "));
     }
     let total = c.list.len() + other;
+    let count = c.list.len();
     if dry_run {
-        println!(
-            "미리 보기라 저장하지 않았습니다 (관심종목 {}개 → {}개, 국내·미국 합계 {total}개)",
+        notes += &format!(
+            "미리 보기라 저장하지 않았습니다 (관심종목 {}개 → {}개, 국내·미국 합계 {total}개)\n",
             list.len(),
             c.list.len()
         );
-        return Ok(c.list.len());
+        return Ok(Section { title, picks: got.picks, added: c.added, skipped: c.state.skip, notes, count });
     }
     // 목록을 먼저 저장한다. 도중에 멈춰도 새 종목이 직접 넣은 것으로 남을 뿐, 사용자가 뺀 것으로 오해하지 않는다
     if c.list != list {
@@ -95,8 +133,8 @@ async fn update(client: &reqwest::Client, m: Market, top: usize, dry_run: bool, 
         }
         c.state.save(&path)?;
     }
-    println!("관심종목 {}개 (국내·미국 합계 {total}개)", c.list.len());
-    Ok(c.list.len())
+    notes += &format!("관심종목 {count}개 (국내·미국 합계 {total}개)\n");
+    Ok(Section { title, picks: got.picks, added: c.added, skipped: c.state.skip, notes, count })
 }
 
 /// add·rm으로 직접 고친 종목을 기록에 반영. `watch pick`을 쓴 적이 없으면 할 일이 없다

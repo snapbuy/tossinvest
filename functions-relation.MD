@@ -125,7 +125,7 @@ flowchart LR
 | 모듈 | 본체에 남는 것 | 하위 파일 |
 | --- | --- | --- |
 | `crates/tui/src/sml.rs` | 옵션, 조회 결과 모으기, 화면 조립 | `render` 그래프·표, `keys` 키 입력. β·알파·궤적 계산은 `crates/analytics/src/sml.rs` |
-| `src/watch.rs` | 목록 파일, 옵션, 시세 조회(`Fetcher`), 실행 루프 | `row` 응답 → 행·체결 반영, `picks` 증권사 추천 반영, `crates/tui/src/watch.rs` 표 그리기. RSI·이동평균 계산은 `crates/analytics/src/tech.rs` |
+| `src/watch.rs` | 목록 파일, 옵션, 시세 조회(`Fetcher`), 실행 루프 | `row` 응답 → 행·체결 반영, `picks` 증권사 추천 반영, `pick_live` 추천 표 실시간 갱신, `crates/tui/src/watch.rs` 표 그리기. RSI·이동평균 계산은 `crates/analytics/src/tech.rs` |
 | `src/chart.rs` | 옵션, 봉 조회, 체결 반영, 실행 루프 | `crates/tui/src/chart.rs` 캔들·선·거래량·시간 축 그리기 |
 | `crates/tui/src/quotes.rs` | 없음 (상태 `Board`는 `crates/core/src/quotes.rs`) | `render` 상자 그리기. 네이버·야후 조회와 응답 해석은 `crates/brokers/src/public/quotes.rs` |
 | `crates/tui/src/`의 `prob.rs`, `bollinger.rs` | 옵션 | `render` 표 그리기. 계산은 `crates/analytics/src/`의 `prob.rs`, `bollinger.rs` |

@@ -34,6 +34,7 @@ pub use tossinvest_core::watchlist::{
     load, load_market, market_path, split_codes, split_market, valid_code, Market, MAX_TOTAL,
 };
 
+mod pick_live;
 pub mod picks;
 mod row;
 
@@ -67,8 +68,8 @@ pub const USAGE: &str = "\
     list                     저장된 종목만 출력 (시세 조회 안 함)
     clear                    목록 비우기
     reset                    저장한 목록을 지우고 기본 시가총액 상위 30으로 되돌림
-    pick [--top N] [--dry-run]
-                             증권사 추천 종목으로 관심종목 자동 편집 (토스 키 불필요, 네이버 증권 기준).
+    pick [--top N] [--dry-run] [--once]
+                             증권사 추천 종목으로 관심종목 자동 편집 (네이버 증권 기준).
                              kr/us를 생략하면 국내·미국 목록을 모두 고침
 
   종목: 국내 6자리 코드(005930) 또는 해외 티커(AAPL). 쉼표나 공백으로 여러 개.
@@ -81,6 +82,8 @@ pub const USAGE: &str = "\
   옵션 (pick):
     --top N          목록마다 추천 상위 N종목 (기본 10, 최대 30)
     --dry-run        무엇이 바뀌는지만 보고 저장하지 않음
+    --once           한 번만 표시하고 끝냄 (파이프·예약 실행이면 자동으로 한 번만)
+    터미널에서는 현재가와 여력을 실시간 체결로 갱신합니다 (토스 키가 없으면 한 번만 표시)
 
   추천 기준: 국내는 최근 30일 리포트에서 증권사 2곳 이상이 매수 의견을 낸 종목 (많은 순),
            미국은 시가총액 상위 100종목 중 월가 평균 의견이 4점(매수) 이상인 종목 (높은 순).
@@ -160,7 +163,7 @@ pub enum Cmd {
     List,
     Clear,
     Reset,
-    Pick { top: usize, dry_run: bool },
+    Pick { top: usize, dry_run: bool, once: bool },
 }
 
 pub fn parse_args(args: &[String]) -> Result<Cmd> {
@@ -251,7 +254,7 @@ pub fn parse_args(args: &[String]) -> Result<Cmd> {
         }
         "pick" => {
             no_extra()?;
-            Cmd::Pick { top: top.unwrap_or(DEFAULT_PICKS), dry_run }
+            Cmd::Pick { top: top.unwrap_or(DEFAULT_PICKS), dry_run, once }
         }
         _ => {
             needs_codes("삭제")?;
@@ -669,8 +672,8 @@ mod tests {
         assert_eq!(args("add tsla 005930 TSLA").unwrap(), Cmd::Add(s(&["TSLA", "005930"])));
         assert_eq!(args("rm nvda").unwrap(), Cmd::Remove(s(&["NVDA"])));
         assert_eq!(args("list").unwrap(), Cmd::List);
-        assert_eq!(args("pick").unwrap(), Cmd::Pick { top: 10, dry_run: false });
-        assert_eq!(args("pick --top 5 --dry-run").unwrap(), Cmd::Pick { top: 5, dry_run: true });
+        assert_eq!(args("pick").unwrap(), Cmd::Pick { top: 10, dry_run: false, once: false });
+        assert_eq!(args("pick --top 5 --dry-run --once").unwrap(), Cmd::Pick { top: 5, dry_run: true, once: true });
         assert!(args("pick NVDA").is_err() && args("pick --top 0").is_err() && args("show --top 5").is_err());
         assert!(args("add").is_err());
         assert!(args("clear AAPL").is_err());
