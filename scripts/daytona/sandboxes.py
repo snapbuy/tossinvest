@@ -1,6 +1,6 @@
 # Daytona 샌드박스 조회 / 삭제
 #
-# 실행: uv run --with 'daytona[v0-sdk]' py/daytona_sandboxes.py <명령>
+# 실행: uv run --with 'daytona[v0-sdk]' scripts/daytona/sandboxes.py <명령>
 #   list                     샌드박스 목록 (기본)
 #   delete <id|name> ...     지정한 샌드박스 삭제
 #   delete --all             전체 삭제

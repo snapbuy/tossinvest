@@ -1,3 +1,8 @@
+"""토스 웹소켓으로 체결을 받아 그대로 출력하는 확인용 스크립트.
+
+실행: uv run --with websockets py/websocket.py
+"""
+
 import asyncio
 import json
 import ssl
