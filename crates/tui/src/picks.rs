@@ -8,7 +8,8 @@ use crate::text::{pad, rpad, short};
 
 const NAME_W: usize = 24;
 
-fn price(p: &Pick, v: f64) -> String {
+/// 추천 종목의 통화에 맞춘 가격 표기 (원화는 소수 없이)
+pub fn price(p: &Pick, v: f64) -> String {
     let dec = if p.krw() { 0 } else { 2 };
     let s = format!("{v:.dec$}");
     with_commas(&s).unwrap_or(s)
@@ -62,6 +63,7 @@ mod tests {
             basis: "매수 3곳".into(),
             price,
             target,
+            sources: vec![],
         };
         let picks = [p("005930", 182300.0, 260000.0), p("NVDA", 141.83, 1225.29), p("MU", 100.0, 120.0)];
         let t = render(&picks, &["005930".into()], &["NVDA".into()], false);

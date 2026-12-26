@@ -35,6 +35,7 @@ pub use tossinvest_core::watchlist::{
 };
 
 mod pick_live;
+mod pick_notify;
 pub mod picks;
 mod row;
 
@@ -83,6 +84,7 @@ pub const USAGE: &str = "\
     --top N          목록마다 추천 상위 N종목 (기본 10, 최대 30)
     --dry-run        무엇이 바뀌는지만 보고 저장하지 않음
     --once           한 번만 표시하고 끝냄 (파이프·예약 실행이면 자동으로 한 번만)
+    --on-new 프로그램  새로 추천된 종목이 있으면 출처와 함께 그 프로그램의 표준 입력으로 넘김 (첫 줄 제목, 메일 발송 등)
     터미널에서는 현재가와 여력을 실시간 체결로 갱신합니다 (토스 키가 없으면 한 번만 표시)
 
   추천 기준: 국내는 최근 30일 리포트에서 증권사 2곳 이상이 매수 의견을 낸 종목 (많은 순),
@@ -163,7 +165,7 @@ pub enum Cmd {
     List,
     Clear,
     Reset,
-    Pick { top: usize, dry_run: bool, once: bool },
+    Pick { top: usize, dry_run: bool, once: bool, on_new: Option<String> },
 }
 
 pub fn parse_args(args: &[String]) -> Result<Cmd> {
@@ -176,7 +178,7 @@ pub fn parse_args(args: &[String]) -> Result<Cmd> {
     let mut sort = Sort::Saved;
     let mut every = DEFAULT_EVERY_SECS;
     let mut once = false;
-    let (mut top, mut dry_run) = (None, false);
+    let (mut top, mut dry_run, mut on_new) = (None, false, None);
     let mut codes: Vec<String> = Vec::new();
     let mut it = rest.iter();
     while let Some(a) = it.next() {
@@ -208,6 +210,7 @@ pub fn parse_args(args: &[String]) -> Result<Cmd> {
                 top = Some(n);
             }
             "--dry-run" if sub == "pick" => dry_run = true,
+            "--on-new" if sub == "pick" => on_new = Some(value(a)?),
             s if s.starts_with('-') && s.len() > 1 => bail!("알 수 없는 옵션: {s}\n\n{USAGE}"),
             s => codes.extend(split_codes(s)),
         }
@@ -254,7 +257,7 @@ pub fn parse_args(args: &[String]) -> Result<Cmd> {
         }
         "pick" => {
             no_extra()?;
-            Cmd::Pick { top: top.unwrap_or(DEFAULT_PICKS), dry_run, once }
+            Cmd::Pick { top: top.unwrap_or(DEFAULT_PICKS), dry_run, once: once || on_new.is_some(), on_new }
         }
         _ => {
             needs_codes("삭제")?;
@@ -672,8 +675,15 @@ mod tests {
         assert_eq!(args("add tsla 005930 TSLA").unwrap(), Cmd::Add(s(&["TSLA", "005930"])));
         assert_eq!(args("rm nvda").unwrap(), Cmd::Remove(s(&["NVDA"])));
         assert_eq!(args("list").unwrap(), Cmd::List);
-        assert_eq!(args("pick").unwrap(), Cmd::Pick { top: 10, dry_run: false, once: false });
-        assert_eq!(args("pick --top 5 --dry-run --once").unwrap(), Cmd::Pick { top: 5, dry_run: true, once: true });
+        assert_eq!(args("pick").unwrap(), Cmd::Pick { top: 10, dry_run: false, once: false, on_new: None });
+        assert_eq!(
+            args("pick --top 5 --dry-run --once").unwrap(),
+            Cmd::Pick { top: 5, dry_run: true, once: true, on_new: None }
+        );
+        assert_eq!(
+            args("pick --on-new /bin/x").unwrap(),
+            Cmd::Pick { top: 10, dry_run: false, once: true, on_new: Some("/bin/x".into()) }
+        );
         assert!(args("pick NVDA").is_err() && args("pick --top 0").is_err() && args("show --top 5").is_err());
         assert!(args("add").is_err());
         assert!(args("clear AAPL").is_err());
