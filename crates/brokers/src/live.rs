@@ -29,8 +29,9 @@ use serde_json::Value;
 use tokio::time::{interval, sleep_until, Instant, Interval, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
+use crate::auth::TokenCache;
 use crate::hub::{self, Ws};
-use crate::{ws_error_is_auth, ws_error_is_benign, TokenCache};
+use crate::ws::{ws_error_is_auth, ws_error_is_benign};
 
 /// PING 간격 (서버는 180초간 수신이 없으면 끊음, 권장 60초)
 pub const PING_EVERY: Duration = Duration::from_secs(60);
@@ -385,7 +386,7 @@ fn far_future() -> Instant {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::TokenStore;
+    use crate::auth::TokenStore;
     use tokio::{net::TcpListener, sync::mpsc};
     use tokio_tungstenite::MaybeTlsStream;
 

@@ -1,22 +1,21 @@
 //! `toss-ticker cash <종목...>`: 기업의 현금흐름표를 표·막대·요약으로 출력
 //!
-//! 토스 Open API와 네이버 증권에는 현금흐름표가 없어서 야후 파이낸스에서 받는다.
-//!   GET https://query1.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/{심볼}
-//!   type=annualX,quarterlyX,trailingX → 연간 4년, 최근 5분기, 최근 4분기 합
-//!   국내 심볼은 코스피 .KS, 코스닥 .KQ (네이버 basic의 거래소로 정하고, 자료가 없으면 다른 쪽도 시도)
+//! 토스 Open API와 네이버 증권에는 현금흐름표가 없어서 야후 파이낸스에서 받는다 (`tossinvest-brokers`의 `public::yahoo`).
 //! 종목명·시가총액·업종은 네이버 증권에서 받는다. 토스 자격증명은 필요 없다.
 //! 잉여현금흐름(FCF) = 영업현금흐름 − 설비투자 (야후 계산값)
 
-use std::{collections::BTreeMap, io::IsTerminal};
+use std::io::IsTerminal;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use futures_util::{stream, StreamExt};
 use serde_json::Value;
-use toss_ticker::http::{get_public, Provider, Retry};
+use toss_ticker::public::naver::fetch_info;
+pub use toss_ticker::public::yahoo::series_types;
+use toss_ticker::public::yahoo::{fetch_series, flow_types, parse_statement};
 use toss_ticker::text::{pad, rpad};
-use toss_ticker::{is_kr, with_commas};
+use toss_ticker::with_commas;
+pub use tossinvest_core::finance::{Flow, Info, Statement};
 
-use crate::fundamentals::{find_info_str, get_json, us_candidates};
 use crate::watch;
 
 pub const USAGE: &str = "\
@@ -86,215 +85,6 @@ pub fn parse_args(args: &[String]) -> Result<Option<Opts>> {
     let (flags, rest): (Vec<String>, Vec<String>) =
         args.iter().skip(1).cloned().partition(|a| a == "-q" || a == "--quarter");
     Ok(parse_symbols(&rest, USAGE)?.map(|symbols| Opts { symbols, quarter: !flags.is_empty() }))
-}
-
-// ───────────────────────── 자료 ─────────────────────────
-
-/// 한 기간의 현금흐름 (원 통화 그대로). 야후에 없는 칸은 None
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Flow {
-    pub operating: Option<f64>,
-    pub investing: Option<f64>,
-    pub financing: Option<f64>,
-    /// 설비투자 (나간 돈이라 음수)
-    pub capex: Option<f64>,
-    pub free: Option<f64>,
-    pub net_income: Option<f64>,
-    pub dividends: Option<f64>,
-    pub buyback: Option<f64>,
-    pub revenue: Option<f64>,
-    pub depreciation: Option<f64>,
-    pub operating_income: Option<f64>,
-}
-
-type Slot = fn(&mut Flow) -> &mut Option<f64>;
-
-const FIELDS: [(&str, Slot); 11] = [
-    ("OperatingCashFlow", |f| &mut f.operating),
-    ("InvestingCashFlow", |f| &mut f.investing),
-    ("FinancingCashFlow", |f| &mut f.financing),
-    ("CapitalExpenditure", |f| &mut f.capex),
-    ("FreeCashFlow", |f| &mut f.free),
-    ("NetIncome", |f| &mut f.net_income),
-    ("CashDividendsPaid", |f| &mut f.dividends),
-    ("RepurchaseOfCapitalStock", |f| &mut f.buyback),
-    // TotalRevenue는 이 주소에서 값이 오지 않는다
-    ("OperatingRevenue", |f| &mut f.revenue),
-    ("ReconciledDepreciation", |f| &mut f.depreciation),
-    ("OperatingIncome", |f| &mut f.operating_income),
-];
-
-impl Flow {
-    /// 현금흐름 항목이 하나라도 있는지 (순이익만 있는 기간은 현금흐름 표에 넣지 않음)
-    fn has_cash(&self) -> bool {
-        self.operating.or(self.investing).or(self.financing).or(self.free).is_some()
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Statement {
-    pub currency: String,
-    /// (기간 끝 날짜, 값) 오래된 순
-    pub annual: Vec<(String, Flow)>,
-    pub quarterly: Vec<(String, Flow)>,
-    /// 최근 4분기 합
-    pub trailing: Option<(String, Flow)>,
-}
-
-impl Statement {
-    /// 최근 4분기 합. 막 결산한 회사는 마지막 연도와 같아서 None
-    pub fn newer_trailing(&self) -> Option<&(String, Flow)> {
-        self.trailing.as_ref().filter(|(d, _)| self.annual.last().is_none_or(|(last, _)| d > last))
-    }
-}
-
-/// 야후 fundamentals-timeseries 응답 → Statement. 재무제표 자료가 없으면(ETF·없는 종목) None
-pub fn parse_statement(v: &Value) -> Option<Statement> {
-    let mut by_period: [BTreeMap<String, Flow>; 3] = Default::default();
-    let mut currency = String::new();
-    for series in v["timeseries"]["result"].as_array()? {
-        let Some(kind) = series["meta"]["type"][0].as_str() else { continue };
-        let Some((i, field)) = ["annual", "quarterly", "trailing"]
-            .iter()
-            .enumerate()
-            .find_map(|(i, p)| kind.strip_prefix(p).map(|field| (i, field)))
-        else {
-            continue;
-        };
-        let Some((_, slot)) = FIELDS.iter().find(|(name, _)| *name == field) else { continue };
-        // 값이 없는 해는 배열에 null로 들어온다
-        for p in series[kind].as_array().into_iter().flatten() {
-            let (Some(date), Some(raw)) = (p["asOfDate"].as_str(), p["reportedValue"]["raw"].as_f64()) else {
-                continue;
-            };
-            if let (true, Some(c)) = (currency.is_empty(), p["currencyCode"].as_str()) {
-                currency = c.to_string();
-            }
-            *slot(by_period[i].entry(date.to_string()).or_default()) = Some(raw);
-        }
-    }
-    let [annual, quarterly, trailing] =
-        by_period.map(|m| m.into_iter().filter(|(_, f)| f.has_cash() || f.net_income.is_some()).collect());
-    let annual: Vec<(String, Flow)> = annual;
-    let quarterly: Vec<(String, Flow)> = quarterly;
-    // 예전 기준일의 합이 섞여 오기도 해서 가장 최근 것만 쓴다
-    let trailing = Vec::pop(&mut { trailing });
-    if annual.is_empty() && quarterly.is_empty() {
-        return None;
-    }
-    Some(Statement { currency, annual, quarterly, trailing })
-}
-
-/// 네이버에서 받는 종목 정보
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Info {
-    pub name: String,
-    /// (시가총액, 통화)
-    pub cap: Option<(f64, String)>,
-    /// 은행·보험·증권
-    pub financial: bool,
-    pub kosdaq: bool,
-}
-
-/// "1,075조 1,306억", "3조 4,039억 USD" → 숫자
-pub fn parse_korean_amount(s: &str) -> Option<f64> {
-    let (mut total, mut digits) = (0.0, String::new());
-    for c in s.chars() {
-        let unit = match c {
-            '0'..='9' | '.' => {
-                digits.push(c);
-                continue;
-            }
-            '조' => 1e12,
-            '억' => 1e8,
-            '만' => 1e4,
-            _ => continue,
-        };
-        total += digits.parse::<f64>().ok()? * unit;
-        digits.clear();
-    }
-    (total > 0.0).then_some(total)
-}
-
-/// 네이버 국내 업종 코드 중 은행·증권·손해보험·생명보험·카드
-const KR_FINANCIAL: [&str; 5] = ["301", "321", "315", "330", "337"];
-
-/// 국내는 integration + basic, 해외는 basic을 둘 다 넘긴다
-pub fn parse_info(info: &Value, basic: &Value) -> Info {
-    let kr = info["totalInfos"].is_array();
-    let list = if kr { &info["totalInfos"] } else { &info["stockItemTotalInfos"] };
-    let currency = if kr { Some("KRW") } else { info["currencyType"]["code"].as_str() };
-    let cap = find_info_str(list, "marketValue").and_then(parse_korean_amount);
-    let financial = match info["industryCode"].as_str() {
-        Some(c) => KR_FINANCIAL.contains(&c),
-        None => info["industryCodeType"]["industryGroupKor"]
-            .as_str()
-            .is_some_and(|g| ["은행", "보험", "증권", "투자", "대출"].iter().any(|k| g.contains(k))),
-    };
-    Info {
-        name: info["stockName"].as_str().or(basic["stockName"].as_str()).unwrap_or_default().to_string(),
-        cap: cap.zip(currency.map(String::from)),
-        financial,
-        kosdaq: basic["stockExchangeType"]["code"].as_str() == Some("KQ"),
-    }
-}
-
-async fn fetch_info(http: &reqwest::Client, code: &str) -> Info {
-    if is_kr(code) {
-        let base = format!("https://m.stock.naver.com/api/stock/{code}");
-        let (info_url, basic_url) = (format!("{base}/integration"), format!("{base}/basic"));
-        let (info, basic) = tokio::join!(get_json(http, &info_url), get_json(http, &basic_url));
-        return parse_info(&info.unwrap_or(Value::Null), &basic.unwrap_or(Value::Null));
-    }
-    for c in us_candidates(code) {
-        if let Ok(v) = get_json(http, &format!("https://api.stock.naver.com/stock/{c}/basic")).await {
-            if v["reutersCode"].is_string() {
-                return parse_info(&v, &v);
-            }
-        }
-    }
-    Info::default()
-}
-
-/// 야후에서 차례로 시도할 심볼
-pub fn yahoo_symbols(code: &str, kosdaq: bool) -> Vec<String> {
-    if !is_kr(code) {
-        return vec![code.replace('.', "-")]; // BRK.B → BRK-B
-    }
-    let (first, second) = if kosdaq { ("KQ", "KS") } else { ("KS", "KQ") };
-    vec![format!("{code}.{first}"), format!("{code}.{second}")]
-}
-
-/// `cash`·`cpx`·`np`·`rev`가 쓰는 야후 항목 이름 (쉼표로 이음)
-fn flow_types() -> String {
-    series_types(&["annual", "quarterly", "trailing"], FIELDS.iter().map(|(name, _)| *name))
-}
-
-/// 기간 종류 × 항목 이름 → 야후 `type` 인자
-pub fn series_types<'a>(periods: &[&str], names: impl Iterator<Item = &'a str> + Clone) -> String {
-    let all: Vec<String> = periods.iter().flat_map(|p| names.clone().map(move |n| format!("{p}{n}"))).collect();
-    all.join(",")
-}
-
-async fn fetch_series<T>(
-    http: &reqwest::Client,
-    code: &str,
-    kosdaq: bool,
-    types: &str,
-    parse: impl Fn(&Value) -> Option<T>,
-) -> Result<T> {
-    // 끝 시각이 너무 먼 미래(2100년 등)면 야후가 오류 없이 빈 자료를 준다 → 내일까지
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let until = (now + 86_400).to_string();
-    for sym in yahoo_symbols(code, kosdaq) {
-        let url = format!("https://query1.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/{sym}");
-        let query = [("symbol", sym.as_str()), ("type", types), ("period1", "1262304000"), ("period2", until.as_str())];
-        let v = get_public(http, Provider::Yahoo, &url, &query, Retry::READ).await?;
-        if let Some(s) = parse(&v) {
-            return Ok(s);
-        }
-    }
-    Err(anyhow!("야후에 재무제표가 없음 (ETF이거나 없는 종목코드)"))
 }
 
 // ───────────────────────── 표시 ─────────────────────────
@@ -620,41 +410,6 @@ mod tests {
         assert!(parse_args(&a(&["cash"])).unwrap().is_none());
         assert!(parse_args(&a(&["cash", "NVDA", "--help"])).unwrap().is_none());
         assert!(parse_args(&a(&["cash", "NVDA", "-x"])).is_err());
-        assert_eq!(yahoo_symbols("196170", true), ["196170.KQ", "196170.KS"]);
-        assert_eq!(yahoo_symbols("005930", false)[0], "005930.KS");
-        assert_eq!(yahoo_symbols("BRK.B", false), ["BRK-B"]);
-    }
-
-    #[test]
-    fn parses_statement() {
-        let s = parse_statement(&samsung()).unwrap();
-        assert_eq!(s.currency, "KRW");
-        assert_eq!(s.annual.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["2024-12-31", "2025-12-31"]);
-        assert_eq!(s.annual[1].1.buyback, Some(-8.19e12));
-        assert_eq!((s.quarterly[0].1.operating, s.quarterly[0].1.free), (None, Some(90.30e12)));
-        let (d, t) = s.trailing.unwrap();
-        assert_eq!((d.as_str(), t.operating), ("2026-09-30", Some(272.74e12)));
-        // ETF·없는 종목: 항목 이름만 오고 값이 없음
-        let empty =
-            json!({"timeseries": {"result": [{"meta": {"symbol": ["SPY"], "type": ["annualOperatingCashFlow"]}}]}});
-        assert_eq!(parse_statement(&empty), None);
-    }
-
-    #[test]
-    fn parses_naver_info() {
-        assert_eq!(parse_korean_amount("1,075조 1,306억"), Some(1075.1306e12));
-        assert_eq!(parse_korean_amount("3조 4,039억 USD"), Some(3.4039e12));
-        assert_eq!(parse_korean_amount("-"), None);
-        let kr = json!({"stockName": "KB금융", "industryCode": "301",
-            "totalInfos": [{"code": "marketValue", "value": "50조 9,686억"}]});
-        let i = parse_info(&kr, &json!({"stockExchangeType": {"code": "KS"}}));
-        assert_eq!((i.name.as_str(), i.financial, i.kosdaq), ("KB금융", true, false));
-        assert_eq!(i.cap, Some((50.9686e12, "KRW".into())));
-        let us = json!({"stockName": "엔비디아", "currencyType": {"code": "USD"},
-            "industryCodeType": {"industryGroupKor": "반도체"},
-            "stockItemTotalInfos": [{"code": "marketValue", "value": "3조 4,039억 USD"}]});
-        let i = parse_info(&us, &us);
-        assert_eq!((i.financial, i.cap), (false, Some((3.4039e12, "USD".into()))));
     }
 
     #[test]

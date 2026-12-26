@@ -1,13 +1,14 @@
 # 크레이트 경계와 의존 규칙: docs/architecture.md
 [workspace]
 members = ["crates/*"]
-default-members = [".", "crates/core"] # 루트에서 옵션 없이 cargo test를 돌려도 모두 검사
+default-members = [".", "crates/brokers", "crates/core"] # 루트에서 옵션 없이 cargo test를 돌려도 모두 검사
 
 [workspace.package]
 edition = "2021"
 rust-version = "1.89" # std::fs::File::lock (토큰 공유 파일 잠금)
 
 [workspace.dependencies]
+tossinvest-brokers = { path = "crates/brokers" }
 tossinvest-core = { path = "crates/core" }
 anyhow = "1"
 flate2 = "1"
@@ -28,12 +29,12 @@ rust-version.workspace = true
 default-run = "toss-ticker"
 
 [dependencies]
+tossinvest-brokers.workspace = true
 tossinvest-core.workspace = true
 anyhow.workspace = true
 futures-util.workspace = true
-rustls.workspace = true
 reqwest.workspace = true
-serde.workspace = true
+rustls.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true

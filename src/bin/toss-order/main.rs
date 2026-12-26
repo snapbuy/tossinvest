@@ -51,7 +51,7 @@
 //!   sigma.rs     250일 표준편차(σ) 익절: σ 계산, `sd` 명령
 //!   strategy.rs  signal / strategy / backtest 명령
 //!   status.rs    status 명령: 실시간 주문 이벤트·미체결·잔고 화면, 화면에서 취소
-//!   인증·토큰은 라이브러리(src/auth.rs), REST 공통은 src/toss.rs와 crates/core/src/http.rs에 있다.
+//!   인증·토큰은 crates/brokers/src/auth.rs, REST 공통은 crates/brokers/src/toss.rs와 crates/core/src/http.rs에 있다.
 
 mod api;
 mod cli;

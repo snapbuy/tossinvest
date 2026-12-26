@@ -2,7 +2,7 @@
 //!
 //! 자료는 다른 재무 명령과 같은 야후 파이낸스에서 한 번에 받는다 (cashflow.rs·statement.rs).
 //! 대차대조표는 시점 값이라 '최근4분기' 열에는 가장 최근 분기 말 값을 넣는다.
-//! (네이버 EPS를 받는 fundamentals.rs와는 다른 파일이다)
+//! (네이버 EPS를 받는 `public::naver`와는 다른 파일이다)
 
 use anyhow::Result;
 

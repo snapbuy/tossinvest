@@ -13,7 +13,9 @@ use toss_ticker::text::{clip, pad, rpad};
 use toss_ticker::watchlist::Market;
 use toss_ticker::{book_box, is_kr, normalize_code, TokenCache};
 
-use crate::{cluster, frontier, marketcap, watch};
+use toss_ticker::public::marketcap;
+
+use crate::{cluster, frontier, watch};
 
 const DEFAULT_DAYS: usize = 250;
 const MIN_DAYS: usize = 10;

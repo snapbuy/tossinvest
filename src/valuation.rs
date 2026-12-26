@@ -1,6 +1,6 @@
 //! `toss-ticker per <종목...>` / `eps <종목...>`: 종목별 PER·EPS를 한 줄씩 출력
 //!
-//! 토스 Open API에는 재무 지표가 없어서 EPS는 네이버 증권에서 받는다 (fundamentals.rs, watch 표와 같은 출처).
+//! 토스 Open API에는 재무 지표가 없어서 EPS는 네이버 증권에서 받는다 (`tossinvest-brokers`의 `public::naver`, watch 표와 같은 출처).
 //! PER = 현재가 ÷ EPS. 현재가는 토스(GET /api/v1/prices)에서 받고, 토스 자격증명이 없거나
 //! 조회에 실패하면 네이버 현재가를 쓴다. EPS가 0 이하(적자)면 PER은 "-".
 //! 추정PER·추정EPS는 네이버 컨센서스 기준이라 국내 종목만 나온다.
@@ -9,12 +9,13 @@ use std::{collections::HashMap, io::IsTerminal};
 
 use anyhow::{bail, Result};
 use futures_util::{stream, StreamExt};
+use toss_ticker::public::naver;
 use toss_ticker::text::{pad, rpad, short};
 use toss_ticker::value::num;
 use toss_ticker::{api_get, is_kr, load_credentials, normalize_code, TokenCache};
+use tossinvest_core::finance::Snapshot;
 
 use crate::chart::fmt_price;
-use crate::fundamentals::{self, Snapshot};
 use crate::watch;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -133,8 +134,8 @@ pub fn render(lines: &[Line], kind: Kind, color: bool) -> String {
             Kind::Per => vec![
                 rpad(&opt_money(l.price), 12),
                 eps_cell(s.eps),
-                rpad(&ratio(fundamentals::per(l.price, s.eps)), 12),
-                rpad(&ratio(fundamentals::per(l.price, s.cns_eps)), 12),
+                rpad(&ratio(per(l.price, s.eps)), 12),
+                rpad(&ratio(per(l.price, s.cns_eps)), 12),
             ],
             Kind::Eps => vec![rpad(&opt_money(l.price), 12), eps_cell(s.eps), eps_cell(s.cns_eps)],
         };
@@ -183,7 +184,7 @@ pub async fn run(o: Opts) -> Result<()> {
     let http_ref = &http;
     let naver = stream::iter(o.symbols.iter().cloned())
         .map(|c| async move {
-            let r = fundamentals::fetch_snapshot(http_ref, &c).await;
+            let r = naver::fetch_snapshot(http_ref, &c).await;
             (c, r)
         })
         .buffer_unordered(CONCURRENCY)
@@ -209,6 +210,12 @@ pub async fn run(o: Opts) -> Result<()> {
     let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     print!("{}", render(&lines, o.kind, color));
     Ok(())
+}
+
+/// PER = 현재가 ÷ EPS. EPS가 0 이하(적자)면 의미가 없어 None
+pub fn per(price: Option<f64>, eps: Option<f64>) -> Option<f64> {
+    let (p, e) = (price?, eps?);
+    (e > 0.0).then_some(p / e)
 }
 
 #[cfg(test)]
@@ -283,5 +290,12 @@ mod tests {
         let t = render(&[l], Kind::Eps, false);
         assert!(t.contains("추정EPS") && t.contains("31,809") && t.contains("45,308") && !t.contains("PER"), "{t}");
         assert!(!t.contains('\x1b'));
+    }
+
+    #[test]
+    fn per_from_price_and_eps() {
+        assert!((per(Some(174800.0), Some(31809.0)).unwrap() - 5.495).abs() < 0.01);
+        assert_eq!(per(Some(100.0), Some(-3.0)), None);
+        assert_eq!(per(None, Some(3.0)), None);
     }
 }

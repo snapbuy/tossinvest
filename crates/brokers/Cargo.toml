@@ -1,0 +1,21 @@
+[package]
+name = "tossinvest-brokers"
+description = "토스증권, 키움증권, 공개 시세·재무 자료의 조회와 주문 전송"
+version = "0.0.0" # 배포 버전은 루트 Cargo.toml에만 둔다
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+tossinvest-core.workspace = true
+anyhow.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

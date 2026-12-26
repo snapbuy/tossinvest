@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::auth::TokenCache;
-use crate::http::{is_unauthorized, read_body, redact, with_retry, ApiError, Pacer, Provider, Retry};
+use tossinvest_core::http::{is_unauthorized, read_body, redact, with_retry, ApiError, Pacer, Provider, Retry};
 
 pub const API_BASE: &str = "https://openapi.tossinvest.com";
 
@@ -152,7 +152,7 @@ pub async fn fetch_names(
         if let Ok(list) = api_get(http, auth, "/api/v1/stocks", &[("symbols", &joined)]).await {
             for s in list.as_array().into_iter().flatten() {
                 if let (Some(sym), Some(name)) = (s["symbol"].as_str(), s["name"].as_str()) {
-                    m.insert(crate::normalize_code(sym), name.to_string());
+                    m.insert(tossinvest_core::symbol::normalize_code(sym), name.to_string());
                 }
             }
         }

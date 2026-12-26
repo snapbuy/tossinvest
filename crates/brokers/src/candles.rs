@@ -8,11 +8,13 @@ use std::collections::HashSet;
 use anyhow::Result;
 use serde_json::Value;
 
-use crate::file::{atomic_write, Kind};
-use crate::value::num;
 pub use tossinvest_core::candle::Candle;
+use tossinvest_core::file::{atomic_write, Kind};
+use tossinvest_core::value::num;
 
-use crate::{api_get_token_with, is_not_found, GetOpts, TokenCache};
+use crate::auth::TokenCache;
+use crate::toss::{api_get_token_with, GetOpts};
+use tossinvest_core::http::is_not_found;
 
 /// 한 번 요청에 받을 수 있는 최대 봉 수
 pub const PAGE: usize = 200;
@@ -43,7 +45,7 @@ pub async fn fetch_daily(
     symbol: &str,
     count: usize,
 ) -> Result<Vec<Candle>> {
-    crate::with_token(auth, |token| async move { fetch_daily_cached(http, &token, symbol, count).await }).await
+    crate::toss::with_token(auth, |token| async move { fetch_daily_cached(http, &token, symbol, count).await }).await
 }
 
 /// 여러 종목의 일봉 count개를 동시에(최대 `concurrency`개) 디스크 캐시를 써서 받는다. 결과는 `symbols` 순서 그대로.
@@ -55,7 +57,7 @@ pub async fn fetch_daily_many(
     count: usize,
     concurrency: usize,
 ) -> Vec<(String, Result<Vec<Candle>>)> {
-    crate::fetch_all(auth, symbols.to_vec(), concurrency, |sym, token| async move {
+    crate::toss::fetch_all(auth, symbols.to_vec(), concurrency, |sym, token| async move {
         fetch_daily_cached(http, &token, &sym, count).await
     })
     .await

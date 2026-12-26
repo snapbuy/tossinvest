@@ -6,10 +6,10 @@ use anyhow::{anyhow, Context, Result};
 use futures_util::future::join_all;
 use serde_json::Value;
 
-use super::{Board, Fx, Item, Quote, KIWOOM_SOURCE};
-use crate::date::ymd;
-use crate::http::{self, get_public, Provider, Retry};
-use crate::value::{num, parse_num};
+use tossinvest_core::date::ymd;
+use tossinvest_core::http::{self, get_public, Provider, Retry};
+use tossinvest_core::quotes::{Board, Fx, Item, Quote, KIWOOM_SOURCE};
+use tossinvest_core::value::{num, parse_num};
 
 pub const POLL_SECS: u64 = 10; // 네이버가 권하는 폴링 간격이 선물 7초
 /// 키움 업종지수 실시간 항목
@@ -177,7 +177,7 @@ pub fn parse_kiwoom_index(v: &BTreeMap<String, String>, now: i64) -> Option<Quot
     let volume = v
         .get("13")
         .and_then(|s| s.trim().trim_start_matches(['+', '-']).parse::<u64>().ok())
-        .and_then(|n| crate::symbol::with_commas(&n.to_string()))
+        .and_then(|n| tossinvest_core::symbol::with_commas(&n.to_string()))
         .map(|n| format!("{n}천주"))
         .unwrap_or_default();
     Some(Quote {

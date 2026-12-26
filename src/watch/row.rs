@@ -5,7 +5,7 @@ use toss_ticker::value::num;
 use toss_ticker::{is_kr, normalize_code};
 
 use super::{Sort, Tech};
-use crate::fundamentals;
+use crate::valuation::per;
 
 #[derive(Debug, Clone, Default)]
 pub struct Row {
@@ -39,7 +39,7 @@ impl Row {
         Some((p - b, (p - b) / b))
     }
     pub fn per(&self) -> Option<f64> {
-        fundamentals::per(self.price, self.eps)
+        per(self.price, self.eps)
     }
     pub fn rsi(&self) -> Option<f64> {
         self.tech?.rsi(self.price?)

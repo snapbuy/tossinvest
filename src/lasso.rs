@@ -19,7 +19,9 @@ use toss_ticker::watchlist::Market;
 use toss_ticker::{is_kr, normalize_code, TokenCache};
 
 use crate::covcorl::{as_days, common_returns, drop_short, Returns, Stock, FETCH_CONCURRENCY};
-use crate::{frontier, marketcap, watch};
+use toss_ticker::public::marketcap;
+
+use crate::{frontier, watch};
 
 const DEFAULT_DAYS: usize = 250;
 const MIN_DAYS: usize = 60;

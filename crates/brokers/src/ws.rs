@@ -2,7 +2,7 @@
 
 use serde_json::{json, Value};
 
-use crate::symbol::is_kr;
+use tossinvest_core::symbol::is_kr;
 
 pub const WS_URL: &str = "wss://openapi-ws.tossinvest.com/ws/v1";
 pub const MAX_SUBS_PER_CONN: usize = 100; // 연결당 구독 100건 (trade + orderbook = 종목당 2건)
