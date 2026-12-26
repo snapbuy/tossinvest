@@ -69,7 +69,7 @@ macOS 기준이며 Rust 1.89 이상이 필요합니다(윈도우도 가능합니
 | `toss-ticker 005930 AAPL` | 실시간 호가 (종목 생략 시 관심종목) |
 | `toss-ticker watch [kr\|us]` | 관심종목 실시간 표 |
 | `toss-ticker watch add 005930` | 관심종목 추가 (`rm`, `list`, `clear`) |
-| `toss-ticker watch pick` | 국내외 증권사 추천 종목으로 관심종목 자동 편집 (`--dry-run` 미리 보기, 토스 키 불필요) |
+| `toss-ticker watch pick` | 국내외 증권사 추천 종목으로 관심종목 자동 편집 (현재가 실시간, `--dry-run` 미리 보기) |
 | `toss-ticker chart 005930` | 가격 차트 (`-m` 분봉) |
 | `toss-ticker --rank KR gainers` | 시장 순위 |
 | `toss-ticker rsi 14 005930`, `ma 30 005930`, `bol 005930` | RSI, 이동평균, 볼린저 밴드 |

@@ -33,7 +33,7 @@ pub fn render(picks: &[Pick], added: &[String], skipped: &[String], color: bool)
         } else {
             ' '
         };
-        let up = rpad(&format!("{:+.0}%", p.upside() * 100.0), 7);
+        let up = rpad(&format!("{:+.1}%", p.upside() * 100.0), 7);
         let up = match color {
             true => format!("{}{up}{RST}", if p.upside() < 0.0 { BLUE } else { RED }),
             false => up,
@@ -66,7 +66,7 @@ mod tests {
         let picks = [p("005930", 182300.0, 260000.0), p("NVDA", 141.83, 1225.29), p("MU", 100.0, 120.0)];
         let t = render(&picks, &["005930".into()], &["NVDA".into()], false);
         let l: Vec<&str> = t.lines().collect();
-        assert!(l[1].starts_with("+ 005930") && l[1].contains("182,300") && l[1].ends_with("+43%"), "{t}");
+        assert!(l[1].starts_with("+ 005930") && l[1].contains("182,300") && l[1].ends_with("+42.6%"), "{t}");
         assert!(l[2].starts_with("x NVDA") && l[2].contains("1,225.29"), "{t}");
         assert!(l[3].starts_with("  MU"), "{t}");
     }
