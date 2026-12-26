@@ -11,6 +11,9 @@ use crate::symbol::normalize_code;
 /// 시가총액 상위 목록(`--top N`)의 최대 종목 수
 pub const MAX_TOP: usize = 100;
 
+/// 국내·미국 관심종목을 합친 최대 종목 수. 실시간 구독 한도(연결당 100건)에 여유를 둔 값
+pub const MAX_TOTAL: usize = 90;
+
 /// 미국 시가총액 상위 30 (2026-12-18 네이버 증권 기준, 큰 순서). API에 시가총액 순위가 없어 고정 목록으로 둠.
 /// 미국 기업만 (TSM·ASML 같은 해외 기업 ADR 제외), 한 회사는 한 종목만 (GOOG·BRK.A 제외).
 /// `toss-ticker watch us add/rm`으로 고치면 그 뒤로는 파일(watchlist-us)을 씀.
@@ -37,6 +40,13 @@ pub enum Market {
 }
 
 impl Market {
+    pub fn other(self) -> Self {
+        match self {
+            Market::Kr => Market::Us,
+            Market::Us => Market::Kr,
+        }
+    }
+
     pub fn title(self) -> &'static str {
         match self {
             Market::Kr => "관심종목",

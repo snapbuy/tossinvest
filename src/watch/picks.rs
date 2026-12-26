@@ -8,19 +8,23 @@ use tossinvest_core::http;
 use tossinvest_core::picks::{merge, state_path, State};
 use tossinvest_tui::picks::render;
 
-use super::{load_market, save, Market, MAX_WATCH};
+use super::{load_market, save, Market, MAX_TOTAL};
 
 /// 목록마다 추천 종목을 반영. 한 목록이 실패해도 나머지는 한다
 pub async fn run(markets: &[Market], top: usize, dry_run: bool) -> Result<()> {
     let client = http::client(http::READ_TIMEOUT)?;
     let mut failed = 0;
+    let mut planned = None; // 앞 목록의 바뀐 종목 수 (미리 보기는 저장하지 않으므로 넘겨 줘야 한다)
     for (i, &m) in markets.iter().enumerate() {
         if i > 0 {
             println!();
         }
-        if let Err(e) = update(&client, m, top, dry_run).await {
-            eprintln!("{} 추천 종목 반영 실패, 관심종목은 그대로입니다: {e:#}", label(m));
-            failed += 1;
+        match update(&client, m, top, dry_run, planned).await {
+            Ok(n) => planned = Some(n),
+            Err(e) => {
+                eprintln!("{} 추천 종목 반영 실패, 관심종목은 그대로입니다: {e:#}", label(m));
+                failed += 1;
+            }
         }
     }
     if failed > 0 {
@@ -36,7 +40,8 @@ fn label(m: Market) -> &'static str {
     }
 }
 
-async fn update(client: &reqwest::Client, m: Market, top: usize, dry_run: bool) -> Result<()> {
+/// 바뀐 목록의 종목 수를 돌려준다. `other`: 다른 목록의 종목 수 (None이면 저장된 목록에서 읽음)
+async fn update(client: &reqwest::Client, m: Market, top: usize, dry_run: bool, other: Option<usize>) -> Result<usize> {
     let got = analyst::fetch(client, m, top).await?;
     if got.picks.is_empty() {
         // 응답 모양이 바뀌어도 이렇게 보이므로, 넣어 둔 종목을 모두 빼지 않는다
@@ -46,7 +51,11 @@ async fn update(client: &reqwest::Client, m: Market, top: usize, dry_run: bool) 
     let path = state_path(m).context("HOME을 알 수 없어 관심종목 파일 경로를 정할 수 없습니다")?;
     let (list, state) = (load_market(m)?, State::load(&path)?);
     let codes: Vec<String> = got.picks.iter().map(|p| p.code.clone()).collect();
-    let c = merge(&list, &state, &codes, &got.unknown, MAX_WATCH);
+    let other = match other {
+        Some(n) => n,
+        None => load_market(m.other())?.len(),
+    };
+    let c = merge(&list, &state, &codes, &got.unknown, MAX_TOTAL.saturating_sub(other));
 
     let rule = match m {
         Market::Kr => format!("최근 {}일 매수 의견 {}곳 이상", analyst::KR_DAYS, analyst::KR_MIN_BROKERS),
@@ -62,9 +71,19 @@ async fn update(client: &reqwest::Client, m: Market, top: usize, dry_run: bool) 
     let join = |v: &[String]| if v.is_empty() { "없음".to_string() } else { v.join(", ") };
     println!("추가: {}", join(&c.added));
     println!("삭제(추천에서 빠짐): {}", join(&c.removed));
+    let full: Vec<String> =
+        codes.iter().filter(|c1| !c.list.contains(c1) && !c.state.skip.contains(c1)).cloned().collect();
+    if !full.is_empty() {
+        println!("합계 한도 {MAX_TOTAL}개가 차서 넣지 않음: {}", full.join(", "));
+    }
+    let total = c.list.len() + other;
     if dry_run {
-        println!("미리 보기라 저장하지 않았습니다 (관심종목 {}개 → {}개)", list.len(), c.list.len());
-        return Ok(());
+        println!(
+            "미리 보기라 저장하지 않았습니다 (관심종목 {}개 → {}개, 국내·미국 합계 {total}개)",
+            list.len(),
+            c.list.len()
+        );
+        return Ok(c.list.len());
     }
     // 목록을 먼저 저장한다. 도중에 멈춰도 새 종목이 직접 넣은 것으로 남을 뿐, 사용자가 뺀 것으로 오해하지 않는다
     if c.list != list {
@@ -76,8 +95,8 @@ async fn update(client: &reqwest::Client, m: Market, top: usize, dry_run: bool) 
         }
         c.state.save(&path)?;
     }
-    println!("관심종목 {}개", c.list.len());
-    Ok(())
+    println!("관심종목 {}개 (국내·미국 합계 {total}개)", c.list.len());
+    Ok(c.list.len())
 }
 
 /// add·rm으로 직접 고친 종목을 기록에 반영. `watch pick`을 쓴 적이 없으면 할 일이 없다
