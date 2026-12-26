@@ -10,20 +10,12 @@ use serde_json::Value;
 
 use crate::file::{atomic_write, Kind};
 use crate::value::num;
+pub use tossinvest_core::candle::Candle;
+
 use crate::{api_get_token_with, is_not_found, GetOpts, TokenCache};
 
 /// 한 번 요청에 받을 수 있는 최대 봉 수
 pub const PAGE: usize = 200;
-
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Candle {
-    pub ts: String,
-    pub o: f64,
-    pub h: f64,
-    pub l: f64,
-    pub c: f64,
-    pub v: f64,
-}
 
 /// 응답 `result.candles`(최신이 먼저) → 봉 목록 (응답 순서 그대로). 값이 빠진 봉은 건너뜀
 pub fn parse_candles(result: &Value) -> Vec<Candle> {

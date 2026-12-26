@@ -1,5 +1,6 @@
-# 빌드에 필요한 건 Cargo.toml, Cargo.lock, src/ 뿐
+# 빌드에 필요한 건 Cargo.toml, Cargo.lock, crates/, src/ 뿐
 *
 !Cargo.toml
 !Cargo.lock
+!crates/
 !src/

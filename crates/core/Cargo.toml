@@ -1,0 +1,19 @@
+[package]
+name = "tossinvest-core"
+description = "공통 자료형과 규칙: 일봉, 종목코드, 날짜, HTTP 공통 계층, 주문 안전 규칙"
+version = "0.0.0" # 배포 버전은 루트 Cargo.toml에만 둔다
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+flate2.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+rustls.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

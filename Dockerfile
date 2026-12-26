@@ -14,6 +14,7 @@ FROM rust:${RUST_VERSION}-slim-${DEBIAN_RELEASE} AS builder
 WORKDIR /app
 
 COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
 COPY src ./src
 
 # 레지스트리·target 캐시를 BuildKit 캐시로 재사용해서 재빌드를 빠르게.

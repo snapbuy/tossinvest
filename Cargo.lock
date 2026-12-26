@@ -1208,7 +1208,6 @@ name = "toss-ticker"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "flate2",
  "futures-util",
  "reqwest",
  "rustls",
@@ -1216,6 +1215,20 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-tungstenite",
+ "tossinvest-core",
+]
+
+[[package]]
+name = "tossinvest-core"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

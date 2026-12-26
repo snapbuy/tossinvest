@@ -2,7 +2,7 @@
 
 [← README](../README.md)
 
-지금은 패키지 하나(`toss-ticker`) 안에 모든 모듈이 있습니다. 이 문서는 나눌 경계와 순서를 정한 **계획**이며, 코드는 아직 옮기지 않았습니다.
+크레이트를 하나씩 나누는 중입니다. 지금은 `tossinvest-core`(`crates/core`)만 나뉘어 있고, 나머지는 루트 패키지 `toss-ticker` 안에 있습니다.
 단계를 마칠 때마다 아래 [순서](#순서)를 갱신합니다.
 
 ## 경계
@@ -28,9 +28,9 @@
 
 ## 어디로 가는가
 
-| 크레이트 | 지금 모듈 |
+| 크레이트 | 모듈 |
 |---|---|
-| core | `symbol`, `price`, `value`, `file`, `date`, `http`, `watchlist`, `order_safety`, `order_lookup`, `candles`의 `Candle`, `quotes`의 상태 |
+| core | `symbol`, `price`, `value`, `file`, `date`, `http`, `watchlist`, `order_safety`, `order_lookup`, `candle`, `quotes`(상태만) |
 | brokers | `auth`, `ws`, `live`, `hub`, `toss`, `candles`의 조회·캐시, `kiwoom`, `kiwoom_rest`, `quotes::fetch`, `fundamentals`·`cashflow`·`marketcap`의 조회 |
 | analytics | `sigma`, `strategy`, `cluster`, `sml::calc`, `prob::calc`, `bollinger::calc`, 그리고 `covcorl`·`lasso`·`frontier`·`rsi`·`histo`의 계산 |
 | tui | `text`, `cli`, `book_box`, `sml::render`, `sml::keys`, `chart::render`, `watch::table`, `quotes::render`, `prob`·`ma`·`bollinger`·`sd`·`sml`의 옵션과 표, 재무 명령의 표 |
@@ -52,7 +52,7 @@
 한 단계가 PR 하나입니다. 옮기는 PR에서는 동작을 바꾸지 않습니다.
 
 1. [x] 서로 물린 모듈 끊기 (파일 이동 없음)
-2. [ ] 워크스페이스로 바꾸고 `core` 분리
+2. [x] 워크스페이스로 바꾸고 `core` 분리
 3. [ ] `brokers` 분리
 4. [ ] `analytics` 분리
 5. [ ] `tui` 분리
@@ -61,8 +61,5 @@
 2~5단계에서는 루트 `src/lib.rs`가 옮긴 모듈을 다시 내보내서 `toss_ticker::…` 경로가 그대로 동작합니다. 그래서 한 단계에서
 호출하는 쪽까지 모두 고치지 않아도 됩니다.
 
-2단계에서 함께 고칠 설정:
-
-- `ci.yml`: `clippy`, `test`, `check`에 `--workspace`. 없으면 루트 패키지만 검사해 새 크레이트의 테스트가 조용히 빠집니다.
-- `Dockerfile`과 `.dockerignore`: `crates/`를 복사하고 허용
-- 의존성 버전은 `[workspace.dependencies]` 한 곳에. 버전과 `rust-version`은 `release.yml`과 `ci.yml`이 루트 `Cargo.toml`의 `[package]`에서 읽으므로 그 자리에 둡니다.
+크레이트를 추가할 때는 루트 `Cargo.toml`의 `[workspace.dependencies]`와 `default-members`에도 넣습니다. `default-members`에 있어야
+옵션 없는 `cargo test`가 그 크레이트까지 검사합니다. 배포 버전은 루트 `[package]`에만 둡니다(`release.yml`이 거기서 읽음).

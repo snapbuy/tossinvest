@@ -29,10 +29,10 @@ jobs:
       - name: fmt
         run: cargo fmt --all --check
       - name: clippy
-        run: cargo clippy --all-targets --all-features --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: test
         # 단위 테스트와 127.0.0.1 모의 서버 통합 테스트 (자격증명·실주문·외부 API 호출 없음)
-        run: cargo test --all-features --locked
+        run: cargo test --workspace --all-features --locked
 
   msrv:
     # Cargo.toml의 rust-version으로 실제로 컴파일되는지 확인한다
@@ -45,7 +45,7 @@ jobs:
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo check --all-targets --all-features --locked
+      - run: cargo check --workspace --all-targets --all-features --locked
 
   build:
     strategy:

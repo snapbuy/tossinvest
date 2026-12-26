@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 
-use crate::normalize_code;
+use crate::symbol::normalize_code;
 
 /// 미국 시가총액 상위 30 (2026-12-18 네이버 증권 기준, 큰 순서). API에 시가총액 순위가 없어 고정 목록으로 둠.
 /// 미국 기업만 (TSM·ASML 같은 해외 기업 ADR 제외), 한 회사는 한 종목만 (GOOG·BRK.A 제외).
