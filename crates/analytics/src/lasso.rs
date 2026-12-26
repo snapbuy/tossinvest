@@ -1,4 +1,4 @@
-//! 라쏘 회귀: 한 종목의 하루 등락을 함께 설명하는 후보 몇 개 고르기. 방법 설명은 `toss-ticker lasso`(src/lasso.rs) 머리말
+//! 라쏘 회귀: 한 종목의 하루 등락을 함께 설명하는 후보 몇 개 고르기. 방법 설명은 `toss-ticker lasso`(crates/tui/src/lasso.rs) 머리말
 
 use crate::frontier;
 use crate::sml::beta;

@@ -1,70 +1,11 @@
 //! 워치리스트 한 줄의 값: API 응답(JSON) → 행, 정렬, 체결·REST 결과 합치기. 통신은 하지 않는다
 
 use serde_json::Value;
+use toss_ticker::normalize_code;
 use toss_ticker::value::num;
-use toss_ticker::{is_kr, normalize_code};
+use tossinvest_tui::watch::Row;
 
 use super::{Sort, Tech};
-use crate::valuation::per;
-
-#[derive(Debug, Clone, Default)]
-pub struct Row {
-    pub code: String,
-    pub name: String,
-    pub price: Option<f64>,
-    pub base: Option<f64>,
-    pub currency: String,
-    pub ts: String,
-    /// 현재가 API에 없어서 최근 일봉 종가로 대신 표시함
-    pub from_close: bool,
-    /// 주당순이익 (네이버 증권, 최근 결산)
-    pub eps: Option<f64>,
-    /// 최근 봉(오늘)을 뺀 일봉으로 계산해 둔 RSI·이동평균 상태. 현재가를 넣어 마무리한다
-    pub tech: Option<Tech>,
-}
-
-impl Row {
-    pub fn krw(&self) -> bool {
-        if self.currency.is_empty() {
-            is_kr(&self.code)
-        } else {
-            self.currency == "KRW"
-        }
-    }
-    pub fn change(&self) -> Option<(f64, f64)> {
-        let (p, b) = (self.price?, self.base?);
-        if b == 0.0 {
-            return None;
-        }
-        Some((p - b, (p - b) / b))
-    }
-    pub fn per(&self) -> Option<f64> {
-        per(self.price, self.eps)
-    }
-    pub fn rsi(&self) -> Option<f64> {
-        self.tech?.rsi(self.price?)
-    }
-    /// 현재가를 오늘 종가로 본 LONG_RSI_PERIOD일 RSI
-    pub fn long_rsi(&self) -> Option<f64> {
-        self.tech?.long_rsi(self.price?)
-    }
-    /// 현재가를 오늘 종가로 본 SHORT_MAS[i]일 이동평균
-    pub fn short_ma(&self, i: usize) -> Option<f64> {
-        self.tech?.short_ma(i, self.price?)
-    }
-    /// 현재가가 200일선 위면 1, 아래면 -1, 같으면 0. 일봉이 모자라면 None
-    pub fn vs_ma(&self) -> Option<i8> {
-        let p = self.price?;
-        let ma = self.tech?.ma(p)?;
-        Some(if p > ma {
-            1
-        } else if p < ma {
-            -1
-        } else {
-            0
-        })
-    }
-}
 
 /// 일봉(최신이 먼저)에서 얻는 값: 최근 종가·시각, 그 직전 거래일 종가, RSI·200일선 상태
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -176,6 +117,7 @@ pub fn merge_rest(old: &[Row], fresh: Vec<Row>) -> Vec<Row> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::watch::{footnote, render_table};
     use serde_json::json;
 
     fn wave(n: usize) -> Vec<f64> {
@@ -195,6 +137,30 @@ mod tests {
         assert_eq!(d.last, Some((56500.0, "2026-12-11T00:00:00+09:00".to_string())));
         assert_eq!(d.prev, Some(55800.0));
         assert_eq!(parse_daily(&serde_json::json!({"candles": [{"closePrice": "1"}]})).prev, None);
+    }
+
+    #[test]
+    fn closed_market_falls_back_to_last_close() {
+        let d = Daily {
+            last: Some((56500.0, "2026-12-11T00:00:00+09:00".into())),
+            prev: Some(55800.0),
+            ..Default::default()
+        };
+        let r = build_row("005930", None, None, Some(&d));
+        assert_eq!(r.price, Some(56500.0));
+        assert!(r.from_close);
+        assert!(r.krw());
+        let t = render_table(std::slice::from_ref(&r), false);
+        assert!(t.contains("56,500*") && t.contains("+1.25%"), "{t}");
+        assert!(footnote(&[r], None).contains("종가"));
+        // 현재가가 오면 그걸 쓰고 종가 표시는 안 함
+        let p = serde_json::json!({"lastPrice": "57000", "currency": "KRW", "timestamp": "2026-12-14T09:00:01+09:00"});
+        let r = build_row("005930", None, Some(&p), Some(&d));
+        assert_eq!(r.price, Some(57000.0));
+        assert!(!r.from_close);
+        // 아무것도 없으면 빈 줄 + 안내
+        let r = build_row("ZZZZ", None, None, None);
+        assert!(footnote(&[r], Some("HTTP 500")).contains("ZZZZ"));
     }
 
     #[test]

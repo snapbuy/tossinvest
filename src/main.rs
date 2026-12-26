@@ -1,4 +1,4 @@
-//! 토스증권 Open API 웹소켓 실시간 호가 터미널 뷰어 (kiwoom-ticker와 같은 호가 상자 양식, src/book_box.rs)
+//! 토스증권 Open API 웹소켓 실시간 호가 터미널 뷰어 (kiwoom-ticker와 같은 호가 상자 양식, crates/tui/src/book_box.rs)
 //!
 //! 사용법:
 //!   export TOSS_CLIENT_ID=...
@@ -64,28 +64,19 @@
 //!   종목코드 없이 실행하면 저장된 관심종목을 실시간으로 구독합니다 (비어 있으면 삼성전자).
 
 mod alpha;
-mod balance;
 mod bol_toss;
-mod capex;
-mod cashflow;
 mod chart;
-mod cluster;
-mod covcorl;
-mod frontier;
-mod histo;
-mod income;
-mod lasso;
+mod covcorl_toss;
+mod finance;
+mod histo_toss;
+mod lasso_toss;
 mod ma_toss;
-mod netprofit;
-mod overview;
 mod prob_toss;
 mod rank;
-mod revenue;
-mod rsi;
+mod rsi_toss;
 mod sd_toss;
 mod sml_toss;
-mod statement;
-mod valuation;
+mod valuation_toss;
 mod watch;
 
 use std::{
@@ -109,6 +100,8 @@ use toss_ticker::{
     api_get, api_get_token, bollinger, declaration, fetch_all, is_kr, load_credentials, ma, normalize_code, sd,
     TokenCache, MAX_SUBS_PER_CONN,
 };
+use tossinvest_tui::finance::{balance, capex, cashflow, income, netprofit, overview, revenue};
+use tossinvest_tui::{covcorl, histo, lasso, rsi, valuation};
 
 const FRAME_MS: u64 = 250; // 체결이 몰려도 화면은 초당 4번까지만
 const CANDLE_FETCH_CONCURRENCY: usize = 8;
@@ -421,12 +414,12 @@ struct Finance {
 }
 
 const FINANCE: [Finance; 6] = [
-    Finance { is_cmd: capex::is_cmd, usage: capex::USAGE, run: |s| Box::pin(capex::run(s)) },
-    Finance { is_cmd: netprofit::is_cmd, usage: netprofit::USAGE, run: |s| Box::pin(netprofit::run(s)) },
-    Finance { is_cmd: revenue::is_cmd, usage: revenue::USAGE, run: |s| Box::pin(revenue::run(s)) },
-    Finance { is_cmd: income::is_cmd, usage: income::USAGE, run: |s| Box::pin(income::run(s)) },
-    Finance { is_cmd: balance::is_cmd, usage: balance::USAGE, run: |s| Box::pin(balance::run(s)) },
-    Finance { is_cmd: overview::is_cmd, usage: overview::USAGE, run: |s| Box::pin(overview::run(s)) },
+    Finance { is_cmd: capex::is_cmd, usage: capex::USAGE, run: |s| Box::pin(finance::capex(s)) },
+    Finance { is_cmd: netprofit::is_cmd, usage: netprofit::USAGE, run: |s| Box::pin(finance::netprofit(s)) },
+    Finance { is_cmd: revenue::is_cmd, usage: revenue::USAGE, run: |s| Box::pin(finance::revenue(s)) },
+    Finance { is_cmd: income::is_cmd, usage: income::USAGE, run: |s| Box::pin(finance::income(s)) },
+    Finance { is_cmd: balance::is_cmd, usage: balance::USAGE, run: |s| Box::pin(finance::balance(s)) },
+    Finance { is_cmd: overview::is_cmd, usage: overview::USAGE, run: |s| Box::pin(finance::overview(s)) },
 ];
 
 fn load_auth() -> Result<TokenCache> {
@@ -476,7 +469,7 @@ async fn run_command(args: &[String]) -> Result<bool> {
         }
         "histo" | "--histo" => {
             let opts = histo::parse_args(rest)?;
-            until_ctrl_c(histo::run(opts, load_auth()?)).await?;
+            until_ctrl_c(histo_toss::run(opts, load_auth()?)).await?;
         }
         "prob" | "--prob" => {
             let opts = prob_toss::parse_args(rest)?;
@@ -493,21 +486,21 @@ async fn run_command(args: &[String]) -> Result<bool> {
                 until_ctrl_c_live(watch::run(cmd, market, load_auth()?)).await?;
             }
         }
-        c if rsi::is_cmd(c) => toss_table(rsi::parse_args(args)?, rsi::USAGE, rsi::run).await?,
+        c if rsi::is_cmd(c) => toss_table(rsi::parse_args(args)?, rsi::USAGE, rsi_toss::run).await?,
         c if ma::is_cmd(c) => toss_table(ma_toss::parse_args(args)?, ma_toss::usage(), ma_toss::run).await?,
         c if bollinger::is_cmd(c) => toss_table(bol_toss::parse_args(args)?, bollinger::usage(), bol_toss::run).await?,
         c if sd::is_cmd(c) => toss_table(sd_toss::parse_args(args)?, sd_toss::usage(), sd_toss::run).await?,
         c if alpha::is_cmd(c) => toss_table(alpha::parse(args)?, alpha::USAGE, alpha::run).await?,
-        c if lasso::is_cmd(c) => toss_table(lasso::parse_args(args)?, lasso::USAGE, lasso::run).await?,
+        c if lasso::is_cmd(c) => toss_table(lasso::parse_args(args)?, lasso::USAGE, lasso_toss::run).await?,
         c if valuation::Kind::of(c).is_some() => {
-            public_table(args, valuation::parse_args(args)?, valuation::USAGE, valuation::run).await?
+            public_table(args, valuation::parse_args(args)?, valuation::USAGE, valuation_toss::run).await?
         }
         c if cashflow::is_cmd(c) => {
-            public_table(args, cashflow::parse_args(args)?, cashflow::USAGE, cashflow::run).await?
+            public_table(args, cashflow::parse_args(args)?, cashflow::USAGE, finance::cashflow).await?
         }
         c => {
             if let Some(kind) = covcorl::Kind::of(c) {
-                toss_table(covcorl::parse_args(args)?, kind.usage(), covcorl::run).await?;
+                toss_table(covcorl::parse_args(args)?, kind.usage(), covcorl_toss::run).await?;
             } else if let Some(f) = FINANCE.iter().find(|f| (f.is_cmd)(c)) {
                 public_table(args, cashflow::parse_symbols(rest, f.usage)?, f.usage, f.run).await?;
             } else {

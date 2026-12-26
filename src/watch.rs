@@ -26,11 +26,10 @@ pub use toss_ticker::watchlist::{load, load_market, market_path, split_codes, sp
 use toss_ticker::{normalize_code, trade_declaration, TokenCache, MAX_SUBS_PER_CONN};
 
 mod row;
-mod table;
 
-pub use row::{apply_trade, build_row, merge_rest, new_session, parse_daily, sort_rows, Daily, Row};
-pub use table::{fit_height, footnote, render_table};
-pub use tossinvest_analytics::tech::{Tech, LONG_RSI_PERIOD, MA_PERIOD, RSI_PERIOD, SHORT_MAS};
+pub use row::{apply_trade, build_row, merge_rest, new_session, parse_daily, sort_rows, Daily};
+pub use tossinvest_analytics::tech::{Tech, MA_PERIOD};
+pub use tossinvest_tui::watch::{fit_height, footnote, render_table, Row};
 
 use crate::chart::term_size;
 use toss_ticker::text::fit_screen;

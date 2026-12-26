@@ -49,3 +49,15 @@ pub fn fmt_price(p: f64, krw: bool) -> String {
     };
     with_commas(&s).unwrap_or(s)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prices_format_by_currency() {
+        assert_eq!(fmt_price(71234.4, true), "71,234");
+        assert_eq!(fmt_price(1234.567, false), "1,234.57");
+        assert_eq!(fmt_price(0.12345, false), "0.1235");
+    }
+}

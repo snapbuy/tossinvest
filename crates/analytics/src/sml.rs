@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 
 use anyhow::{bail, Result};
-
 use tossinvest_core::candle::Candle;
 
 #[cfg(test)]
