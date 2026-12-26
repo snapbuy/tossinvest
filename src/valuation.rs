@@ -9,12 +9,13 @@ use std::{collections::HashMap, io::IsTerminal};
 
 use anyhow::{bail, Result};
 use futures_util::{stream, StreamExt};
-use serde_json::Value;
+use toss_ticker::text::{pad, rpad, short};
+use toss_ticker::value::num;
 use toss_ticker::{api_get, is_kr, load_credentials, normalize_code, TokenCache};
 
 use crate::chart::fmt_price;
 use crate::fundamentals::{self, Snapshot};
-use crate::watch::{self, left, right};
+use crate::watch;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Kind {
@@ -100,9 +101,9 @@ pub fn render(lines: &[Line], kind: Kind, color: bool) -> String {
         Kind::Per => &["현재가", "EPS", "PER", "추정PER"],
         Kind::Eps => &["현재가", "EPS", "추정EPS"],
     };
-    let mut out = format!("{} {}", left("종목", 8), left("종목명", 20));
+    let mut out = format!("{} {}", pad("종목", 8), pad("종목명", 20));
     for c in cols {
-        out += &format!(" {}", right(c, 12));
+        out += &format!(" {}", rpad(c, 12));
     }
     out += "\n";
     out += &"-".repeat(29 + 13 * cols.len());
@@ -121,7 +122,7 @@ pub fn render(lines: &[Line], kind: Kind, color: bool) -> String {
         let ratio = |v: Option<f64>| v.map(|r| format!("{r:.2}배")).unwrap_or_else(dash);
         // 적자 EPS는 파란색
         let eps_cell = |v: Option<f64>| {
-            let s = right(&opt_money(v), 12);
+            let s = rpad(&opt_money(v), 12);
             match v {
                 Some(e) if e < 0.0 => format!("{blue}{s}{rst}"),
                 _ => s,
@@ -130,14 +131,14 @@ pub fn render(lines: &[Line], kind: Kind, color: bool) -> String {
         let s = &l.snap;
         let cells = match kind {
             Kind::Per => vec![
-                right(&opt_money(l.price), 12),
+                rpad(&opt_money(l.price), 12),
                 eps_cell(s.eps),
-                right(&ratio(fundamentals::per(l.price, s.eps)), 12),
-                right(&ratio(fundamentals::per(l.price, s.cns_eps)), 12),
+                rpad(&ratio(fundamentals::per(l.price, s.eps)), 12),
+                rpad(&ratio(fundamentals::per(l.price, s.cns_eps)), 12),
             ],
-            Kind::Eps => vec![right(&opt_money(l.price), 12), eps_cell(s.eps), eps_cell(s.cns_eps)],
+            Kind::Eps => vec![rpad(&opt_money(l.price), 12), eps_cell(s.eps), eps_cell(s.cns_eps)],
         };
-        out += &format!("{} {}", left(&l.code, 8), left(&watch::clip(&l.name, 20), 20));
+        out += &format!("{} {}", pad(&l.code, 8), pad(&short(&l.name, 20), 20));
         for c in cells {
             out += &format!(" {c}");
         }
@@ -147,10 +148,6 @@ pub fn render(lines: &[Line], kind: Kind, color: bool) -> String {
         out += "\n";
     }
     out
-}
-
-fn num(v: &Value) -> Option<f64> {
-    v.as_str().and_then(|s| s.parse().ok()).or_else(|| v.as_f64())
 }
 
 /// 토스 종목명·현재가. 자격증명이 없거나 실패하면 빈 표

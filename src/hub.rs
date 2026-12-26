@@ -43,6 +43,7 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
 };
 
+use crate::file::{atomic_write, Kind};
 use crate::{ws_error_is_auth, ws_error_is_benign, ApiError, TokenCache, TokenStore, MAX_SUBS_PER_CONN, WS_URL};
 
 /// 토스 웹소켓 또는 로컬 허브 연결 (둘 다 같은 타입)
@@ -192,20 +193,8 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 }
 
 fn write_info(dir: &Path, info: &HubInfo) -> Result<()> {
-    use std::io::Write;
-    let tmp = dir.join(format!(".ws_hub.json.{}.tmp", std::process::id()));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(&tmp)?;
-    f.write_all(json!({ "port": info.port, "secret": info.secret, "pid": std::process::id() }).to_string().as_bytes())?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, dir.join("ws_hub.json"))?;
-    Ok(())
+    let text = json!({ "port": info.port, "secret": info.secret, "pid": std::process::id() }).to_string();
+    atomic_write(&dir.join("ws_hub.json"), text, Kind::Secret)
 }
 
 // ───────────────────────── 구독 합치기 (순수 로직) ─────────────────────────

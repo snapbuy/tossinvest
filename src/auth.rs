@@ -6,6 +6,7 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::file::{atomic_write, Kind};
 use crate::http::{read_body, redact};
 
 pub const TOKEN_URL: &str = "https://openapi.tossinvest.com/oauth2/token";
@@ -189,20 +190,7 @@ impl TokenStore {
     }
 
     fn write_atomic(&self, name: &str, content: &str) -> Result<()> {
-        use std::io::Write;
-        let path = self.path(name);
-        let tmp = self.path(&format!(".{name}.{}.tmp", std::process::id()));
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp).with_context(|| format!("{} 쓰기 실패", tmp.display()))?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, &path).with_context(|| format!("{} 저장 실패", path.display()))
+        atomic_write(&self.path(name), content, Kind::Secret)
     }
 }
 

@@ -7,7 +7,7 @@ use anyhow::Result;
 
 use crate::cashflow::{self, months_apart, series_types, Info, Unit, BOLD, DIM, RST};
 use crate::statement::{self, growth, percent, table, unit, Items, Kind, Line, Period};
-use crate::watch::left;
+use toss_ticker::text::pad;
 
 pub const USAGE: &str = "\
 사용법: toss-ticker bal <종목...>
@@ -117,7 +117,7 @@ fn bars(p: &Period) -> String {
     let split = |title: &str, (la, a): (&str, f64), (lb, b): (&str, f64)| {
         let n = (a.clamp(0.0, total) / total * BAR as f64).round() as usize;
         let (pa, pb) = (a / total * 100.0, b / total * 100.0);
-        format!("{}│{}{}│ {la} {pa:.0}% █  {lb} {pb:.0}% ░\n", left(title, 11), "█".repeat(n), "░".repeat(BAR - n))
+        format!("{}│{}{}│ {la} {pa:.0}% █  {lb} {pb:.0}% ░\n", pad(title, 11), "█".repeat(n), "░".repeat(BAR - n))
     };
     let mut out = String::new();
     if let Some(c) = p.get("CurrentAssets") {

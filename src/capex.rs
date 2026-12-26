@@ -6,7 +6,7 @@
 use anyhow::{bail, Result};
 
 use crate::cashflow::{self, month, months_apart, Flow, Info, Statement, Unit, BLUE, BOLD, DIM, RED, RST};
-use crate::watch::{left, right};
+use toss_ticker::text::{pad, rpad};
 
 pub const USAGE: &str = "\
 사용법: toss-ticker cpx <종목...>
@@ -75,19 +75,19 @@ fn pct(v: f64) -> String {
 }
 
 fn table(rows: &[Row], first: &str, u: &Unit, color: bool) -> String {
-    let mut out = left(first, 11);
+    let mut out = pad(first, 11);
     for h in ["설비투자", "증감", "매출대비", "영업대비", "감가상각", "감가대비"] {
-        out += &right(h, 11);
+        out += &rpad(h, 11);
     }
     out += "\n";
     out += &"-".repeat(77);
     out += "\n";
     for r in rows {
         let (f, c) = (&r.flow, spent(&r.flow));
-        let cell = |s: Option<String>| right(&s.unwrap_or_else(|| "-".into()), 11);
+        let cell = |s: Option<String>| rpad(&s.unwrap_or_else(|| "-".into()), 11);
         let share = |v: Option<f64>| cell(v.map(|x| format!("{:.1}%", x * 100.0)));
         let change = cell(r.change.map(pct));
-        out += &left(&r.label, 11);
+        out += &pad(&r.label, 11);
         out += &cell(c.map(|x| u.num(x)));
         out += &match r.change {
             Some(x) if color && x > 0.0 => format!("{RED}{change}{RST}"),
@@ -114,7 +114,7 @@ fn bars(rows: &[Row], u: &Unit, color: bool) -> String {
     let mut out = String::new();
     for r in rows {
         if let Some(v) = spent(&r.flow) {
-            out += &format!("{}│{red}{}{rst} {}\n", left(&r.label, 11), bar(v, "█"), u.num(v));
+            out += &format!("{}│{red}{}{rst} {}\n", pad(&r.label, 11), bar(v, "█"), u.num(v));
         }
         if let Some(v) = r.flow.depreciation {
             out += &format!("{}│{} {}\n", " ".repeat(11), bar(v, "░"), u.num(v));

@@ -35,6 +35,7 @@ use tokio::{
     time::{timeout_at, Instant},
 };
 use tokio_tungstenite::tungstenite::Message;
+use toss_ticker::value::num;
 use toss_ticker::{declaration, load_credentials, normalize_code, with_commas, TokenCache, MAX_SUBS_PER_CONN};
 
 use crate::rpc::{err, ok};
@@ -444,7 +445,6 @@ fn or_error(r: Result<Value>) -> Value {
 /// 실제 수익률과 어긋난다. 통화별로 손익/투자원금을 직접 계산해 rateByCurrency에 넣고,
 /// 한 통화만 보유 중이면 rate·rateAfterCost를 그 값으로 바꾼다(원래 값은 tossRate*로 보존).
 fn fix_summary_rates(holdings: &mut Value) {
-    let num = |v: &Value| v.as_str().and_then(|s| s.parse::<f64>().ok());
     let fmt = |x: f64| Value::String(format!("{x:.4}"));
 
     let mut by_currency = serde_json::Map::new();
