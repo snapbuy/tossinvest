@@ -248,7 +248,7 @@ async fn show(o: &Opts, symbols: &[String], tokens: &TokenManager, tty: bool, co
     });
     let quote_http = quotes::client()?;
     if let Some((_, b)) = board.as_mut() {
-        b.refresh(&quote_http).await;
+        quotes::refresh(b, &quote_http).await;
     }
     if once {
         print!("{}", screen(&groups, &names, o, color, board.as_ref().map(|(m, b)| (*m, b)), term_size(), 1, None));
@@ -385,7 +385,7 @@ async fn show(o: &Opts, symbols: &[String], tokens: &TokenManager, tty: bool, co
                             }
                             recent.insert(code, (price, day));
                             last_trade = now_hms();
-                        } else if !board.as_mut().is_some_and(|(_, b)| b.apply_kiwoom(&r.kind, &r.item, &r.values)) {
+                        } else if !board.as_mut().is_some_and(|(_, b)| quotes::apply_kiwoom(b, &r.kind, &r.item, &r.values)) {
                             continue;
                         }
                     }
@@ -429,7 +429,7 @@ async fn show(o: &Opts, symbols: &[String], tokens: &TokenManager, tty: bool, co
             }
             _ = quote_tick.tick(), if board.is_some() => {
                 if let Some((_, b)) = board.as_mut() {
-                    dirty |= b.refresh(&quote_http).await;
+                    dirty |= quotes::refresh(b, &quote_http).await;
                 }
             }
         }

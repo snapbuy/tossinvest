@@ -126,6 +126,8 @@ flowchart LR
 | `src/sml.rs` | 옵션, 조회 결과 모으기, 화면 조립 | `calc` β·알파·궤적 계산, `render` 그래프·표, `keys` 키 입력 |
 | `src/watch.rs` | 목록 파일, 옵션, 시세 조회(`Fetcher`), 실행 루프 | `tech` RSI·이동평균 계산, `row` 응답 → 행·체결 반영, `table` 표 그리기 |
 | `src/chart.rs` | 옵션, 봉 조회, 체결 반영, 실행 루프 | `render` 캔들·선·거래량·시간 축 그리기 |
+| `src/quotes.rs` | 시세 상자의 상태(`Board`) | `fetch` 네이버·야후 조회와 응답 해석, `render` 상자 그리기 |
+| `src/prob.rs`, `src/bollinger.rs` | 옵션 | `calc` 계산, `render` 표 그리기 |
 
 ## toss-order 주문 흐름
 

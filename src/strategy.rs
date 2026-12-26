@@ -66,6 +66,15 @@ pub fn sma(xs: &[f64], n: usize) -> Option<f64> {
     Some(xs[xs.len() - n..].iter().sum::<f64>() / n as f64)
 }
 
+/// 종가(오래된 것이 먼저)의 마지막 값을 현재가로 바꿔 본 N일 단순 이동평균. 종가가 N개 미만이면 None
+pub fn sma_at(closes: &[f64], price: f64, n: usize) -> Option<f64> {
+    if n == 0 || closes.len() < n {
+        return None;
+    }
+    let hist = &closes[closes.len() - n..closes.len() - 1];
+    Some((hist.iter().sum::<f64>() + price) / n as f64)
+}
+
 /// 기간 검사: 1 ≤ fast < slow
 pub fn check_periods(fast: usize, slow: usize) -> Result<(), String> {
     if fast == 0 || slow == 0 {
@@ -313,6 +322,16 @@ mod tests {
         assert_eq!(sma(&[1.0, 2.0], 2), Some(1.5));
         assert_eq!(sma(&[1.0], 2), None);
         assert_eq!(sma(&[1.0], 0), None);
+    }
+
+    #[test]
+    fn sma_at_replaces_last_close_with_price() {
+        let closes = [1.0, 2.0, 3.0, 4.0, 5.0];
+        assert_eq!(sma_at(&closes, 5.0, 5), Some(3.0));
+        assert_eq!(sma_at(&closes, 5.0, 2), Some(4.5));
+        assert_eq!(sma_at(&closes, 7.0, 3), Some((3.0 + 4.0 + 7.0) / 3.0));
+        assert_eq!(sma_at(&closes, 5.0, 6), None);
+        assert_eq!(sma_at(&closes, 5.0, 0), None);
     }
 
     #[test]

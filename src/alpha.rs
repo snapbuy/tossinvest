@@ -7,7 +7,7 @@ use std::{collections::HashMap, io::IsTerminal};
 
 use anyhow::Result;
 use toss_ticker::text::{pad, rpad};
-use toss_ticker::{is_kr, ma::sma, TokenCache};
+use toss_ticker::{is_kr, strategy::sma_at, TokenCache};
 
 use toss_ticker::sml::render::pctf;
 use toss_ticker::sml::{build, pick_symbols, specs, Group, Opts, Sml, MAX_DAYS, MIN_DAYS};
@@ -118,7 +118,7 @@ fn ma_of(g: &Group) -> HashMap<String, f64> {
         .filter_map(|(code, cs)| {
             let closes: Vec<f64> = cs.iter().map(|c| c.c).collect();
             let last = *closes.last()?;
-            Some((code.clone(), sma(&closes, last, MA_N)?))
+            Some((code.clone(), sma_at(&closes, last, MA_N)?))
         })
         .collect()
 }

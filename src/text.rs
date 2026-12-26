@@ -55,6 +55,50 @@ pub fn short(s: &str, w: usize) -> String {
     }
 }
 
+/// 실시간 화면 한 프레임을 터미널 크기에 맞춤: 각 줄을 `cols - 1` 표시 폭까지 자르고(색 코드는 유지, 잘랐으면
+/// 색 초기화) `rows`줄까지만 남긴다. 줄 끝마다 남은 칸을 지우고(`ESC[K`), 마지막 줄 뒤에는 줄바꿈을 넣지 않는다.
+/// 줄이 넘쳐 자동 줄바꿈되거나 마지막 줄의 개행으로 화면이 한 줄 스크롤되면, 매 프레임 위로 밀렸다가
+/// `ESC[H`로 다시 그려져 화면 전체가 깜박이기 때문이다.
+pub fn fit_screen(s: &str, cols: usize, rows: usize) -> String {
+    let max_w = cols.saturating_sub(1).max(1);
+    let mut out = String::with_capacity(s.len() + rows * 8);
+    for (i, line) in s.trim_end_matches('\n').split('\n').take(rows.max(1)).enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let mut w = 0;
+        let mut esc = false;
+        let mut cut = false;
+        for ch in line.chars() {
+            if esc {
+                out.push(ch);
+                if ch.is_ascii_alphabetic() {
+                    esc = false;
+                }
+                continue;
+            }
+            if ch == '\x1b' {
+                esc = true;
+                out.push(ch);
+                continue;
+            }
+            let mut buf = [0u8; 4];
+            let cw = vis_w(ch.encode_utf8(&mut buf));
+            if w + cw > max_w {
+                cut = true;
+                break;
+            }
+            w += cw;
+            out.push(ch);
+        }
+        if cut && line.contains('\x1b') {
+            out.push_str("\x1b[0m");
+        }
+        out.push_str("\x1b[K");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,5 +133,19 @@ mod tests {
         assert!(s.ends_with('…') && vis_w(&s) <= 20, "{s}");
         // 줄임표가 붙어도 열 폭이 그대로
         assert_eq!(vis_w(&pad(&s, 20)), 20);
+    }
+
+    #[test]
+    fn fit_screen_clips_width_and_height_without_trailing_newline() {
+        // 폭 10 → 한 줄 최대 9칸. 한글은 2칸, 색 코드는 0칸
+        let s = "가나다라마바\n\x1b[31mabcdefghijkl\x1b[0m\nshort\nfourth\n";
+        let out = fit_screen(s, 10, 3);
+        let lines: Vec<&str> = out.split('\n').collect();
+        assert_eq!(lines.len(), 3, "rows까지만");
+        assert!(!out.ends_with('\n'), "마지막 줄 뒤 개행이 있으면 화면이 스크롤됨");
+        assert_eq!(lines[0], "가나다라\x1b[K");
+        assert_eq!(lines[1], "\x1b[31mabcdefghi\x1b[0m\x1b[K", "잘린 색 줄은 색 초기화");
+        assert_eq!(lines[2], "short\x1b[K");
+        assert!(lines.iter().all(|l| vis_w(l) <= 9));
     }
 }
