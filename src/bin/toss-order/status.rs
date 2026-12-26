@@ -21,6 +21,8 @@ use tokio::{
     sync::mpsc,
     time::{interval, sleep_until, Instant},
 };
+use toss_ticker::text::{pad, rpad};
+use toss_ticker::value::num;
 use toss_ticker::{
     book_box::{draw, now_hms, term_size},
     live::{Event, Live},
@@ -149,14 +151,6 @@ impl Board {
     }
 }
 
-fn num(v: &Value) -> Option<f64> {
-    match v {
-        Value::String(s) => s.replace(',', "").parse().ok(),
-        Value::Number(n) => n.as_f64(),
-        _ => None,
-    }
-}
-
 /// 금액 표시: 원화는 정수, 달러는 소수 둘째 자리. signed면 +/- 붙임
 pub fn money(x: f64, usd: bool, signed: bool) -> String {
     let body = if usd { format!("{:.2}", x.abs()) } else { format!("{:.0}", x.abs()) };
@@ -177,14 +171,6 @@ fn paint(s: &str, x: f64, color: bool) -> String {
     }
     let c = if x > 0.0 { "31" } else { "34" }; // 국내 관례: 이익 빨강, 손실 파랑
     format!("\x1b[{c}m{s}\x1b[0m")
-}
-
-fn pad(s: &str, w: usize) -> String {
-    toss_ticker::book_box::pad(s, w)
-}
-
-fn padl(s: &str, w: usize) -> String {
-    format!("{}{s}", " ".repeat(w.saturating_sub(toss_ticker::book_box::vis_w(s))))
 }
 
 /// 실시간 이벤트 한 줄
@@ -242,8 +228,8 @@ pub fn render(b: &Board, color: bool, interactive: bool) -> String {
     out += &format!(
         "  {}{}  {}\n",
         pad("매수가능", 10),
-        padl(&cash(&b.cash_krw, false).unwrap_or_else(|| "-".into()), 22),
-        padl(&cash(&b.cash_usd, true).unwrap_or_else(|| "-".into()), 18)
+        rpad(&cash(&b.cash_krw, false).unwrap_or_else(|| "-".into()), 22),
+        rpad(&cash(&b.cash_usd, true).unwrap_or_else(|| "-".into()), 18)
     );
     let cur = |path: [&str; 2], c: &str| num(&h[path[0]][path[1]][c]).or_else(|| num(&h[path[0]][c]));
     for (label, key) in [("평가금액", ["marketValue", "amount"]), ("투자원금", ["totalPurchaseAmount", ""])] {
@@ -251,8 +237,8 @@ pub fn render(b: &Board, color: bool, interactive: bool) -> String {
         out += &format!(
             "  {}{}  {}\n",
             pad(label, 10),
-            padl(&get("krw").map(|x| money(x, false, false)).unwrap_or_else(|| "-".into()), 22),
-            padl(&get("usd").map(|x| money(x, true, false)).unwrap_or_else(|| "-".into()), 18)
+            rpad(&get("krw").map(|x| money(x, false, false)).unwrap_or_else(|| "-".into()), 22),
+            rpad(&get("usd").map(|x| money(x, true, false)).unwrap_or_else(|| "-".into()), 18)
         );
     }
     // 손익률은 통화별로 직접 계산 (토스 rate는 원화 환산 기준이라 달러 보유분과 어긋남)
@@ -263,7 +249,7 @@ pub fn render(b: &Board, color: bool, interactive: bool) -> String {
         let rate = purchase.filter(|p| *p > 0.0).map(|p| format!(" ({:+.2}%)", a / p * 100.0)).unwrap_or_default();
         paint(&format!("{}{rate}", money(a, usd, true)), a, color)
     };
-    out += &format!("  {}{}  {}\n", pad("평가손익", 10), padl(&pl("krw", false), 22), padl(&pl("usd", true), 18));
+    out += &format!("  {}{}  {}\n", pad("평가손익", 10), rpad(&pl("krw", false), 22), rpad(&pl("usd", true), 18));
 
     // ── 보유 종목 ──
     let items = h["items"].as_array().cloned().unwrap_or_default();
@@ -273,11 +259,11 @@ pub fn render(b: &Board, color: bool, interactive: bool) -> String {
             "{dim}  {} {} {} {} {} {} {}{r}\n",
             pad("종목", 8),
             pad("이름", 16),
-            padl("수량", 10),
-            padl("평균가", 12),
-            padl("현재가", 12),
-            padl("평가금액", 16),
-            padl("손익", 24)
+            rpad("수량", 10),
+            rpad("평균가", 12),
+            rpad("현재가", 12),
+            rpad("평가금액", 16),
+            rpad("손익", 24)
         );
     }
     for it in &items {
@@ -297,11 +283,11 @@ pub fn render(b: &Board, color: bool, interactive: bool) -> String {
             "  {} {} {} {} {} {} {}\n",
             pad(it["symbol"].as_str().unwrap_or("-"), 8),
             pad(&name, 16),
-            padl(it["quantity"].as_str().unwrap_or("-"), 10),
-            padl(&p(&it["averagePurchasePrice"]), 12),
-            padl(&p(&it["lastPrice"]), 12),
-            padl(&num(&it["marketValue"]["amount"]).map(|x| money(x, usd, false)).unwrap_or("-".into()), 16),
-            padl(&pl_s, 24)
+            rpad(it["quantity"].as_str().unwrap_or("-"), 10),
+            rpad(&p(&it["averagePurchasePrice"]), 12),
+            rpad(&p(&it["lastPrice"]), 12),
+            rpad(&num(&it["marketValue"]["amount"]).map(|x| money(x, usd, false)).unwrap_or("-".into()), 16),
+            rpad(&pl_s, 24)
         );
     }
 

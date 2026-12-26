@@ -6,7 +6,7 @@
 use anyhow::{bail, Result};
 
 use crate::cashflow::{self, month, months_apart, Flow, Info, Statement, Unit, BLUE, BOLD, DIM, RED, RST};
-use crate::watch::{left, right};
+use toss_ticker::text::{pad, rpad};
 
 pub const USAGE: &str = "\
 사용법: toss-ticker np <종목...>
@@ -90,19 +90,19 @@ fn paint(s: &str, up: bool, color: bool) -> String {
 }
 
 fn table(rows: &[Row], first: &str, u: &Unit, color: bool) -> String {
-    let mut out = left(first, 11);
+    let mut out = pad(first, 11);
     for h in ["매출", "영업이익", "영업이익률", "순이익", "증감", "순이익률"] {
-        out += &right(h, 11);
+        out += &rpad(h, 11);
     }
     out += "\n";
     out += &"-".repeat(77);
     out += "\n";
     for r in rows {
         let f = &r.flow;
-        let cell = |s: Option<String>| right(&s.unwrap_or_else(|| "-".into()), 11);
+        let cell = |s: Option<String>| rpad(&s.unwrap_or_else(|| "-".into()), 11);
         let money = |v: Option<f64>| cell(v.map(|x| u.num(x)));
         let pct = |v: Option<f64>| cell(v.map(|x| format!("{x:.1}%")));
-        out += &left(&r.label, 11);
+        out += &pad(&r.label, 11);
         out += &money(f.revenue);
         out += &money(f.operating_income);
         out += &pct(margin(f.operating_income, f.revenue));
@@ -133,7 +133,7 @@ fn bars(rows: &[Row], u: &Unit, color: bool) -> String {
             let n = if v < 0.0 { cells(v).min(axis) } else { cells(v) };
             // 영업이익은 비교용이라 색을 넣지 않는다
             let bar = paint(&c.repeat(n), v >= 0.0, color && c == "█");
-            out += &left(label, 11);
+            out += &pad(label, 11);
             out += &if v < 0.0 {
                 format!("{}{bar}│ {}\n", " ".repeat(axis - n), u.num(v))
             } else {

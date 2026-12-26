@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::cashflow::{month, months_apart, Unit, BLUE, BOLD, RED, RST};
-use crate::watch::{left, right};
+use toss_ticker::text::{pad, rpad};
 
 /// 한 기간의 항목들 (야후 항목 이름 → 원 통화 금액)
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -129,9 +129,9 @@ const COL: usize = 11;
 /// 항목이 줄, 기간이 열인 표. 모든 기간에 값이 없는 줄은 뺀다 (은행의 매출원가 등).
 /// 증감률은 `gap`개월 앞 열하고만 계산하고, 최근4분기는 마지막 연도와 비교한다
 pub fn table(first: &str, periods: &[&Period], lines: &[Line], gap: i32, u: &Unit, color: bool) -> String {
-    let mut out = left(first, LABEL);
+    let mut out = pad(first, LABEL);
     for p in periods {
-        out += &right(&p.label, COL);
+        out += &rpad(&p.label, COL);
     }
     let rule = format!("\n{}\n", "-".repeat(LABEL + COL * periods.len()));
     out += &rule;
@@ -155,7 +155,7 @@ pub fn table(first: &str, periods: &[&Period], lines: &[Line], gap: i32, u: &Uni
             ratios = true;
             out += &rule[1..];
         }
-        let mut row = left(l.label, LABEL);
+        let mut row = pad(l.label, LABEL);
         for v in vals {
             let text = match (v, l.kind) {
                 (None, _) => "-".into(),
@@ -163,7 +163,7 @@ pub fn table(first: &str, periods: &[&Period], lines: &[Line], gap: i32, u: &Uni
                 (Some(x), Kind::Growth) => format!("{x:+.1}%"),
                 (Some(x), _) => u.num(x),
             };
-            let cell = right(&text, COL);
+            let cell = rpad(&text, COL);
             row += &match v {
                 Some(x) if color && x != 0.0 && matches!(l.kind, Kind::Signed | Kind::Growth) => {
                     format!("{}{cell}{RST}", if x > 0.0 { RED } else { BLUE })

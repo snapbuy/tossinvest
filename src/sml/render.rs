@@ -2,7 +2,8 @@
 
 use std::collections::HashMap;
 
-use crate::{is_kr, quotes, symbol::fmt_price};
+use crate::text::{pad, rpad};
+use crate::{is_kr, symbol::fmt_price};
 
 use super::{Point, Sml};
 
@@ -75,21 +76,6 @@ pub fn nice_step(range: f64, ticks: usize) -> f64 {
         10.0
     };
     f * mag
-}
-
-/// 표시 폭 (한글·CJK만 두 칸. β·² 같은 기호는 한 칸)
-pub(super) fn disp_w(s: &str) -> usize {
-    quotes::vis_w(s)
-}
-
-/// 왼쪽 정렬, 표시 폭 w까지 공백
-pub fn padr(s: &str, w: usize) -> String {
-    format!("{s}{}", " ".repeat(w.saturating_sub(disp_w(s))))
-}
-
-/// 오른쪽 정렬, 표시 폭 w까지 공백
-pub fn padl(s: &str, w: usize) -> String {
-    format!("{}{s}", " ".repeat(w.saturating_sub(disp_w(s))))
 }
 
 /// 두 칸 사이를 잇는 칸들 (브레젠험, 양 끝 포함)
@@ -215,9 +201,9 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool, sel: Opti
         .collect();
     ys.extend([s.rf, s.rm, s.expected(bmin), s.expected(bmax), 0.0]);
     let (mut ylo, mut yhi) = ys.iter().fold((f64::MAX, f64::MIN), |(a, z), &y| (a.min(y), z.max(y)));
-    let pad = ((yhi - ylo) * 0.06).max(0.01);
-    ylo -= pad;
-    yhi += pad;
+    let margin = ((yhi - ylo) * 0.06).max(0.01);
+    ylo -= margin;
+    yhi += margin;
 
     let ystep = nice_step(yhi - ylo, (height / 3).max(2));
     let ylabels: Vec<f64> = {
@@ -380,7 +366,7 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool, sel: Opti
     }
     for (ri, row) in grid.iter().enumerate() {
         let lab = label_rows.get(&ri).cloned().unwrap_or_default();
-        out += &format!("{d}{}{r} {d}┤{r}", padl(&lab, lw));
+        out += &format!("{d}{}{r} {d}┤{r}", rpad(&lab, lw));
         for &(ch, c) in row {
             if color && !c.is_empty() && ch != ' ' {
                 out.push_str(c);
@@ -432,16 +418,16 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool, sel: Opti
     let graph = std::mem::take(&mut out);
     out += &format!(
         "{b}{}{}{}{}{}{}{}{}{}{}{r}\n",
-        padr("", 3),
-        padr("종목", 16),
-        padr("종목코드", 10),
-        padl("β", 7),
-        padl("R²", 6),
-        padl("실현(연)", 10),
-        padl("SML기대", 10),
-        padl("현재가", 12),
-        padl("등락률", 9),
-        padl("알파", 10)
+        pad("", 3),
+        pad("종목", 16),
+        pad("종목코드", 10),
+        rpad("β", 7),
+        rpad("R²", 6),
+        rpad("실현(연)", 10),
+        rpad("SML기대", 10),
+        rpad("현재가", 12),
+        rpad("등락률", 9),
+        rpad("알파", 10)
     );
     for (i, p) in s.points.iter().enumerate() {
         let exp = s.expected_for(p);
@@ -455,8 +441,8 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool, sel: Opti
             (false, true) => col(SEL_BLUE),
         };
         let name: String = p.name.chars().take(7).collect();
-        let name_cell = padr(&name, 16);
-        let code_cell = padr(&p.code, 10);
+        let name_cell = pad(&name, 16);
+        let code_cell = pad(&p.code, 10);
         let krw = is_kr(&p.code);
         let price = if p.price > 0.0 {
             let v = fmt_price(p.price, krw);
@@ -512,6 +498,7 @@ pub fn render_parts(s: &Sml, width: usize, height: usize, color: bool, sel: Opti
 mod tests {
     use super::super::testdata::{pt, sml_with};
     use super::*;
+    use crate::text::vis_w;
 
     #[test]
     fn renders_line_points_and_table() {
@@ -575,7 +562,7 @@ mod tests {
         let head = out.lines().find(|l| l.contains("SML기대")).unwrap();
         assert!(head.find("SML기대") < head.find("현재가") && head.find("등락률") < head.find("알파"));
         // 제목과 값의 오른쪽 끝이 맞음 (숫자 열)
-        let end = |l: &str, k: &str| disp_w(&l[..l.find(k).unwrap() + k.len()]);
+        let end = |l: &str, k: &str| vis_w(&l[..l.find(k).unwrap() + k.len()]);
         for (h, v) in [
             ("β", "1.20"),
             ("R²", "0.60"),
@@ -588,7 +575,7 @@ mod tests {
             assert_eq!(end(head, h), end(row, v), "{h} 열 어긋남\n{head}\n{row}");
         }
         // 종목·종목코드는 따로 열 (제목과 값의 왼쪽 끝이 맞음)
-        let start = |l: &str, k: &str| disp_w(&l[..l.find(k).unwrap()]);
+        let start = |l: &str, k: &str| vis_w(&l[..l.find(k).unwrap()]);
         assert_eq!(start(head, "종목"), start(row, "삼성전자"));
         assert_eq!(start(head, "종목코드"), start(row, "005930"));
         assert!(start(head, "종목") < start(head, "종목코드"));

@@ -102,6 +102,7 @@ use tokio::time::interval;
 use toss_ticker::book_box::{self, BoxView, Level, BOLD, DIM, RST};
 use toss_ticker::live::{Event, Live};
 use toss_ticker::quotes;
+use toss_ticker::value::num;
 use toss_ticker::{
     api_get, api_get_token, declaration, fetch_all, is_kr, load_credentials, normalize_code, TokenCache,
     MAX_SUBS_PER_CONN,
@@ -165,21 +166,17 @@ impl Ohlc {
     }
 }
 
-fn fnum(v: &Value) -> Option<f64> {
-    v.as_str().and_then(|s| s.trim().parse().ok()).or_else(|| v.as_f64())
-}
-
 /// 호가 배열 → Level. 잔량 직전대비는 같은 가격의 이전 잔량과 비교 (토스는 대비를 주지 않음)
 fn parse_levels(v: Option<&Value>, prev: &[Level], frac: &mut usize) -> Vec<Level> {
     v.and_then(|a| a.as_array())
         .map(|arr| {
             arr.iter()
                 .filter_map(|x| {
-                    let price = fnum(&x["price"])?;
+                    let price = num(&x["price"])?;
                     if let Some(s) = x["price"].as_str() {
                         *frac = (*frac).max(s.split_once('.').map_or(0, |(_, f)| f.trim_end_matches('0').len()));
                     }
-                    let qty = fnum(&x["volume"]).unwrap_or(0.0);
+                    let qty = num(&x["volume"]).unwrap_or(0.0);
                     let delta = prev.iter().find(|l| l.price == price).map_or(0.0, |l| qty - l.qty);
                     Some(Level { price, qty, delta })
                 })
@@ -379,7 +376,7 @@ async fn seed_quotes(
             let c = &r["candles"][0];
             let q = quotes.entry(code.clone()).or_default();
             q.ohlc = Ohlc::from_candle(c);
-            q.day_volume = fnum(&c["volume"]);
+            q.day_volume = num(&c["volume"]);
             for k in ["openPrice", "highPrice", "lowPrice", "closePrice"] {
                 q.note_frac(c[k].as_str().unwrap_or(""));
             }

@@ -13,6 +13,7 @@ use anyhow::{anyhow, bail, Result};
 use serde_json::Value;
 use tokio::time::interval;
 use toss_ticker::live::{Background, Event, Live};
+use toss_ticker::value::num;
 use toss_ticker::{is_kr, normalize_code, trade_declaration, TokenCache};
 
 use toss_ticker::api_get;
@@ -154,7 +155,7 @@ fn before_arg(s: &str) -> String {
 
 // ───────────────────────── 데이터 ─────────────────────────
 
-pub use toss_ticker::candles::{num, parse_candles, Candle};
+pub use toss_ticker::candles::{parse_candles, Candle};
 pub use toss_ticker::symbol::fmt_price;
 
 /// count개까지 페이지를 넘기며 받는다. 반환은 오래된 봉이 먼저. (봉, 통화)

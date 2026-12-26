@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 use tokio::time::interval;
 use toss_ticker::book_box::{now_hms, term_size, DIM, RST};
 use toss_ticker::candles::Candle;
+use toss_ticker::file::{atomic_write, Kind};
 use toss_ticker::kiwoom::{
     hold_ticker_lock, is_kr_code, split_us, ticker_running, try_index_lock, us_item, Config, Event, RealData, Realtime,
     TokenManager,
@@ -77,10 +78,7 @@ impl Infos {
     fn save(&self) {
         let (Some(path), Ok(body)) = (Self::path(), serde_json::to_vec(&self.0)) else { return };
         let _ = path.parent().map(std::fs::create_dir_all);
-        let tmp = path.with_extension(format!("json.{}", std::process::id()));
-        if std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, &path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
+        let _ = atomic_write(&path, body, Kind::Cache);
     }
 
     fn quote(&self, code: &str) -> Option<Quote> {

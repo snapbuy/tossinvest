@@ -6,9 +6,10 @@
 use std::{collections::HashMap, io::IsTerminal};
 
 use anyhow::Result;
+use toss_ticker::text::{pad, rpad};
 use toss_ticker::{is_kr, ma::sma, TokenCache};
 
-use toss_ticker::sml::render::{padl, padr, pctf};
+use toss_ticker::sml::render::pctf;
 use toss_ticker::sml::{build, pick_symbols, specs, Group, Opts, Sml, MAX_DAYS, MIN_DAYS};
 
 use crate::sml_toss::{load_all, parse_args};
@@ -149,16 +150,16 @@ pub fn render(s: &Sml, ma: &HashMap<String, f64>, color: bool) -> String {
     );
     out += &format!(
         "{b}{}{}{}{}{}{}{}{}{}{}{r}\n",
-        padl("#", 3),
-        padr("  종목", 18),
-        padr("종목코드", 10),
-        padl("β", 7),
-        padl("R²", 6),
-        padl("실현", 10),
-        padl("SML기대", 10),
-        padl("알파", 10),
-        padl("현재가", 12),
-        padl("MA(5)", 12),
+        rpad("#", 3),
+        pad("  종목", 18),
+        pad("종목코드", 10),
+        rpad("β", 7),
+        rpad("R²", 6),
+        rpad("실현", 10),
+        rpad("SML기대", 10),
+        rpad("알파", 10),
+        rpad("현재가", 12),
+        rpad("MA(5)", 12),
     );
     let mut pts: Vec<_> = s.points.iter().map(|p| (p, s.alpha(p), s.expected_for(p))).collect();
     pts.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -180,16 +181,16 @@ pub fn render(s: &Sml, ma: &HashMap<String, f64>, color: bool) -> String {
         };
         out += &format!(
             "{}  {}{}{:>7.2}{:>6.2}{:>10}{:>10}{c}{}{r}{}{mc}{}{r}{}\n",
-            padl(&(i + 1).to_string(), 3),
-            padr(&name, 16),
-            padr(&p.code, 10),
+            rpad(&(i + 1).to_string(), 3),
+            pad(&name, 16),
+            pad(&p.code, 10),
             p.beta,
             p.r2,
             pctf(p.ret),
             pctf(*exp),
-            padl(&pctf(*alpha), 10),
-            padl(&if p.price > 0.0 { money(p.price, &p.code) } else { "-".into() }, 12),
-            padl(&ma5, 12),
+            rpad(&pctf(*alpha), 10),
+            rpad(&if p.price > 0.0 { money(p.price, &p.code) } else { "-".into() }, 12),
+            rpad(&ma5, 12),
             if p.periodic { format!(" {d}기간 {}일{r}", p.days) } else { String::new() },
         );
     }

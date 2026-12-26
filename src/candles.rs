@@ -8,6 +8,8 @@ use std::collections::HashSet;
 use anyhow::Result;
 use serde_json::Value;
 
+use crate::file::{atomic_write, Kind};
+use crate::value::num;
 use crate::{api_get_token_with, is_not_found, GetOpts, TokenCache};
 
 /// 한 번 요청에 받을 수 있는 최대 봉 수
@@ -21,11 +23,6 @@ pub struct Candle {
     pub l: f64,
     pub c: f64,
     pub v: f64,
-}
-
-/// 문자열("123.4") 또는 숫자 JSON 값 → f64
-pub fn num(v: &Value) -> Option<f64> {
-    v.as_str().and_then(|s| s.parse().ok()).or_else(|| v.as_f64())
 }
 
 /// 응답 `result.candles`(최신이 먼저) → 봉 목록 (응답 순서 그대로). 값이 빠진 봉은 건너뜀
@@ -147,11 +144,8 @@ fn write_cache(symbol: &str, cs: &[Candle]) {
     }
     let cs = &cs[cs.len().saturating_sub(CACHE_MAX)..];
     let Ok(body) = serde_json::to_vec(cs) else { return };
-    // 다른 창이 동시에 읽어도 반쯤 쓴 파일을 보지 않게 임시 파일에 쓰고 바꿔 넣는다
-    let tmp = path.with_extension(format!("json.{}", std::process::id()));
-    if std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, &path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    // 저장에 실패해도 다음에 다시 받으면 되므로 무시한다
+    let _ = atomic_write(&path, body, Kind::Cache);
 }
 
 /// 캐시(오래된 봉이 먼저) 뒤에 새로 받은 최근 봉(`tail`, 오래된 봉이 먼저)을 붙인다.

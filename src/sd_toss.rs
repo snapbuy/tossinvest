@@ -7,8 +7,8 @@
 use std::io::IsTerminal;
 
 use anyhow::{bail, Result};
-use serde_json::Value;
 use toss_ticker::sd::{render, Cmd, Line, Opts};
+use toss_ticker::value::num;
 use toss_ticker::{api_get, is_kr, normalize_code, prob, sd, strategy::completed, TokenCache};
 
 use crate::watch;
@@ -27,10 +27,6 @@ pub fn usage() -> String {
 pub fn parse_args(args: &[String]) -> Result<Option<Opts>> {
     let symbol = |s: &str| Some(normalize_code(s)).filter(|c| watch::valid_code(c));
     sd::parse_args(args, &Cmd { usage: usage(), symbol })
-}
-
-fn num(v: &Value) -> Option<f64> {
-    v.as_str().and_then(|s| s.replace(',', "").parse().ok()).or_else(|| v.as_f64())
 }
 
 fn now_secs() -> i64 {
