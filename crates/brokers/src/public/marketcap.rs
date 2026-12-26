@@ -12,7 +12,7 @@ use serde_json::Value;
 use tossinvest_core::symbol::is_kr;
 use tossinvest_core::watchlist::{valid_code, Market, KR_TOP30, US_TOP30};
 
-use super::naver::get_json;
+use super::naver::{get_json, parse_value};
 
 /// 한 번에 받을 수 있는 최대 종목 수
 const PAGE: usize = 60;
@@ -24,8 +24,20 @@ const FOREIGN: &[&str] = &[
     "TRP", // 캐나다
 ];
 
-/// 응답의 종목 하나 → (회사 이름, 코드, 시가총액). 목록에 넣지 않을 종목이면 None
-fn parse_stock(v: &Value, m: Market) -> Option<(String, String, f64)> {
+/// 순위의 종목 하나
+#[derive(Debug, Clone)]
+pub(super) struct Stock {
+    pub code: String,
+    pub name: String,
+    /// 네이버의 종목 주소에 쓰는 코드 (국내는 종목코드와 같음)
+    pub reuters: String,
+    pub price: Option<f64>,
+    company: String,
+    cap: f64,
+}
+
+/// 응답의 종목 하나. 목록에 넣지 않을 종목이면 None
+fn parse_stock(v: &Value, m: Market) -> Option<Stock> {
     if v["stockEndType"].as_str() != Some("stock") {
         return None; // ETF·ETN
     }
@@ -42,29 +54,37 @@ fn parse_stock(v: &Value, m: Market) -> Option<(String, String, f64)> {
     }
     // "알파벳 Class A"·"알파벳 Class C"는 같은 회사
     let company = name.split(" Class ").next().unwrap_or(name).to_string();
-    Some((company, code, cap))
+    Some(Stock {
+        reuters: v["reutersCode"].as_str().unwrap_or(&code).to_string(),
+        price: v["closePrice"].as_str().and_then(parse_value),
+        name: name.to_string(),
+        company,
+        code,
+        cap,
+    })
 }
 
 /// 거래소별 응답들 → 시가총액이 큰 순서로 n종목
-fn pick(pages: &[Value], m: Market, n: usize) -> Vec<String> {
+pub(super) fn pick(pages: &[Value], m: Market, n: usize) -> Vec<Stock> {
     let mut all: Vec<_> =
         pages.iter().filter_map(|p| p["stocks"].as_array()).flatten().filter_map(|v| parse_stock(v, m)).collect();
-    all.sort_by(|a, b| b.2.total_cmp(&a.2));
+    all.sort_by(|a, b| b.cap.total_cmp(&a.cap));
     let mut companies: Vec<String> = Vec::new();
     let mut out = Vec::new();
-    for (company, code, _) in all {
+    for s in all {
         if out.len() == n {
             break;
         }
-        if !companies.contains(&company) {
-            companies.push(company);
-            out.push(code);
+        if !companies.contains(&s.company) {
+            companies.push(s.company.clone());
+            out.push(s);
         }
     }
     out
 }
 
-async fn fetch(http: &reqwest::Client, m: Market, n: usize) -> Result<Vec<String>> {
+/// 시가총액 상위 n종목을 이름·현재가와 함께 (큰 순서)
+pub(super) async fn fetch(http: &reqwest::Client, m: Market, n: usize) -> Result<Vec<Stock>> {
     let bases: &[&str] = match m {
         Market::Kr => &[
             "https://m.stock.naver.com/api/stocks/marketValue/KOSPI",
@@ -90,7 +110,7 @@ async fn fetch(http: &reqwest::Client, m: Market, n: usize) -> Result<Vec<String
 /// 시가총액 상위 n종목 (큰 순서). 네이버 조회가 실패하면 30종목까지는 내장 목록을 쓰고 그 사실을 알린다
 pub async fn top(http: &reqwest::Client, m: Market, n: usize) -> Result<Vec<String>> {
     match fetch(http, m, n).await {
-        Ok(v) => Ok(v),
+        Ok(v) => Ok(v.into_iter().map(|s| s.code).collect()),
         Err(e) => {
             let saved = match m {
                 Market::Kr => KR_TOP30,
@@ -110,6 +130,10 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn codes(pages: &[Value], m: Market, n: usize) -> Vec<String> {
+        pick(pages, m, n).into_iter().map(|s| s.code).collect()
+    }
+
     #[test]
     fn picks_common_stocks_by_cap() {
         let s = |code: &str, name: &str, kind: &str, cap: &str| json!({"itemCode": code, "stockName": name, "stockEndType": kind, "marketValueRaw": cap});
@@ -118,7 +142,7 @@ mod tests {
             s("069500", "KODEX 200", "etf", "800"), s("000660", "SK하이닉스", "stock", "300"),
         ]});
         let kosdaq = json!({"stocks": [s("196170", "알테오젠", "stock", "500")]});
-        assert_eq!(pick(&[kospi, kosdaq], Market::Kr, 10), ["005930", "196170", "000660"]);
+        assert_eq!(codes(&[kospi, kosdaq], Market::Kr, 10), ["005930", "196170", "000660"]);
     }
 
     #[test]
@@ -129,7 +153,7 @@ mod tests {
             s("BRK B", "버크셔 해서웨이 Class B", "600"), s("BRK A", "버크셔 해서웨이 Class A", "500"),
             s("AZN", "아스트라제네카", "400"), s("V", "비자", "300"), s("KO", "코카콜라", "200"),
         ]});
-        assert_eq!(pick(std::slice::from_ref(&page), Market::Us, 10), ["GOOGL", "BRK.B", "V", "KO"]);
-        assert_eq!(pick(&[page], Market::Us, 2), ["GOOGL", "BRK.B"]);
+        assert_eq!(codes(std::slice::from_ref(&page), Market::Us, 10), ["GOOGL", "BRK.B", "V", "KO"]);
+        assert_eq!(codes(&[page], Market::Us, 2), ["GOOGL", "BRK.B"]);
     }
 }

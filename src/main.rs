@@ -59,7 +59,7 @@
 //!
 //! 명령은 소문자, 종목은 대문자로 구분한다: fds·cash·np·eps 등은 명령, FDS·CASH·NP·EPS는 종목
 //!
-//! 관심종목: toss-ticker watch [kr|us] [add|rm|list|clear] [종목...] [-s rate] [--once]
+//! 관심종목: toss-ticker watch [kr|us] [add|rm|list|clear|pick] [종목...] [-s rate] [--once]
 //!   (자세한 옵션은 toss-ticker watch --help)
 //!   종목코드 없이 실행하면 저장된 관심종목을 실시간으로 구독합니다 (비어 있으면 삼성전자).
 
@@ -479,9 +479,15 @@ async fn run_command(args: &[String]) -> Result<bool> {
             until_ctrl_c_live(sml_toss::run(opts, load_auth()?)).await?;
         }
         "watch" | "--watch" | "watchlist" => {
-            let (market, rest) = watch::split_market(rest);
+            let all = rest;
+            let (market, rest) = watch::split_market(all);
             let cmd = watch::parse_args(rest)?;
-            if !watch::run_local(&cmd, market)? {
+            if let watch::Cmd::Pick { top, dry_run } = cmd {
+                // kr/us를 쓰지 않았으면 두 목록 모두
+                let both = [watch::Market::Kr, watch::Market::Us];
+                let markets = if rest.len() == all.len() { &both[..] } else { &[market] };
+                until_ctrl_c(watch::picks::run(markets, top, dry_run)).await?;
+            } else if !watch::run_local(&cmd, market)? {
                 until_ctrl_c_live(watch::run(cmd, market, load_auth()?)).await?;
             }
         }

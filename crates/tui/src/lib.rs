@@ -12,6 +12,7 @@ pub mod frontier;
 pub mod histo;
 pub mod lasso;
 pub mod ma;
+pub mod picks;
 pub mod prob;
 pub mod quotes;
 pub mod rsi;

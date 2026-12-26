@@ -1,0 +1,100 @@
+//! `watch pick`: 증권사 추천 종목을 받아 관심종목을 자동으로 고친다. 토스 자격증명은 필요 없다
+
+use std::io::IsTerminal;
+
+use anyhow::{bail, Context, Result};
+use tossinvest_brokers::public::analyst;
+use tossinvest_core::http;
+use tossinvest_core::picks::{merge, state_path, State};
+use tossinvest_tui::picks::render;
+
+use super::{load_market, save, Market, MAX_WATCH};
+
+/// 목록마다 추천 종목을 반영. 한 목록이 실패해도 나머지는 한다
+pub async fn run(markets: &[Market], top: usize, dry_run: bool) -> Result<()> {
+    let client = http::client(http::READ_TIMEOUT)?;
+    let mut failed = 0;
+    for (i, &m) in markets.iter().enumerate() {
+        if i > 0 {
+            println!();
+        }
+        if let Err(e) = update(&client, m, top, dry_run).await {
+            eprintln!("{} 추천 종목 반영 실패, 관심종목은 그대로입니다: {e:#}", label(m));
+            failed += 1;
+        }
+    }
+    if failed > 0 {
+        bail!("목록 {}개 중 {failed}개를 반영하지 못했습니다", markets.len());
+    }
+    Ok(())
+}
+
+fn label(m: Market) -> &'static str {
+    match m {
+        Market::Kr => "국내",
+        Market::Us => "미국",
+    }
+}
+
+async fn update(client: &reqwest::Client, m: Market, top: usize, dry_run: bool) -> Result<()> {
+    let got = analyst::fetch(client, m, top).await?;
+    if got.picks.is_empty() {
+        // 응답 모양이 바뀌어도 이렇게 보이므로, 넣어 둔 종목을 모두 빼지 않는다
+        bail!("조건에 맞는 추천 종목이 없습니다");
+    }
+    // 조회하는 동안 고친 내용을 덮어쓰지 않게 목록은 저장 직전에 읽는다
+    let path = state_path(m).context("HOME을 알 수 없어 관심종목 파일 경로를 정할 수 없습니다")?;
+    let (list, state) = (load_market(m)?, State::load(&path)?);
+    let codes: Vec<String> = got.picks.iter().map(|p| p.code.clone()).collect();
+    let c = merge(&list, &state, &codes, &got.unknown, MAX_WATCH);
+
+    let rule = match m {
+        Market::Kr => format!("최근 {}일 매수 의견 {}곳 이상", analyst::KR_DAYS, analyst::KR_MIN_BROKERS),
+        Market::Us => {
+            format!("시가총액 상위 {} 중 월가 평균 의견 {:.1}점 이상", analyst::US_UNIVERSE, analyst::US_MIN_SCORE)
+        }
+    };
+    println!("{} 증권사 추천 ({rule}, 목표가 여력 {:.0}% 이상)", label(m), analyst::MIN_UPSIDE * 100.0);
+    print!("{}", render(&got.picks, &c.added, &c.state.skip, std::io::stdout().is_terminal()));
+    if !got.unknown.is_empty() {
+        println!("의견을 조회하지 못한 종목: {}", got.unknown.join(", "));
+    }
+    let join = |v: &[String]| if v.is_empty() { "없음".to_string() } else { v.join(", ") };
+    println!("추가: {}", join(&c.added));
+    println!("삭제(추천에서 빠짐): {}", join(&c.removed));
+    if dry_run {
+        println!("미리 보기라 저장하지 않았습니다 (관심종목 {}개 → {}개)", list.len(), c.list.len());
+        return Ok(());
+    }
+    // 목록을 먼저 저장한다. 도중에 멈춰도 새 종목이 직접 넣은 것으로 남을 뿐, 사용자가 뺀 것으로 오해하지 않는다
+    if c.list != list {
+        save(m, &c.list)?;
+    }
+    if c.state != state {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("{} 만들기 실패", dir.display()))?;
+        }
+        c.state.save(&path)?;
+    }
+    println!("관심종목 {}개", c.list.len());
+    Ok(())
+}
+
+/// add·rm으로 직접 고친 종목을 기록에 반영. `watch pick`을 쓴 적이 없으면 할 일이 없다
+pub fn note_user_edit(m: Market, edit: impl FnOnce(&mut State)) -> Result<()> {
+    let Some(path) = state_path(m).filter(|p| p.exists()) else { return Ok(()) };
+    let mut state = State::load(&path)?;
+    edit(&mut state);
+    state.save(&path)
+}
+
+/// clear·reset으로 목록을 새로 시작하면 기록도 지운다
+pub fn forget(m: Market) -> Result<()> {
+    let Some(path) = state_path(m) else { return Ok(()) };
+    match std::fs::remove_file(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("{} 삭제 실패", path.display()))
+        }
+        _ => Ok(()),
+    }
+}

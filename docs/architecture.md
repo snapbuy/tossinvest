@@ -31,10 +31,10 @@
 
 | 크레이트 | 모듈 |
 |---|---|
-| core | `symbol`, `price`, `value`, `file`, `date`, `http`, `watchlist`, `order_safety`, `order_lookup`, `candle`, `finance`(재무 자료형), `quotes`(상태만) |
-| brokers | `auth`, `ws`, `live`, `hub`, `toss`, `candles`, `kiwoom`, `kiwoom_rest`, `public::{naver, yahoo, marketcap, quotes}` |
+| core | `symbol`, `price`, `value`, `file`, `date`, `http`, `watchlist`, `picks`(추천 반영 규칙), `order_safety`, `order_lookup`, `candle`, `finance`(재무 자료형), `quotes`(상태만) |
+| brokers | `auth`, `ws`, `live`, `hub`, `toss`, `candles`, `kiwoom`, `kiwoom_rest`, `public::{naver, yahoo, marketcap, analyst, quotes}` |
 | analytics | `sigma`, `strategy`, `bollinger`, `prob`, `sml`, `returns`(공통 거래일 수익률·상관), `cluster`, `lasso`, `frontier`, `histo`, `tech`(RSI·이동평균) |
-| tui | `text`, `cli`, `book_box`, `quotes`(그리기), `sml`, `chart`(그리기), `watch`(표), `finance`(재무 명령), 그리고 `prob`·`ma`·`bollinger`·`sd`·`covcorl`·`frontier`·`cluster`·`lasso`·`histo`·`rsi`·`alpha`·`valuation`의 옵션과 표 |
+| tui | `text`, `cli`, `book_box`, `quotes`(그리기), `sml`, `chart`(그리기), `watch`(표), `picks`(추천 표), `finance`(재무 명령), 그리고 `prob`·`ma`·`bollinger`·`sd`·`covcorl`·`frontier`·`cluster`·`lasso`·`histo`·`rsi`·`alpha`·`valuation`의 옵션과 표 |
 | 실행 파일 | 가져와서 계산하고 출력하는 실행 흐름: `*_toss.rs`, `finance.rs`, `alpha`, `chart`, `watch`, `rank`, 그리고 `toss-order`·`kiwoom-order`·`toss-mcp`·`kiwoom-ticker` |
 
 ## 먼저 푼 것
