@@ -9,15 +9,14 @@
 //! 끝난 봉만 쓴다(장중의 오늘 봉은 뺌). 토스 조건주문은 감시가를 절대 가격으로만 받으므로
 //! σ는 주문을 등록하는 순간 한 번 계산해 고정한다 (이후 변동성이 바뀌어도 감시가는 그대로).
 
-use anyhow::{anyhow, bail, Result};
-use reqwest::Method;
-use toss_ticker::order_safety::{Action, Intent};
-use toss_ticker::value::num;
-use toss_ticker::{is_kr, normalize_code};
-
 use std::time::Duration;
 
+use anyhow::{anyhow, bail, Result};
+use reqwest::Method;
 use serde_json::{json, Value};
+use tossinvest_core::order_safety::{Action, Intent};
+use tossinvest_core::symbol::{is_kr, normalize_code};
+use tossinvest_core::value::num;
 
 use crate::{
     api::{client_order_id, Api, COND_PATH},
@@ -27,7 +26,7 @@ use crate::{
     price::{fmt_price, take_profit_price, tick},
 };
 
-pub use toss_ticker::sigma::{
+pub use tossinvest_analytics::sigma::{
     all_in_qty, fee_pct, sigma_from_candles, sigma_mult, SigmaTp, MIN_RETURNS, SDMA_BUFFER_PCT, SDMA_FILL_WAIT,
     SIGMA_DAYS, SIGMA_DAYS_RANGE,
 };
@@ -420,7 +419,7 @@ pub fn split_qty(held: f64) -> (Option<String>, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use toss_ticker::candles::Candle;
+    use tossinvest_brokers::candles::Candle;
 
     #[test]
     fn parse_tp_forms() {

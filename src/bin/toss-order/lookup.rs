@@ -1,17 +1,16 @@
-//! `resolve` 전에 보여 줄 토스 주문 내역 조회 (읽기 전용). 비교와 표시는 [`toss_ticker::order_lookup`]
+//! `resolve` 전에 보여 줄 토스 주문 내역 조회 (읽기 전용). 비교와 표시는 [`tossinvest_core::order_lookup`]
 //!
 //! 주문 내역에는 `clientOrderId`가 없어 시각·수량·가격으로 견준다. 진행 중 목록을 먼저, 종료 목록을 나중에
 //! 받아야 그 사이 체결된 주문을 놓치지 않는다 (둘 다에 나오면 한 번만 센다).
 
 use anyhow::{anyhow, Result};
 use serde_json::Value;
-use toss_ticker::{
-    date::{civil, days_from_civil},
-    load_credentials, normalize_code,
-    order_lookup::{Candidate, Lookup},
-    order_safety::{Action, Record},
-    value::num,
-};
+use tossinvest_brokers::auth::load_credentials;
+use tossinvest_core::date::{civil, days_from_civil};
+use tossinvest_core::order_lookup::{Candidate, Lookup};
+use tossinvest_core::order_safety::{Action, Record};
+use tossinvest_core::symbol::normalize_code;
+use tossinvest_core::value::num;
 
 use crate::{
     api::{Api, COND_PATH},

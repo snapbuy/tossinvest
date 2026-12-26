@@ -1,4 +1,4 @@
-//! `toss-ticker sml`: 토스 일봉·웹소켓 체결로 증권시장선을 그린다 (계산·그래프는 [`toss_ticker::sml`])
+//! `toss-ticker sml`: 토스 일봉·웹소켓 체결로 증권시장선을 그린다 (계산·그래프는 [`tossinvest_tui::sml`])
 
 use std::{
     collections::HashMap,
@@ -10,17 +10,22 @@ use anyhow::{anyhow, Result};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::time::interval;
-use toss_ticker::candles::{fetch_daily, fetch_daily_cached, Candle};
-use toss_ticker::kiwoom;
-use toss_ticker::live::{Background, Event, Live};
-use toss_ticker::sml::{
+use tossinvest_brokers::auth::TokenCache;
+use tossinvest_brokers::candles::{fetch_daily, fetch_daily_cached, Candle};
+use tossinvest_brokers::kiwoom;
+use tossinvest_brokers::live::{Background, Event, Live};
+use tossinvest_brokers::public::quotes;
+use tossinvest_brokers::toss::{api_get, fetch_all};
+use tossinvest_brokers::ws::{trade_declaration, MAX_SUBS_PER_CONN};
+use tossinvest_core::quotes::{Board, Fx};
+use tossinvest_core::symbol::{is_kr, normalize_code};
+use tossinvest_core::value::num;
+use tossinvest_tui::sml::{
     self, apply_key, collect_results, draw, pick_symbols, screen, specs, Group, Notes, Opts, Spec, TtyKeys, Window,
     FRAME_MS,
 };
-use toss_ticker::value::num;
-use toss_ticker::{api_get, fetch_all, is_kr, normalize_code, trade_declaration, TokenCache, MAX_SUBS_PER_CONN};
 
-use crate::{chart::term_size, quotes, watch};
+use crate::{chart::term_size, watch};
 
 const FETCH_CONCURRENCY: usize = 8;
 
@@ -51,7 +56,7 @@ pub fn parse_args(args: &[String]) -> Result<Opts> {
 }
 
 /// 토스 원/달러 환율 (시세 상자용)
-async fn fetch_fx(http: &reqwest::Client, auth: &mut TokenCache) -> Result<quotes::Fx> {
+async fn fetch_fx(http: &reqwest::Client, auth: &mut TokenCache) -> Result<Fx> {
     let v = api_get(http, auth, quotes::FX_PATH, quotes::FX_QUERY).await?;
     quotes::parse_fx(&v).ok_or_else(|| anyhow!("토스 환율 응답 형식이 바뀜"))
 }
@@ -238,7 +243,7 @@ const KIWOOM_RETRY: Duration = Duration::from_secs(60);
 
 pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
     let symbols = pick_symbols(&o, |m| watch::load_market(m).unwrap_or_default())?;
-    let http = toss_ticker::http::client(toss_ticker::http::LONG_TIMEOUT)?;
+    let http = tossinvest_core::http::client(tossinvest_core::http::LONG_TIMEOUT)?;
     let tty = std::io::stdout().is_terminal();
     let color = tty && std::env::var_os("NO_COLOR").is_none();
     let once = o.once || !tty;
@@ -247,13 +252,13 @@ pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
 
     let mut all: Vec<String> = symbols.clone();
     all.extend(specs.iter().map(|g| g.mcode.clone()));
-    let names = toss_ticker::fetch_names(&http, &mut auth, &all).await;
+    let names = tossinvest_brokers::toss::fetch_names(&http, &mut auth, &all).await;
 
     // sml kr|us: 표 옆 지수·선물 시세 상자 (네이버 공개 시세, 토스 API에는 지수·선물이 없음)
     let mut board = o.list.map(|m| {
         let board = match m {
-            watch::Market::Kr => quotes::Board::new(quotes::KR),
-            watch::Market::Us => quotes::Board::new(quotes::US).with_fx(), // 환율 상자는 해외만
+            watch::Market::Kr => Board::new(quotes::KR),
+            watch::Market::Us => Board::new(quotes::US).with_fx(), // 환율 상자는 해외만
         };
         (m, board)
     });

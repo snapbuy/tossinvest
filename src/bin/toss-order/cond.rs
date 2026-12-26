@@ -6,8 +6,8 @@
 use anyhow::{anyhow, bail, Result};
 use reqwest::Method;
 use serde_json::{json, Value};
-use toss_ticker::order_safety::{warnings, Action, Intent, PreCheck};
-use toss_ticker::{is_kr, normalize_code};
+use tossinvest_core::order_safety::{warnings, Action, Intent, PreCheck};
+use tossinvest_core::symbol::{is_kr, normalize_code};
 
 use crate::{
     api::{client_order_id, Api, COND_PATH},

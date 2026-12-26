@@ -6,10 +6,9 @@
 use std::io::IsTerminal;
 
 use anyhow::Result;
-use toss_ticker::TokenCache;
-
-use toss_ticker::sml::{build, pick_symbols, specs, Group, Opts, MAX_DAYS, MIN_DAYS};
+use tossinvest_brokers::auth::TokenCache;
 use tossinvest_tui::alpha::{ma_of, render};
+use tossinvest_tui::sml::{build, pick_symbols, specs, Group, Opts, MAX_DAYS, MIN_DAYS};
 
 use crate::sml_toss::{load_all, parse_args};
 use crate::watch;
@@ -94,13 +93,13 @@ fn days_positional(args: &[String]) -> Result<Vec<String>> {
 
 pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
     let symbols = pick_symbols(&o, |m| watch::load_market(m).unwrap_or_default())?;
-    let http = toss_ticker::http::client(toss_ticker::http::LONG_TIMEOUT)?;
+    let http = tossinvest_core::http::client(tossinvest_core::http::LONG_TIMEOUT)?;
     let tty = std::io::stdout().is_terminal();
     let color = tty && std::env::var_os("NO_COLOR").is_none();
     let specs = specs(&o, &symbols);
     let mut all = symbols.clone();
     all.extend(specs.iter().map(|g| g.mcode.clone()));
-    let names = toss_ticker::fetch_names(&http, &mut auth, &all).await;
+    let names = tossinvest_brokers::toss::fetch_names(&http, &mut auth, &all).await;
     let groups: Vec<Group> = load_all(&http, &mut auth, &specs, o.window(), tty).await?;
     let out: Vec<String> = groups.iter().map(|g| render(&build(g, &names, o.rm), &ma_of(g), color)).collect();
     print!("{}", out.join("\n"));

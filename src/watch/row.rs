@@ -1,8 +1,8 @@
 //! 워치리스트 한 줄의 값: API 응답(JSON) → 행, 정렬, 체결·REST 결과 합치기. 통신은 하지 않는다
 
 use serde_json::Value;
-use toss_ticker::normalize_code;
-use toss_ticker::value::num;
+use tossinvest_core::symbol::normalize_code;
+use tossinvest_core::value::num;
 use tossinvest_tui::watch::Row;
 
 use super::{Sort, Tech};

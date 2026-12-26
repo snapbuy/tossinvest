@@ -91,17 +91,16 @@ use anyhow::{bail, Result};
 use futures_util::future::LocalBoxFuture;
 use serde_json::Value;
 use tokio::time::interval;
-use toss_ticker::book_box::{self, BoxView, Level, BOLD, DIM, RST};
-use toss_ticker::cli::{until_ctrl_c, until_ctrl_c_live};
-use toss_ticker::live::{Event, Live};
-use toss_ticker::quotes;
-use toss_ticker::value::num;
-use toss_ticker::{
-    api_get, api_get_token, bollinger, declaration, fetch_all, is_kr, load_credentials, ma, normalize_code, sd,
-    TokenCache, MAX_SUBS_PER_CONN,
-};
+use tossinvest_brokers::auth::{load_credentials, TokenCache};
+use tossinvest_brokers::live::{Event, Live};
+use tossinvest_brokers::toss::{api_get, api_get_token, fetch_all};
+use tossinvest_brokers::ws::{declaration, MAX_SUBS_PER_CONN};
+use tossinvest_core::symbol::{is_kr, normalize_code};
+use tossinvest_core::value::num;
+use tossinvest_tui::book_box::{self, BoxView, Level, BOLD, DIM, RST};
+use tossinvest_tui::cli::{until_ctrl_c, until_ctrl_c_live};
 use tossinvest_tui::finance::{balance, capex, cashflow, income, netprofit, overview, revenue};
-use tossinvest_tui::{covcorl, histo, lasso, rsi, valuation};
+use tossinvest_tui::{bollinger, covcorl, histo, lasso, ma, rsi, sd, valuation};
 
 const FRAME_MS: u64 = 250; // 체결이 몰려도 화면은 초당 4번까지만
 const CANDLE_FETCH_CONCURRENCY: usize = 8;
@@ -547,7 +546,7 @@ async fn main() -> Result<()> {
     }
 
     let mut quotes: BTreeMap<String, Quote> = BTreeMap::new();
-    let http = toss_ticker::http::client(toss_ticker::http::READ_TIMEOUT)?;
+    let http = tossinvest_core::http::client(tossinvest_core::http::READ_TIMEOUT)?;
     seed_quotes(&http, &mut auth, &codes, &mut quotes).await;
 
     // 로컬 허브를 거쳐 다른 toss 프로그램과 연결 하나를 같이 씀 (계정당 웹소켓 2개 제한)
@@ -558,7 +557,7 @@ async fn main() -> Result<()> {
         let mut dirty = true; // 마지막으로 그린 뒤 바뀐 게 있는지
         loop {
             match live.ensure(&mut auth).await {
-                Some(Err(e)) if toss_ticker::http::kind(&e) == toss_ticker::http::ErrorKind::Forbidden => {
+                Some(Err(e)) if tossinvest_core::http::kind(&e) == tossinvest_core::http::ErrorKind::Forbidden => {
                     return Err(e); // 허용 IP 미등록: 재시도해도 소용없음
                 }
                 Some(_) => dirty = true,

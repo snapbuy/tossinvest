@@ -12,17 +12,18 @@ use std::{
 use anyhow::{anyhow, bail, Result};
 use serde_json::Value;
 use tokio::time::interval;
-use toss_ticker::live::{Background, Event, Live};
-use toss_ticker::value::num;
-use toss_ticker::{is_kr, normalize_code, trade_declaration, TokenCache};
-
-use toss_ticker::api_get;
+use tossinvest_brokers::auth::TokenCache;
+use tossinvest_brokers::live::{Background, Event, Live};
+use tossinvest_brokers::toss::api_get;
+use tossinvest_brokers::ws::trade_declaration;
+use tossinvest_core::symbol::{is_kr, normalize_code};
+use tossinvest_core::value::num;
 
 pub use tossinvest_tui::chart::{render, View};
 use tossinvest_tui::chart::{DIM, RST, VOL_ROWS};
 
 const MAX_COUNT: usize = 1000;
-use toss_ticker::candles::PAGE;
+use tossinvest_brokers::candles::PAGE;
 const MIN_EVERY_SECS: u64 = 5;
 const RESYNC_SECS: u64 = 60;
 const FRAME_MS: u64 = 250; // 체결이 몰려도 화면은 초당 4번까지만
@@ -154,7 +155,7 @@ fn before_arg(s: &str) -> String {
 
 // ───────────────────────── 데이터 ─────────────────────────
 
-pub use toss_ticker::candles::{parse_candles, Candle};
+pub use tossinvest_brokers::candles::{parse_candles, Candle};
 
 /// count개까지 페이지를 넘기며 받는다. 반환은 오래된 봉이 먼저. (봉, 통화)
 async fn fetch(
@@ -214,7 +215,7 @@ async fn fetch_name(http: &reqwest::Client, auth: &mut TokenCache, symbol: &str)
 
 /// 터미널 (열, 행). COLUMNS/LINES 환경변수 → `stty size`(창 크기가 바뀔 때만 다시 읽음) → 기본 100×30
 pub(crate) fn term_size() -> (usize, usize) {
-    toss_ticker::book_box::term_size_or((100, 30))
+    tossinvest_tui::book_box::term_size_or((100, 30))
 }
 
 /// 체결 1건을 봉에 반영. 분봉은 분이 바뀌면 새 봉을 붙이고(가장 오래된 봉은 버림), 일봉은 마지막 봉만 고친다.
@@ -268,7 +269,7 @@ fn layout(o: &Opts) -> Layout {
 }
 
 pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
-    let http = toss_ticker::http::client(toss_ticker::http::READ_TIMEOUT)?;
+    let http = tossinvest_core::http::client(tossinvest_core::http::READ_TIMEOUT)?;
     let name = fetch_name(&http, &mut auth, &o.symbol).await;
     let tty = std::io::stdout().is_terminal();
     let color = tty && std::env::var_os("NO_COLOR").is_none();

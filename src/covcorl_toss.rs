@@ -3,17 +3,19 @@
 use std::io::IsTerminal;
 
 use anyhow::Result;
-use toss_ticker::candles::fetch_daily_many;
-use toss_ticker::public::marketcap;
-use toss_ticker::{book_box, is_kr, TokenCache};
 use tossinvest_analytics::returns::{drop_short, Stock};
+use tossinvest_brokers::auth::TokenCache;
+use tossinvest_brokers::candles::fetch_daily_many;
+use tossinvest_brokers::public::marketcap;
+use tossinvest_core::symbol::is_kr;
+use tossinvest_tui::book_box;
 use tossinvest_tui::covcorl::{report, Opts, DEFAULT_DAYS, MIN_DAYS};
 
 /// 일봉을 동시에 받는 종목 수
 pub const FETCH_CONCURRENCY: usize = 8;
 
 pub async fn run(mut o: Opts, mut auth: TokenCache) -> Result<()> {
-    let http = toss_ticker::http::client(toss_ticker::http::READ_TIMEOUT)?;
+    let http = tossinvest_core::http::client(tossinvest_core::http::READ_TIMEOUT)?;
     if let Some((market, n)) = o.top {
         let mut list = marketcap::top(&http, market, n).await?;
         list.extend(o.symbols.into_iter().filter(|s| !list.contains(s)).collect::<Vec<_>>());
@@ -27,7 +29,7 @@ pub async fn run(mut o: Opts, mut auth: TokenCache) -> Result<()> {
     let _ = auth.get().await;
     let mut auth_names = auth.fork();
     let (names, daily) = tokio::join!(
-        toss_ticker::fetch_names(&http, &mut auth_names, &o.symbols),
+        tossinvest_brokers::toss::fetch_names(&http, &mut auth_names, &o.symbols),
         fetch_daily_many(&http, &mut auth, &o.symbols, count, FETCH_CONCURRENCY),
     );
     let mut ok: Vec<Stock> = Vec::new();

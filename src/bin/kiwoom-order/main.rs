@@ -39,8 +39,8 @@ mod order_rules;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Result};
-use toss_ticker::kiwoom::{is_wrong_server, ticker_running, try_index_lock, Config, TokenManager};
-use toss_ticker::order_safety::{confirm, require_terminal, Journal, Record};
+use tossinvest_brokers::kiwoom::{is_wrong_server, ticker_running, try_index_lock, Config, TokenManager};
+use tossinvest_core::order_safety::{confirm, require_terminal, Journal, Record};
 
 const HELP: &str = "\
 키움증권 실계좌 조회·주문

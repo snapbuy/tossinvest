@@ -1,6 +1,6 @@
 //! `kiwoom-ticker sml`: 키움 일봉·실시간 체결로 증권시장선을 그린다
 //!
-//! 옵션·계산·그래프는 [`toss_ticker::sml`] (toss-ticker sml과 공용). 일봉은 `ka10081`·`usa06012`,
+//! 옵션·계산·그래프는 [`tossinvest_tui::sml`] (toss-ticker sml과 공용). 일봉은 `ka10081`·`usa06012`,
 //! 오늘 체결은 웹소켓 `0B`(국내)·`FE`(미국), `sml kr`의 지수 상자는 `0J`로 받는다.
 //! 키움은 앱키당 웹소켓이 하나라 호가 창과 규칙이 같다: 나중에 뜬 쪽이 붙고, 밀려난 쪽은 Enter로 다시 붙는다.
 
@@ -11,21 +11,23 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, Result};
 use tokio::sync::mpsc;
 use tokio::time::interval;
-use toss_ticker::book_box::{now_hms, term_size, DIM, RST};
-use toss_ticker::candles::Candle;
-use toss_ticker::date::{market_offset, ymd};
-use toss_ticker::file::{atomic_write, Kind};
-use toss_ticker::kiwoom::{
+use tossinvest_brokers::candles::Candle;
+use tossinvest_brokers::kiwoom::{
     hold_ticker_lock, is_kr_code, split_us, ticker_running, try_index_lock, us_item, Config, Event, RealData, Realtime,
     TokenManager,
 };
-use toss_ticker::kiwoom_rest::{daily, quote, short_err, Quote};
-use toss_ticker::sml::{
+use tossinvest_brokers::kiwoom_rest::{daily, quote, short_err, Quote};
+use tossinvest_brokers::public::quotes;
+use tossinvest_core::date::{market_offset, ymd};
+use tossinvest_core::file::{atomic_write, Kind};
+use tossinvest_core::quotes::Board;
+use tossinvest_core::symbol::is_kr;
+use tossinvest_core::watchlist::{load_market, Market};
+use tossinvest_tui::book_box::{now_hms, term_size, DIM, RST};
+use tossinvest_tui::sml::{
     self, apply_key, collect_results, draw, pick_symbols, screen, specs, Group, Key, Notes, Opts, Spec, TtyKeys,
     Window, FRAME_MS,
 };
-use toss_ticker::watchlist::{load_market, Market};
-use toss_ticker::{is_kr, quotes};
 
 const NOTES: Notes = Notes {
     us_note: "",
@@ -182,7 +184,7 @@ fn trade(codes: &[String], r: &RealData) -> Option<(String, f64)> {
         "FE" => us_code(codes, &r.item)?,
         _ => return None,
     };
-    let price = r.values.get("10").and_then(|s| toss_ticker::kiwoom::num(s))?.abs();
+    let price = r.values.get("10").and_then(|s| tossinvest_brokers::kiwoom::num(s))?.abs();
     (price > 0.0).then(|| (code.clone(), price))
 }
 
@@ -244,7 +246,7 @@ async fn show(o: &Opts, symbols: &[String], tokens: &TokenManager, tty: bool, co
             Market::Kr => quotes::KR,
             Market::Us => quotes::US,
         };
-        (m, quotes::Board::new(items))
+        (m, Board::new(items))
     });
     let quote_http = quotes::client()?;
     if let Some((_, b)) = board.as_mut() {

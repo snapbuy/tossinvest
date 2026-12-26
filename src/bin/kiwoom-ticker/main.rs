@@ -14,16 +14,16 @@
 //! 코드 뒤에 `_NX`(넥스트레이드)·`_AL`(통합)을 붙이면 그 시장 호가를 본다.
 //!
 //! `kiwoom-ticker prob 005930`: 키움 일봉(`ka10081`, 미국 `usa06012`)으로 지금 사면 1거래일 안에
-//! 비용 빼고 +N% 수익 낼 과거 확률을 표와 막대로 보인다 (계산·화면은 `toss_ticker::prob`, toss-ticker prob와 같음).
+//! 비용 빼고 +N% 수익 낼 과거 확률을 표와 막대로 보인다 (계산·화면은 `tossinvest_tui::prob`, toss-ticker prob와 같음).
 //!
 //! `kiwoom-ticker sd 005930`: 같은 키움 일봉으로 최근 250거래일 수익률 표준편차(σ)와 비용 뺀 σ 익절 목표를 한 줄씩
-//! 보인다 (계산·표는 `toss_ticker::sd`, toss-ticker sd와 같음). 주문은 `kiwoom-order sdma`.
+//! 보인다 (계산·표는 `tossinvest_tui::sd`, toss-ticker sd와 같음). 주문은 `kiwoom-order sdma`.
 //!
 //! `kiwoom-ticker ma 30 005930`: 키움 일봉·현재가로 N일 종가 이동평균과 괴리를 한 줄씩 보인다
-//! (계산·표는 `toss_ticker::ma`, toss-ticker ma와 같음).
+//! (계산·표는 `tossinvest_tui::ma`, toss-ticker ma와 같음).
 //!
 //! `kiwoom-ticker sml kr`: 키움 일봉·실시간 체결로 증권시장선(β 대비 수익률)을 그린다 ([`sml`],
-//! 계산·그래프는 `toss_ticker::sml`, toss-ticker sml과 같음).
+//! 계산·그래프는 `tossinvest_tui::sml`, toss-ticker sml과 같음).
 //!
 //! 미국주식은 `/api/us/websocket`에 `FE`(체결)·`FT`(10호가)를 등록한다. 시작할 때 `usa20101`(10호가)을
 //! 나스닥 → 뉴욕 → 아멕스 순서로 물어 거래소를 찾고, 그 응답으로 종목명·현재가·호가를 먼저 채운다.
@@ -37,14 +37,14 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
-use toss_ticker::book_box::{self, draw, now_hms, term_size, BoxView, BOLD, DIM, RST};
-use toss_ticker::cli::until_ctrl_c;
-use toss_ticker::kiwoom::{
+use tossinvest_brokers::kiwoom::{
     is_kr_code, is_no_symbol, num, split_us, ticker_running, try_index_lock, us_item, us_snapshot_found, Config, Event,
     Realtime, TokenManager, US_EXCHANGES,
 };
-use toss_ticker::kiwoom_rest::{completed_daily, daily, daily_named, quote, read, short_err};
-use toss_ticker::{ma, prob, sd};
+use tossinvest_brokers::kiwoom_rest::{completed_daily, daily, daily_named, quote, read, short_err};
+use tossinvest_tui::book_box::{self, draw, now_hms, term_size, BoxView, BOLD, DIM, RST};
+use tossinvest_tui::cli::until_ctrl_c;
+use tossinvest_tui::{ma, prob, sd};
 
 const FRAME_MS: u64 = 250; // 호가가 몰려도 화면은 초당 4번까지만
 const MAX_DEPTH: usize = 10;
@@ -479,7 +479,7 @@ fn us_sym(b: &Book) -> Option<&str> {
 async fn run(opts: Opts) -> Result<()> {
     let cfg = Config::from_env()?;
     // 실행 중임을 알림: toss-ticker sml kr의 지수 상자가 같은 키로 접속해 이 연결을 끊지 않도록
-    toss_ticker::kiwoom::hold_ticker_lock();
+    tossinvest_brokers::kiwoom::hold_ticker_lock();
     // 토큰을 먼저 받아 키 문제를 화면 전에 바로 알린다 (KIWOOM_MOCK이 없으면 키에 맞는 서버를 찾음)
     let tokens = TokenManager::start(cfg).await?;
     let cfg = tokens.config().clone();
@@ -521,7 +521,7 @@ async fn run(opts: Opts) -> Result<()> {
     let mut frame = tokio::time::interval(Duration::from_millis(FRAME_MS));
     let mut size_check = tokio::time::interval(Duration::from_secs(1));
 
-    let on_real = |books: &mut Vec<Book>, r: toss_ticker::kiwoom::RealData| -> bool {
+    let on_real = |books: &mut Vec<Book>, r: tossinvest_brokers::kiwoom::RealData| -> bool {
         let Some(i) = find_book(books, &r.item) else { return false };
         let b = &mut books[i];
         match r.kind.as_str() {
@@ -934,7 +934,7 @@ mod tests {
         let lines = book_box::book_box(&b.view(), 5);
         assert_eq!(lines.len(), 5 * 2 + 6);
         for l in &lines {
-            assert_eq!(toss_ticker::text::vis_w(l), book_box::BOX_W, "{:?}", plain(l));
+            assert_eq!(tossinvest_tui::text::vis_w(l), book_box::BOX_W, "{:?}", plain(l));
         }
         let all = lines.iter().map(|l| plain(l)).collect::<Vec<_>>().join("\n");
         assert!(all.contains("삼성전자(005930)"), "{all}");

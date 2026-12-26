@@ -3,25 +3,33 @@
 use std::io::IsTerminal;
 
 use anyhow::Result;
-use toss_ticker::value::num;
-use toss_ticker::{api_get, normalize_code, TokenCache};
 use tossinvest_analytics::tech::Tech;
+use tossinvest_brokers::auth::TokenCache;
+use tossinvest_brokers::toss::api_get;
+use tossinvest_core::symbol::normalize_code;
+use tossinvest_core::value::num;
 use tossinvest_tui::rsi::{candle_count, render, Line, Opts};
 
 /// 일봉을 동시에 받는 종목 수
 const FETCH_CONCURRENCY: usize = 8;
 
 pub async fn run(o: Opts, mut auth: TokenCache) -> Result<()> {
-    let http = toss_ticker::http::client(toss_ticker::http::READ_TIMEOUT)?;
+    let http = tossinvest_core::http::client(tossinvest_core::http::READ_TIMEOUT)?;
     let joined = o.symbols.join(",");
     let price_q = [("symbols", joined.as_str())];
     // 이름·현재가·일봉은 서로 기다리지 않게 동시에 받는다 (토큰을 먼저 받아 두면 갈래마다 다시 발급하지 않음)
     let _ = auth.get().await;
     let (mut auth_names, mut auth_prices) = (auth.fork(), auth.fork());
     let (names, price_list, daily) = tokio::join!(
-        toss_ticker::fetch_names(&http, &mut auth_names, &o.symbols),
+        tossinvest_brokers::toss::fetch_names(&http, &mut auth_names, &o.symbols),
         api_get(&http, &mut auth_prices, "/api/v1/prices", &price_q),
-        toss_ticker::candles::fetch_daily_many(&http, &mut auth, &o.symbols, candle_count(o.period), FETCH_CONCURRENCY),
+        tossinvest_brokers::candles::fetch_daily_many(
+            &http,
+            &mut auth,
+            &o.symbols,
+            candle_count(o.period),
+            FETCH_CONCURRENCY
+        ),
     );
     let mut prices = std::collections::HashMap::new();
     if let Ok(list) = price_list {

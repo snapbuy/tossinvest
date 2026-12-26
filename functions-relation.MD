@@ -36,7 +36,7 @@ flowchart TD
         OD -->|take-profit| TP[cond::take_profit]
         OD -->|buy with TP| OTO[cond::build_oto → cond::place_oto]
         OD -->|sd / sdma| SIG[sigma::sd / sigma::sdma]
-        SIG -.->|σ 계산 공유| LSIG[lib sigma::daily_sigma]
+        SIG -.->|σ 계산 공유| LSIG[analytics sigma::daily_sigma]
         SDV -.-> LSIG
         OD -->|signal / strategy / backtest| STR[strategy 모듈 함수]
         OD -->|list / cancel| OL[order::list / order::cancel]
@@ -64,7 +64,7 @@ flowchart TD
         KD -->|prob| KP[parse_prob_args → run_prob]
         KD -->|sd| KSD[parse_sd_args → run_sd]
         KD -->|ma| KMA[parse_ma_args → run_ma]
-        KD -->|sml| KSM[sml::parse_args → sml::run: load → toss_ticker::sml::screen, 0B·FE·0J 실시간]
+        KD -->|sml| KSM[sml::parse_args → sml::run: load → tossinvest_tui::sml::screen, 0B·FE·0J 실시간]
     end
     subgraph KiwoomOrder[ kiwoom-order · src/bin/kiwoom-order/ ]
         KOM[main] --> KOP[parse] --> KOL[login: 실전 서버 토큰] --> KOD{명령}
@@ -192,7 +192,7 @@ flowchart LR
     FEAT --> VA[value: 응답 값을 숫자로]
     ORD --> VA
     CND --> FI[file: 임시 파일에 쓰고 바꿔 넣기]
-    ORD[toss-order 전략] --> ST[lib::strategy: 이동평균·볼린저 하단·백테스트]
+    ORD[toss-order 전략] --> ST[analytics::strategy: 이동평균·볼린저 하단·백테스트]
     ORD --> CND
     TICK[src/main.rs] --> BB[book_box: 호가 상자·터미널 출력]
     TICK --> CLI[cli: Ctrl-C 종료·커서 되살리기]
