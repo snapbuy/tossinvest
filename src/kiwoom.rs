@@ -40,7 +40,10 @@ use tokio::time::{timeout, Instant};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 use crate::auth::unix_now;
+use crate::date::days_from_civil;
 use crate::http::{read_body, redact, ApiError, ErrorKind, Pacer, Provider};
+
+pub use crate::http::Rejected;
 
 pub const REST_BASE: &str = "https://api.kiwoom.com";
 pub const MOCK_REST_BASE: &str = "https://mockapi.kiwoom.com";
@@ -282,37 +285,6 @@ fn return_msg(v: &Value) -> &str {
     v["return_msg"].as_str().unwrap_or("").trim()
 }
 
-/// 1970-01-01부터 지난 날 수 (그레고리력)
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-/// 유닉스 일수 → (년, 월, 일) (그레고리력, Howard Hinnant의 civil_from_days)
-pub fn civil(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (yoe + era * 400 + (m <= 2) as i64, m, d)
-}
-
-/// 한국 시간 기준 오늘에서 back일 전 날짜 "YYYYMMDD"
-pub fn kst_ymd(back: i64) -> String {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-    let (y, m, d) = civil((secs + 9 * 3600).div_euclid(86_400) - back);
-    format!("{y:04}{m:02}{d:02}")
-}
-
 /// `expires_dt`(`YYYYMMDDhhmmss`, 한국시간) → 유닉스 초
 pub fn parse_expires_dt(s: &str) -> Option<u64> {
     let s = s.trim();
@@ -324,7 +296,7 @@ pub fn parse_expires_dt(s: &str) -> Option<u64> {
     if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 60 {
         return None;
     }
-    let kst = days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + se;
+    let kst = days_from_civil(y, mo as u32, d as u32) * 86_400 + h * 3600 + mi * 60 + se;
     u64::try_from(kst - 9 * 3600).ok()
 }
 
@@ -344,36 +316,18 @@ fn parse_token_response(v: &Value, now: u64) -> Result<Token> {
     Ok(Token { token: token.to_string(), expires_at })
 }
 
-/// 서버가 받아서 거절한 요청 (`return_code`가 0이 아님). 응답을 못 받은 오류와 구별해야 하는
-/// 주문에서 `downcast_ref`로 확인한다
-#[derive(Debug)]
-pub struct Rejected {
-    pub api_id: String,
-    pub code: i64,
-    pub msg: String,
+/// `return_code`가 0이 아닌 응답 → 거절 오류. 실패 종류는 키움 코드와 문구로 정한다
+pub fn rejected(api_id: &str, code: i64, msg: &str) -> Rejected {
+    // 초당 한도는 return_code가 5라, 문구 안쪽 번호로 본다: `[1700:허용된 요청 개수를 초과하였습니다]`
+    let limited = ["[1700:", "[1701:", "[1702:"].iter().any(|c| msg.contains(c))
+        || (msg.contains("허용된") && msg.contains("초과"));
+    let kind = match code {
+        RC_TOKEN_INVALID => ErrorKind::Unauthorized,
+        _ if limited => ErrorKind::RateLimited,
+        _ => ErrorKind::Other,
+    };
+    Rejected { provider: Provider::Kiwoom, path: api_id.into(), code, msg: msg.into(), kind }
 }
-
-impl Rejected {
-    /// 제공자 공통 실패 종류 ([`crate::http::kind`]가 쓴다)
-    pub fn kind(&self) -> ErrorKind {
-        // 초당 한도는 return_code가 5라, 문구 안쪽 번호로 본다: `[1700:허용된 요청 개수를 초과하였습니다]`
-        let limited = ["[1700:", "[1701:", "[1702:"].iter().any(|c| self.msg.contains(c))
-            || (self.msg.contains("허용된") && self.msg.contains("초과"));
-        match self.code {
-            RC_TOKEN_INVALID => ErrorKind::Unauthorized,
-            _ if limited => ErrorKind::RateLimited,
-            _ => ErrorKind::Other,
-        }
-    }
-}
-
-impl std::fmt::Display for Rejected {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "키움 {} 실패 ({}): {}", self.api_id, self.code, self.msg)
-    }
-}
-
-impl std::error::Error for Rejected {}
 
 /// 8030: 키의 투자구분(실전/모의)과 접속한 서버가 다름
 pub fn is_wrong_server(msg: &str) -> bool {
@@ -532,7 +486,7 @@ impl TokenManager {
             }
             // 5xx는 처리 도중 오류일 수 있어 '거절'로 보지 않는다
             if rc != 0 && !status.is_server_error() {
-                return Err(Rejected { api_id: api_id.into(), code: rc, msg: return_msg(&v).into() }.into());
+                return Err(rejected(api_id, rc, return_msg(&v)).into());
             }
             if !status.is_success() {
                 let (provider, status, path) = (Provider::Kiwoom, status.as_u16(), api_id.to_string());
@@ -1013,10 +967,12 @@ mod tests {
     }
 
     #[test]
-    fn civil_dates() {
-        assert_eq!(civil(0), (1970, 1, 1));
-        assert_eq!(civil(20_804), (2026, 12, 17));
-        assert_eq!(civil(11_016), (2000, 2, 29));
+    fn rejections_are_classified() {
+        let kind = |code, msg: &str| crate::http::kind(&rejected("ka10001", code, msg).into());
+        assert_eq!(kind(5, "[1700:허용된 요청 개수를 초과하였습니다]"), ErrorKind::RateLimited);
+        assert_eq!(kind(8005, "Token이 유효하지 않습니다"), ErrorKind::Unauthorized);
+        assert_eq!(kind(3, "주문번호 1700"), ErrorKind::Other);
+        assert_eq!(kind(3, "주문가능금액을 초과"), ErrorKind::Other);
     }
 
     #[test]

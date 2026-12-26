@@ -16,7 +16,7 @@ use tokio::time::interval;
 use toss_ticker::value::num;
 use toss_ticker::{
     candles::{fetch_daily_many, Candle},
-    is_kr,
+    date, is_kr,
     live::{Background, Event, Live},
     normalize_code,
     prob::{self, View},
@@ -77,10 +77,10 @@ fn screen(items: &[Item], o: &prob::Opts, color: bool, live: bool) -> String {
             out.push('\n');
         }
         let fresh = it.last_trade.as_ref().is_some_and(|(_, at)| at.elapsed() < LIVE_STALE);
-        let session_left = if live && fresh { prob::session_left(it.krw, now_unix()) } else { None };
+        let session_left = if live && fresh { date::session_left(it.krw, now_unix()) } else { None };
         // 실시간 화면이면 지금 시각만: 국내는 KST, 미국은 미국 동부 현지시간
         let title =
-            if live { format!("{} · {}", it.title, prob::market_hms(it.krw, now_unix())) } else { it.title.clone() };
+            if live { format!("{} · {}", it.title, date::market_hms(it.krw, now_unix())) } else { it.title.clone() };
         out += &prob::render(
             &title,
             &it.cs,

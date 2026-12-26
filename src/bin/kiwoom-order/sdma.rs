@@ -454,7 +454,7 @@ mod tests {
                 let mut rows: Vec<Value> = (0..300)
                     .map(|i| {
                         c *= if i % 2 == 0 { 1.02 } else { 0.98 };
-                        let ymd = toss_ticker::strategy::ymd((20_000 + i) * 86_400).replace('-', "");
+                        let ymd = toss_ticker::date::ymd((20_000 + i) * 86_400).replace('-', "");
                         json!({"dt": ymd, "cur_prc": format!("{c:.6}")})
                     })
                     .collect();
