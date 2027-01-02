@@ -75,8 +75,8 @@
 //!   (변동성·수익률 그래프와 최대샤프·최소위험 비중 표. 자세한 옵션은 toss-ticker frontier --help)
 //! 한국 시가 갭 예상: toss-ticker gap [종목...] [--top N], 확률 분포 그림: toss-ticker gap chart [종목...]
 //!   (간밤 미국장으로 다음 시가가 전날 종가보다 얼마나 벌어져 시작할지. 토스 자격증명 없이 됨. 자세한 옵션은 toss-ticker gap --help)
-//! 주가 예측: toss-ticker prd <종목...> [-d 거래일]
-//!   (BSTS와 GARCH 모형으로 본 앞으로의 가격 범위와 분포. 토스 자격증명 없이 됨. 자세한 옵션은 toss-ticker prd --help)
+//! 주가 예측: toss-ticker prd <종목...> [거래일] [--once]
+//!   (BSTS와 GARCH 모형으로 본 앞으로의 가격 범위와 분포. 현재가에 맞춰 실시간 갱신. 토스 자격증명 없이 됨. 자세한 옵션은 toss-ticker prd --help)
 //! 라쏘 회귀: toss-ticker lasso [기간] <종목> [후보...] [--kr|--us] [--top N]
 //!   (그 종목의 하루 등락을 설명하는 종목만 골라 표로. 자세한 옵션은 toss-ticker lasso --help)
 //! 발행·유통주식수: toss-ticker ns|cs <종목...>
@@ -373,7 +373,11 @@ async fn run_command(args: &[String]) -> Result<bool> {
         }
         "evt" | "--evt" => public_table(args, evt_view::parse_args(rest)?, evt_view::USAGE, evt::run).await?,
         "gap" | "--gap" => public_table(args, gap_view::parse_args(rest)?, gap_view::USAGE, gap::run).await?,
-        "prd" | "--prd" => public_table(args, prd_view::parse_args(rest)?, prd_view::USAGE, prd::run).await?,
+        "prd" | "--prd" => match prd_view::parse_args(rest)? {
+            // 키가 없어도 네이버 시세로 돈다
+            Some(o) if prd::is_live(&o) => until_ctrl_c_live(prd::live(o, load_auth().ok())).await?,
+            opts => public_table(args, opts, prd_view::USAGE, prd::once).await?,
+        },
         "bond" | "--bond" => bail!("채권 호가는 hantu-ticker bond로 옮겼습니다 (단축 명령 h2 bond)"),
         "flow" | "--flow" => {
             let opts = flow_view::parse_args(rest)?;

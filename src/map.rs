@@ -217,7 +217,7 @@ impl Board {
 }
 
 /// 유닉스 초 → 한국 시각. 오늘이면 시각만, 아니면 날짜도
-fn kst(t: i64, today: &str) -> String {
+pub(crate) fn kst(t: i64, today: &str) -> String {
     let ymd = date::ymd(t + 9 * 3600);
     let hms = date::market_hms(true, t);
     if ymd == today {

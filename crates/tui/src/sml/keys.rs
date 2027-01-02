@@ -41,6 +41,13 @@ pub struct TtyKeys {
 impl TtyKeys {
     /// 키 수신 채널. 터미널이 없거나 설정을 바꾸지 못하면 None (키 없이 동작)
     pub fn start() -> Option<(TtyKeys, tokio::sync::mpsc::UnboundedReceiver<Key>)> {
+        Self::start_with(|buf| parse_keys(buf).into_iter().collect())
+    }
+
+    /// [`TtyKeys::start`]와 같지만 한 번에 읽은 바이트를 `parse`로 해석한다
+    pub fn start_with<K: Send + 'static>(
+        parse: fn(&[u8]) -> Vec<K>,
+    ) -> Option<(TtyKeys, tokio::sync::mpsc::UnboundedReceiver<K>)> {
         use std::io::Read;
         let guard = TtyKeys { _raw: RawMode::enable()? };
         let mut tty = tty::open_input()?;
@@ -51,10 +58,8 @@ impl TtyKeys {
                 if n == 0 {
                     break;
                 }
-                if let Some(k) = parse_keys(&buf[..n]) {
-                    if tx.send(k).is_err() {
-                        break;
-                    }
+                if parse(&buf[..n]).into_iter().any(|k| tx.send(k).is_err()) {
+                    break;
                 }
             }
         });

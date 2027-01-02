@@ -17,54 +17,129 @@ const BAR: usize = 16;
 const PAST: usize = 120;
 
 pub const USAGE: &str = "\
-사용법: toss-ticker prd <종목...> [-d 거래일]
+사용법: toss-ticker prd <종목...> [거래일] [--once]
 
   앞으로의 주가를 두 모형의 평균으로 예측해, 가격 범위와 마지막 날의 분포를 그립니다.
     BSTS     최근 250거래일의 종가에서 지금 수준과 오르내리는 기울기를 추정하고, 그 추정이 틀릴 수 있는 정도까지 넣음
     GARCH    최근 750거래일의 등락에서 요즘 얼마나 크게 흔들리는지를 추정 (일봉이 500개쯤보다 적으면 빼고 BSTS만 씀)
-  토스 키 없이 됩니다 (야후 파이낸스의 수정 종가 기준).
+  일봉은 야후 파이낸스의 수정 종가라 토스 키 없이 됩니다.
 
-  종목      국내 6자리 코드(005930) 또는 해외 티커(NVDA). 여러 개면 차례로 계산
+  실시간: 터미널에서 실행하면 현재가가 바뀔 때마다 예측도 다시 계산해 그립니다.
+          현재가는 토스 키가 있으면 토스(1초마다), 없으면 네이버 증권(10초마다)에서 받습니다.
+          화면에서 30을 치고 Enter를 누르면 앞으로 30거래일로 바뀝니다.
+          파이프로 출력하거나 --once면 야후 시세(장중 15~20분 늦음)로 한 번만 출력합니다.
+
+  종목      국내 6자리 코드(005930) 또는 해외 티커(NVDA). 여러 개면 Tab 키로 다음 종목 (--once는 차례로 출력)
 
   옵션:
-    -d, --days N    앞으로 몇 거래일 (1~120, 기본 60 ≈ 석 달)
+    거래일          앞으로 몇 거래일 (1~120, 기본 60 ≈ 석 달). -d 30, --days 30으로 적어도 같음
+    --once          한 번만 출력하고 끝냄
 
   그림: 왼쪽 선은 지난 종가, ● 는 현재가, ━ 는 가운데 값,
         ▓ 는 50%, ▒ 까지는 80%, ░ 까지는 90%가 들어가는 범위
         오른쪽 막대는 마지막 날 가격의 분포. 길수록 그 가격 근처일 가능성이 큽니다
         (현재가 위는 빨강, 아래는 파랑. NO_COLOR 환경변수나 파이프 출력이면 색 없음)
 
-  범위를 보는 화면이지 매매 신호가 아닙니다. 16종목의 과거 320번으로 시험했을 때 60거래일 뒤 가격의 93%가 90% 범위에
+  범위를 보는 화면이지 매매 신호가 아닙니다. 16종목의 과거 320번으로 시험했을 때 60거래일 뒤 가격의 92%가 90% 범위에
   들어갔지만, 방향은 늘 오른다고 찍는 것보다 못 맞혔습니다.
   실적 발표 같은 예정된 일정은 반영하지 않습니다.
 
   예: toss-ticker prd 005930
-      toss-ticker prd NVDA AAPL -d 20";
+      toss-ticker prd NVDA AAPL 20";
 
 #[derive(Debug, PartialEq)]
 pub struct Opts {
     pub symbols: Vec<String>,
     /// 앞으로의 거래일 수
     pub days: usize,
+    pub once: bool,
+}
+
+fn days(s: &str) -> Result<usize> {
+    let n = s.parse().ok().filter(|n| (1..=MAX_DAYS).contains(n));
+    n.ok_or_else(|| anyhow!("거래일은 1~{MAX_DAYS} 사이의 정수입니다: {s}"))
+}
+
+/// 실시간 화면에서 누른 키
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Key {
+    Digit(char),
+    Enter,
+    Back,
+    Clear, // Esc
+    Next,  // Tab
+}
+
+/// 한 번에 읽은 바이트 → 키들. 화살표 같은 이스케이프 열은 무시
+pub fn parse_keys(buf: &[u8]) -> Vec<Key> {
+    match buf {
+        [0x1b] => vec![Key::Clear],
+        [0x1b, ..] => vec![],
+        _ => buf
+            .iter()
+            .filter_map(|b| match b {
+                b'0'..=b'9' => Some(Key::Digit(*b as char)),
+                b'\r' | b'\n' => Some(Key::Enter),
+                0x7f | 0x08 => Some(Key::Back),
+                b'\t' => Some(Key::Next),
+                _ => None,
+            })
+            .collect(),
+    }
+}
+
+/// 화면에서 거래일을 입력하는 칸
+#[derive(Default)]
+pub struct DaysInput {
+    typed: String,
+    error: bool,
+}
+
+impl DaysInput {
+    /// 숫자·Enter·지우기·Esc를 반영한다. Enter로 올바른 거래일이 정해지면 그 값
+    pub fn key(&mut self, k: Key) -> Option<usize> {
+        self.error = false;
+        match k {
+            // 세 자리면 충분하다 (최대 120)
+            Key::Digit(c) if self.typed.len() < 3 => self.typed.push(c),
+            Key::Back => drop(self.typed.pop()),
+            Key::Clear => self.typed.clear(),
+            Key::Enter if !self.typed.is_empty() => {
+                let got = days(&std::mem::take(&mut self.typed)).ok();
+                self.error = got.is_none();
+                return got;
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn text(&self) -> String {
+        match (self.typed.as_str(), self.error) {
+            ("", false) => "숫자+Enter 거래일 변경".into(),
+            ("", true) => format!("거래일은 1~{MAX_DAYS}"),
+            (t, _) => format!("거래일 {t}_ (Enter 적용, Esc 취소)"),
+        }
+    }
 }
 
 /// `prd` 뒤의 인자들. 도움말이면 Ok(None)
 pub fn parse_args(args: &[String]) -> Result<Option<Opts>> {
-    let mut o = Opts { symbols: Vec::new(), days: DEFAULT_DAYS };
+    let mut o = Opts { symbols: Vec::new(), days: DEFAULT_DAYS, once: false };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "-h" | "--help" => return Ok(None),
+            "--once" => o.once = true,
             "-d" | "--days" => {
-                let v = it.next().ok_or_else(|| anyhow!("{a} 값이 필요합니다\n\n{USAGE}"))?;
-                let n = v.parse().ok().filter(|n| (1..=MAX_DAYS).contains(n));
-                o.days = n.ok_or_else(|| anyhow!("--days는 1~{MAX_DAYS} 사이의 정수입니다: {v}"))?;
+                o.days = days(it.next().ok_or_else(|| anyhow!("{a} 값이 필요합니다\n\n{USAGE}"))?)?;
             }
             s if s.starts_with('-') => bail!("알 수 없는 옵션: {s}\n\n{USAGE}"),
             s => {
                 for c in watchlist::split_codes(s) {
                     if c.len() < 6 && c.bytes().all(|b| b.is_ascii_digit()) {
-                        bail!("{c}이(가) 기간이면 -d {c}로 적어 주세요");
+                        o.days = days(&c)?;
+                        continue;
                     }
                     let c = normalize_code(&c);
                     if !watchlist::valid_code(&c) {
@@ -95,9 +170,17 @@ pub struct Stock<'a> {
     pub code: &'a str,
     /// 오래된 것이 먼저, 마지막이 현재가
     pub closes: &'a [f64],
-    /// 마지막 종가의 날짜와, 그날 장이 아직 열려 있는지
-    pub date: &'a str,
-    pub running: bool,
+    /// 현재가가 언제 어디서 온 값인지
+    pub when: &'a str,
+}
+
+/// 야후 일봉의 마지막 값이 언제 값인지. `running`은 그날 장이 아직 열려 있는지
+pub fn bar_time(date: &str, running: bool) -> String {
+    if running {
+        format!("{date} 장중, 지연 시세")
+    } else {
+        format!("{date} 종가")
+    }
 }
 
 const RED: &str = "\x1b[31m";
@@ -229,12 +312,12 @@ pub fn render(s: &Stock, f: &Forecast, v: &View) -> String {
     let now = s.closes[s.closes.len() - 1];
     let days = f.bands.len() - 1;
     let name = if s.name == s.code { s.code.to_string() } else { format!("{} {}", s.name, s.code) };
-    let when = if s.running { format!("{} 장중, 지연 시세", s.date) } else { format!("{} 종가", s.date) };
     let (model, used) = if f.mixed { ("BSTS+GARCH", CLOSES) } else { ("BSTS", TRAIN) };
     let mut out = format!("{bold}{name}{rst} · 앞으로 {days}거래일 주가 예측 ({model})\n");
     out += &format!(
-        "현재가 {bold}{}{rst}  {dim}{when} · 최근 {}거래일로 추정{rst}\n\n",
+        "현재가 {bold}{}{rst}  {dim}{} · 최근 {}거래일로 추정{rst}\n\n",
         fmt_price(now, krw),
+        s.when,
         s.closes.len().min(used)
     );
     if !f.mixed {
@@ -278,6 +361,23 @@ pub fn render(s: &Stock, f: &Forecast, v: &View) -> String {
     out.lines().map(|l| format!("{}\n", l.trim_end())).collect()
 }
 
+/// 실시간 화면의 맨 윗줄: 종목이 여럿이면 지금 보는 종목을 [ ]로, 그리고 쓸 수 있는 키
+pub fn tabs(names: &[&str], shown: usize, input: &DaysInput, color: bool) -> String {
+    let st = Style::new(color);
+    let (dim, bold, rst) = (st.dim, st.bold, st.rst);
+    let edit = if input.typed.is_empty() && !input.error {
+        input.text()
+    } else {
+        format!("{rst}{bold}{}{rst}{dim}", input.text())
+    };
+    if names.len() < 2 {
+        return format!("{dim}실시간 · {edit} · Ctrl+C 종료{rst}\n");
+    }
+    let one = |(i, n): (usize, &&str)| if i == shown { format!("{bold}[{n}]{rst}") } else { format!("{dim}{n}{rst}") };
+    let list: Vec<String> = names.iter().enumerate().map(one).collect();
+    format!("{dim}실시간 · {edit} · Tab 다음 종목 · Ctrl+C 종료{rst}  {}\n", list.join(" "))
+}
+
 /// 일봉이 모자라거나 움직이지 않아 예측하지 못한 종목
 pub fn too_short(name: &str, code: &str, closes: usize) -> String {
     let why = if closes < MIN_CLOSES {
@@ -309,13 +409,17 @@ mod tests {
     #[test]
     fn options() {
         let o = parse("005930,nvda NVDA -d 20").unwrap().unwrap();
-        assert_eq!(o, Opts { symbols: vec!["005930".into(), "NVDA".into()], days: 20 });
+        assert_eq!(o, Opts { symbols: vec!["005930".into(), "NVDA".into()], days: 20, once: false });
         assert_eq!(parse("nvda").unwrap().unwrap().days, 60);
+        assert!(parse("nvda --once").unwrap().unwrap().once);
         assert_eq!(parse("nvda --help").unwrap(), None);
         for s in ["", "NVDA -d 0", "NVDA -d 121", "NVDA -d", "NVDA --foo", "NVDA a/b"] {
             assert!(parse(s).is_err(), "{s}");
         }
-        assert!(parse("NVDA 20").unwrap_err().to_string().contains("-d 20"));
+        let o = parse("005930 30").unwrap().unwrap();
+        assert_eq!((o.symbols, o.days), (vec!["005930".to_string()], 30));
+        assert!(parse("NVDA 121").unwrap_err().to_string().contains("1~120"));
+        assert!(parse("30").is_err());
     }
 
     fn screen(days: usize, width: usize, color: bool, code: &str) -> String {
@@ -330,7 +434,7 @@ mod tests {
         let bands = (0..=days).map(|d| z.map(|z| at(d, z))).collect();
         let finals = (0..1000).map(|i| at(days, (i as f64 - 499.5) / 250.0)).collect();
         let f = Forecast { bands, finals, mixed };
-        let s = Stock { name: "삼성전자", code, closes: &closes, date: "2026-12-30", running: false };
+        let s = Stock { name: "삼성전자", code, closes: &closes, when: &bar_time("2026-12-30", false) };
         render(&s, &f, &View { width, height: 14, color })
     }
 
@@ -374,6 +478,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn types_trading_days() {
+        let mut i = DaysInput::default();
+        let mut press = |b: &[u8]| (parse_keys(b).into_iter().filter_map(|k| i.key(k)).last(), i.text());
+        assert_eq!(press(b"3"), (None, "거래일 3_ (Enter 적용, Esc 취소)".into()));
+        assert_eq!(press(b"0\r").0, Some(30));
+        assert_eq!(press(b"999\r"), (None, "거래일은 1~120".into()));
+        assert_eq!(press(b"12\x7f0\n").0, Some(10));
+        assert_eq!(press(b"12").0, None);
+        press(b"\x1b");
+        assert_eq!(press(b"\r"), (None, "숫자+Enter 거래일 변경".into()));
+        assert_eq!(parse_keys(b"\x1b[A"), []);
+        assert_eq!(parse_keys(b"\t"), [Key::Next]);
+    }
+
+    #[test]
+    fn tabs_mark_the_shown_symbol() {
+        let none = DaysInput::default();
+        let s = tabs(&["005930", "NVDA"], 1, &none, false);
+        assert!(s.contains("005930 [NVDA]") && s.contains("Tab"), "{s}");
+        assert!(!tabs(&["NVDA"], 0, &none, false).contains("Tab"));
     }
 
     #[test]
