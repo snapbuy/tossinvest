@@ -5,6 +5,7 @@
 [빠른 시작](#빠른-시작) · [키 발급](#키-발급) · [설치와 연결 확인](#설치와-연결-확인) · [처음 써 보기](#처음-써-보기) · [명령 찾기](#명령-찾기) · [문제 해결](#문제-해결) · [문서](#문서) · [개발](#개발)
 
 <img width="3840" height="2160" alt="Screenshot 2027-01-02 at 00 29 18" src="https://github.com/user-attachments/assets/9f5818a9-10be-4627-9934-6b37c68cdf77" />
+<img width="979" height="808" alt="Screenshot 2027-01-02 at 21 58 32" src="https://github.com/user-attachments/assets/c9e4fff5-4434-496c-bab8-955386b47385" />
 <img width="100%" alt="tossinvest 실행 화면 1" src="https://github.com/user-attachments/assets/bb607e88-385d-485e-b5c1-b23438569bce" />
 <img width="2032" height="1192" alt="Screenshot 2026-12-27 at 17 43 03" src="https://github.com/user-attachments/assets/027b5f21-c3d3-4cd1-bddd-cf0adc229854" />
 <img width="2032" height="1192" alt="Screenshot 2026-12-27 at 23 02 55" src="https://github.com/user-attachments/assets/8051024a-fae5-4f46-bc45-1ea0dc1ba6c6" />
