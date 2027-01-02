@@ -1,7 +1,7 @@
 //! `toss-ticker prd`: 주가 예측의 옵션과 화면 (앞으로의 가격 범위 그림, 마지막 날의 분포, 날짜별 가격 표)
 
 use anyhow::{anyhow, bail, Result};
-use tossinvest_analytics::prd::{Forecast, MIN_CLOSES, QUANTILES, TRAIN};
+use tossinvest_analytics::prd::{Forecast, CLOSES, MIN_CLOSES, QUANTILES, TRAIN};
 use tossinvest_core::symbol::{fmt_price, is_kr, normalize_code};
 use tossinvest_core::watchlist;
 
@@ -19,8 +19,9 @@ const PAST: usize = 120;
 pub const USAGE: &str = "\
 사용법: toss-ticker prd <종목...> [-d 거래일]
 
-  앞으로의 주가를 베이지안 구조적 시계열(BSTS) 모형으로 예측해, 가격 범위와 마지막 날의 분포를 그립니다.
-  최근 250거래일의 종가에서 지금 수준과 오르내리는 기울기를 추정하고, 그 추정이 틀릴 수 있는 정도까지 범위에 넣습니다.
+  앞으로의 주가를 두 모형의 평균으로 예측해, 가격 범위와 마지막 날의 분포를 그립니다.
+    BSTS     최근 250거래일의 종가에서 지금 수준과 오르내리는 기울기를 추정하고, 그 추정이 틀릴 수 있는 정도까지 넣음
+    GARCH    최근 750거래일의 등락에서 요즘 얼마나 크게 흔들리는지를 추정 (일봉이 500개쯤보다 적으면 빼고 BSTS만 씀)
   토스 키 없이 됩니다 (야후 파이낸스의 수정 종가 기준).
 
   종목      국내 6자리 코드(005930) 또는 해외 티커(NVDA). 여러 개면 차례로 계산
@@ -33,7 +34,7 @@ pub const USAGE: &str = "\
         오른쪽 막대는 마지막 날 가격의 분포. 길수록 그 가격 근처일 가능성이 큽니다
         (현재가 위는 빨강, 아래는 파랑. NO_COLOR 환경변수나 파이프 출력이면 색 없음)
 
-  범위를 보는 화면이지 매매 신호가 아닙니다. 16종목의 과거 320번으로 시험했을 때 60거래일 뒤 가격의 91%가 90% 범위에
+  범위를 보는 화면이지 매매 신호가 아닙니다. 16종목의 과거 320번으로 시험했을 때 60거래일 뒤 가격의 93%가 90% 범위에
   들어갔지만, 방향은 늘 오른다고 찍는 것보다 못 맞혔습니다.
   실적 발표 같은 예정된 일정은 반영하지 않습니다.
 
@@ -229,12 +230,16 @@ pub fn render(s: &Stock, f: &Forecast, v: &View) -> String {
     let days = f.bands.len() - 1;
     let name = if s.name == s.code { s.code.to_string() } else { format!("{} {}", s.name, s.code) };
     let when = if s.running { format!("{} 장중, 지연 시세", s.date) } else { format!("{} 종가", s.date) };
-    let mut out = format!("{bold}{name}{rst} · 앞으로 {days}거래일 주가 예측 (BSTS)\n");
+    let (model, used) = if f.mixed { ("BSTS+GARCH", CLOSES) } else { ("BSTS", TRAIN) };
+    let mut out = format!("{bold}{name}{rst} · 앞으로 {days}거래일 주가 예측 ({model})\n");
     out += &format!(
         "현재가 {bold}{}{rst}  {dim}{when} · 최근 {}거래일로 추정{rst}\n\n",
         fmt_price(now, krw),
-        s.closes.len().min(TRAIN)
+        s.closes.len().min(used)
     );
+    if !f.mixed {
+        out += &format!("{dim}일봉이 모자라거나 거래가 드물어 GARCH를 섞지 않았습니다{rst}\n\n");
+    }
     out += &chart(s.closes, f, krw, v, &st);
     out += &format!("  {dim}● 현재가  ━ 가운데 값  ▓ 50% 범위  ▒ 80%  ░ 90%{rst}\n\n");
 
@@ -314,13 +319,17 @@ mod tests {
     }
 
     fn screen(days: usize, width: usize, color: bool, code: &str) -> String {
+        screen_of(days, width, color, code, true)
+    }
+
+    fn screen_of(days: usize, width: usize, color: bool, code: &str, mixed: bool) -> String {
         let closes: Vec<f64> = (0..200).map(|i| 70_000.0 * (1.0 + 0.1 * (i as f64 / 9.0).sin())).collect();
         // 날이 갈수록 넓어지는 범위
         let z = [-1.64, -1.28, -0.67, 0.0, 0.67, 1.28, 1.64];
         let at = |d: usize, z: f64| (0.001 * d as f64 + 0.02 * z * (d as f64).sqrt()).exp();
         let bands = (0..=days).map(|d| z.map(|z| at(d, z))).collect();
         let finals = (0..1000).map(|i| at(days, (i as f64 - 499.5) / 250.0)).collect();
-        let f = Forecast { bands, finals };
+        let f = Forecast { bands, finals, mixed };
         let s = Stock { name: "삼성전자", code, closes: &closes, date: "2026-12-30", running: false };
         render(&s, &f, &View { width, height: 14, color })
     }
@@ -329,12 +338,31 @@ mod tests {
     fn shows_range_distribution_and_table() {
         let s = screen(60, 100, false, "005930");
         assert!(!s.contains('\x1b'));
-        for t in ["주가 예측 (BSTS)", "●", "━", "▓", "▒", "░", "█", "현재가", "상위 5%", "15거래일 뒤", "지금보다 높음"]
-        {
+        for t in [
+            "주가 예측 (BSTS+GARCH)",
+            "●",
+            "━",
+            "▓",
+            "▒",
+            "░",
+            "█",
+            "현재가",
+            "상위 5%",
+            "15거래일 뒤",
+            "지금보다 높음",
+        ] {
             assert!(s.contains(t), "{t}\n{s}");
         }
         assert!(s.contains("최근 200거래일") && s.contains("2026-12-30 종가"), "{s}");
         assert_eq!(s.matches('●').count(), 2, "그림과 범례에 한 번씩\n{s}");
+    }
+
+    #[test]
+    fn tells_when_garch_is_left_out() {
+        let note = "GARCH를 섞지 않았습니다";
+        assert!(!screen(60, 100, false, "NVDA").contains(note));
+        let s = screen_of(60, 100, false, "NVDA", false);
+        assert!(s.contains("주가 예측 (BSTS)") && s.contains(note), "{s}");
     }
 
     #[test]
