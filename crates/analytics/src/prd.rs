@@ -4,11 +4,17 @@
 //! 기울기가 장기 평균 D로 되돌아가므로 먼 앞날의 범위가 터무니없이 넓어지지 않는다.
 //! 모르는 값(수준, 기울기, 세 잡음의 크기, D, φ)을 하나로 정하지 않고 깁스 표본추출로 여러 벌 뽑아, 벌마다 앞날을 한 번씩
 //! 이어 본다. 사전분포는 R 패키지 `bsts`의 `AddSemilocalLinearTrend` 기본값과 같다.
+//!
+//! 이 분포를 추세 없는 GARCH 시뮬레이션의 분포와 반씩 섞는다. BSTS는 최근 250일의 흔들림을 고르게 보고, GARCH는 요즘 얼마나
+//! 흔들리는지를 본다. 섞는 방법은 순위가 같은 표본끼리 로그 가격을 평균하는 것이라, 모든 백분위가 두 예측의 한가운데가 된다.
 
-use crate::montecarlo::{quantile, Rng};
+use crate::garch;
+use crate::montecarlo::{quantile, Rng, GARCH_DAYS};
 
 /// 모형을 맞추는 최근 거래일 수
 pub const TRAIN: usize = 250;
+/// GARCH까지 맞추는 데 쓰는 최근 종가 수
+pub const CLOSES: usize = GARCH_DAYS + 1;
 /// 종가가 이보다 적으면 예측하지 않는다
 pub const MIN_CLOSES: usize = 120;
 /// [`Forecast::bands`]가 담는 백분위. 차례로 90%·80%·50% 범위의 아래쪽, 가운데 값, 위쪽
@@ -35,6 +41,8 @@ pub struct Forecast {
     pub bands: Vec<[f64; 7]>,
     /// 마지막 날의 표본 (오름차순)
     pub finals: Vec<f64>,
+    /// GARCH를 섞었는지. 종가가 [`garch::MIN_RETURNS`]개를 넘지 않거나 맞출 수 없으면 BSTS만 쓴다
+    pub mixed: bool,
 }
 
 impl Forecast {
@@ -193,19 +201,50 @@ fn chain(y: &[f64], sd: f64, days: usize, draws: usize, mut rng: Rng) -> Vec<Vec
     ahead
 }
 
-/// 종가(오래된 것이 먼저)의 최근 [`TRAIN`]개로 앞으로 `days`거래일을 예측. 종가가 모자라거나 움직이지 않았으면 None
+/// 첫 종가를 0으로 본 로그 종가. 야후의 수정 종가는 받을 때마다 천만분의 몇씩 달라진다. 그대로 쓰면 난수의 흐름이 바뀌어
+/// 결과가 1%쯤 흔들리므로 0.01%에서 반올림한다
+fn rounded_logs(closes: &[f64]) -> Vec<f64> {
+    let first = closes[0].ln();
+    closes.iter().map(|c| ((c.ln() - first) * 1e4).round() / 1e4).collect()
+}
+
+/// 추세 없는 GARCH로 앞날을 `n`번 이어 본 날마다의 가격 배수 표본. 하루 등락은 과거 등락을 그날의 변동성으로 나눈 것에서 뽑는다
+fn garch_ahead(closes: &[f64], days: usize, n: usize, mut rng: Rng) -> Option<Vec<Vec<f64>>> {
+    let closes = &closes[closes.len().saturating_sub(CLOSES)..];
+    if closes.iter().any(|c| *c <= 0.0 || !c.is_finite()) {
+        return None;
+    }
+    let returns: Vec<f64> = rounded_logs(closes).windows(2).map(|w| w[1] - w[0]).collect();
+    let g = garch::fit(&returns)?;
+    let z: Vec<f64> = returns.iter().zip(&g.vars).map(|(r, v)| r / v.sqrt()).collect();
+    let m = z.iter().sum::<f64>() / z.len() as f64;
+    let sd = (z.iter().map(|x| (x - m).powi(2)).sum::<f64>() / z.len() as f64).sqrt();
+    let mut ahead = vec![Vec::with_capacity(n); days];
+    for _ in 0..n {
+        let (mut var, mut log) = (g.next, 0.0_f64);
+        for day in &mut ahead {
+            let e = var.sqrt() * (z[rng.index(z.len())] - m) / sd;
+            log += e;
+            var = g.step(var, e);
+            day.push(log.clamp(-50.0, 50.0).exp());
+        }
+    }
+    Some(ahead)
+}
+
+/// 종가(오래된 것이 먼저)로 앞으로 `days`거래일을 예측. BSTS는 최근 [`TRAIN`]개, GARCH는 [`CLOSES`]개까지 쓴다.
+/// 종가가 모자라거나 움직이지 않았으면 None
 pub fn forecast(closes: &[f64], days: usize, seed: u64) -> Option<Forecast> {
     sample(closes, days, seed, DRAWS)
 }
 
 fn sample(closes: &[f64], days: usize, seed: u64, draws: usize) -> Option<Forecast> {
-    let closes = &closes[closes.len().saturating_sub(TRAIN)..];
+    let all = closes;
+    let closes = &all[all.len().saturating_sub(TRAIN)..];
     if closes.len() < MIN_CLOSES || days == 0 || closes.iter().any(|c| *c <= 0.0 || !c.is_finite()) {
         return None;
     }
-    let first = closes[0].ln();
-    // 야후의 수정 종가는 받을 때마다 천만분의 몇씩 달라진다. 그대로 쓰면 난수의 흐름이 바뀌어 결과가 1%쯤 흔들리므로 0.01%에서 반올림한다
-    let logs: Vec<f64> = closes.iter().map(|c| ((c.ln() - first) * 1e4).round() / 1e4).collect();
+    let logs = rounded_logs(closes);
     let n = logs.len() as f64;
     let mean = logs.iter().sum::<f64>() / n;
     let sd = (logs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt();
@@ -222,12 +261,20 @@ fn sample(closes: &[f64], days: usize, seed: u64, draws: usize) -> Option<Foreca
         run.into_iter().map(|h| h.join().ok()).collect::<Option<Vec<_>>>()
     })?;
     let mut ahead: Vec<Vec<f64>> = (0..days).map(|d| chains.iter().flat_map(|c| &c[d]).copied().collect()).collect();
+    let other = garch_ahead(all, days, ahead[0].len(), Rng(Rng(seed ^ (CHAINS << 32)).next()));
+    let mixed = other.is_some();
+    let mut other = other.unwrap_or_default();
     let mut bands = vec![[1.0; 7]];
-    for day in &mut ahead {
+    for (i, day) in ahead.iter_mut().enumerate() {
         day.sort_unstable_by(f64::total_cmp);
+        if let Some(o) = other.get_mut(i) {
+            o.sort_unstable_by(f64::total_cmp);
+            // 로그 가격의 평균
+            day.iter_mut().zip(o.iter()).for_each(|(a, b)| *a = (*a * b).sqrt());
+        }
         bands.push(QUANTILES.map(|q| quantile(day, q)));
     }
-    Some(Forecast { bands, finals: ahead.pop()? })
+    Some(Forecast { bands, finals: ahead.pop()?, mixed })
 }
 
 #[cfg(test)]
@@ -274,9 +321,53 @@ mod tests {
         // 받을 때마다 생기는 아주 작은 차이는 결과를 바꾸지 않는다
         let noisy: Vec<f64> = cs.iter().enumerate().map(|(i, c)| c * (1.0 + 1e-7 * (i % 3) as f64)).collect();
         assert_eq!(a, quick(&noisy, 5, 1).unwrap());
-        // 250일보다 오래된 종가는 쓰지 않는다
+        // GARCH를 섞지 않는 길이면 250일보다 오래된 종가는 쓰지 않는다
         let long: Vec<f64> = (0..100).map(|i| 900.0 + i as f64).chain((0..250).map(|i| cs[i % 200])).collect();
         assert_eq!(quick(&long, 1, 1), quick(&long[100..], 1, 1));
+    }
+
+    /// 끝의 `tail`일만 하루 등락이 `k`배인 800일
+    fn wavy(tail: usize, k: f64) -> Vec<f64> {
+        let mut rng = Rng(3);
+        let mut x = 0.0;
+        (0..800)
+            .map(|i| {
+                x += 0.01 * rng.normal() * if i >= 800 - tail { k } else { 1.0 };
+                100.0 * f64::exp(x)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mixes_halfway_between_bsts_and_garch() {
+        let cs = wavy(0, 1.0);
+        let run = |cs: &[f64]| sample(cs, 20, 1, BURN + 2000).unwrap();
+        let (both, bsts) = (run(&cs), run(&cs[300..]));
+        assert!(both.mixed && !bsts.mixed);
+        let mut g = garch_ahead(&cs, 20, 20_000, Rng(9)).unwrap().pop().unwrap();
+        g.sort_unstable_by(f64::total_cmp);
+        for (k, q) in QUANTILES.iter().enumerate() {
+            let want = (bsts.bands[20][k] * quantile(&g, *q)).sqrt();
+            assert!((both.bands[20][k] / want - 1.0).abs() < 0.01, "{q}: {} {want}", both.bands[20][k]);
+        }
+        assert!((quantile(&g, 0.5) - 1.0).abs() < 0.01, "추세가 없다");
+        // 751개보다 오래된 종가는 쓰지 않는다
+        assert_eq!(both, run(&cs[800 - CLOSES..]));
+        // 받을 때마다 생기는 아주 작은 차이로 GARCH 쪽 결과가 눈에 띄게 달라지지 않는다
+        let noisy: Vec<f64> = cs.iter().enumerate().map(|(i, c)| c * (1.0 + 1e-7 * (i % 3) as f64)).collect();
+        let mut n = garch_ahead(&noisy, 20, 20_000, Rng(9)).unwrap().pop().unwrap();
+        n.sort_unstable_by(f64::total_cmp);
+        assert!(QUANTILES.iter().all(|q| (quantile(&n, *q) / quantile(&g, *q) - 1.0).abs() < 0.002));
+    }
+
+    #[test]
+    fn garch_widens_after_turbulence() {
+        let width = |cs: &[f64]| {
+            let mut g = garch_ahead(cs, 20, 5000, Rng(9)).unwrap().pop().unwrap();
+            g.sort_unstable_by(f64::total_cmp);
+            (quantile(&g, 0.95) / quantile(&g, 0.05)).ln()
+        };
+        assert!(width(&wavy(15, 3.0)) > 1.5 * width(&wavy(0, 1.0)));
     }
 
     #[test]

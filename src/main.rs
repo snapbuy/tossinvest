@@ -76,7 +76,7 @@
 //! 한국 시가 갭 예상: toss-ticker gap [종목...] [--top N], 확률 분포 그림: toss-ticker gap chart [종목...]
 //!   (간밤 미국장으로 다음 시가가 전날 종가보다 얼마나 벌어져 시작할지. 토스 자격증명 없이 됨. 자세한 옵션은 toss-ticker gap --help)
 //! 주가 예측: toss-ticker prd <종목...> [-d 거래일]
-//!   (BSTS 모형으로 본 앞으로의 가격 범위와 분포. 토스 자격증명 없이 됨. 자세한 옵션은 toss-ticker prd --help)
+//!   (BSTS와 GARCH 모형으로 본 앞으로의 가격 범위와 분포. 토스 자격증명 없이 됨. 자세한 옵션은 toss-ticker prd --help)
 //! 라쏘 회귀: toss-ticker lasso [기간] <종목> [후보...] [--kr|--us] [--top N]
 //!   (그 종목의 하루 등락을 설명하는 종목만 골라 표로. 자세한 옵션은 toss-ticker lasso --help)
 //! 발행·유통주식수: toss-ticker ns|cs <종목...>

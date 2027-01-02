@@ -6,7 +6,7 @@ use std::io::IsTerminal;
 
 use anyhow::{anyhow, bail, Result};
 use futures_util::StreamExt;
-use tossinvest_analytics::prd::{forecast, TRAIN};
+use tossinvest_analytics::prd::{forecast, CLOSES};
 use tossinvest_brokers::public::adjusted::{fetch_live, Live};
 use tossinvest_brokers::public::naver::fetch_info;
 use tossinvest_brokers::public::yahoo::yahoo_symbols;
@@ -24,7 +24,7 @@ async fn fetch(http: &reqwest::Client, code: String) -> (String, String, Result<
     let name = if info.name.is_empty() { code.clone() } else { info.name };
     let mut got = Err(anyhow!("조회할 심볼이 없음"));
     for (i, s) in yahoo_symbols(&code, info.kosdaq).iter().enumerate() {
-        match fetch_live(http, s, calendar_days(TRAIN)).await {
+        match fetch_live(http, s, calendar_days(CLOSES)).await {
             Ok(live) => {
                 got = Ok(live);
                 break;
